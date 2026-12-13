@@ -1,178 +1,371 @@
 # GoNetWatch
 
-A terminal-based network telemetry and visualization engine that provides real-time network traffic analysis with a beautiful TUI interface.
+GoNetWatch is a terminal network monitor for Linux. It captures with
+[TShark](https://www.wireshark.org/docs/man-pages/tshark.html), keeps
+capture-time traffic statistics, extracts domain names from TLS SNI, DNS and
+HTTP, flags suspicious traffic, and renders everything in an interactive
+[Bubble Tea](https://github.com/charmbracelet/bubbletea) dashboard.
 
-## Features
+<p align="center">
+  <img src="docs/screenshots/overview.png" alt="GoNetWatch overview dashboard" width="900">
+</p>
 
-### Real-Time Network Monitoring
-- Capture and analyze live network traffic from any network interface
-- Interactive TUI dashboard built with Bubbletea
-- Metrics displayed:
-  - Bandwidth usage (auto-scaling: bps/Kbps/Mbps)
-  - Packet rate (PPS)
-  - Top talkers (IP addresses with highest traffic)
-  - Protocol distribution
-  - Connection statistics
+## Highlights
 
-### Deep Inspection (Phase 5)
-- **Layer 7 Hostname Extraction**: See actual domain names being accessed
-  - HTTPS traffic via TLS SNI (Server Name Indication)
-  - DNS queries in real-time
-  - HTTP host headers
-- **Live Domain Log**: Scrolling history of accessed domains
-  - Color-coded by protocol: 🟢 HTTPS (SNI), 🟡 DNS, 🔴 HTTP
-  - Last 50 entries tracked with timestamps
+- **Live per-second telemetry** for bandwidth, packet rate, hosts, protocols,
+  ports and local download/upload direction.
+- **Domain visibility without decryption**: TLS SNI, DNS query names and
+  plaintext HTTP hosts, grouped into a searchable list.
+- **Interactive dashboard** with five views, Braille line graphs, three graph
+  modes, three time spans, row details, filtering and pause/resume.
+- **Adaptive anomaly detection** for broadcast storms, plaintext protocols and
+  per-source packet-rate spikes.
+- **Capture health that is visible**, not silent: parse errors and analysis
+  drops are counted separately, and unexpected TShark exits stop the dashboard
+  with an error.
+- **Guided setup** with remembered interface, refresh interval, report behavior
+  and optional MITM preferences.
+- **MITM mode** with ARP spoofing, automatic IP forwarding, local-subnet device
+  discovery and a target-liveness supervisor that pauses spoofing when the
+  target disappears.
+- **HTML session reports** with static SVG charts and alert history.
 
-### Security Monitoring (Phase 5)
-- **Real-Time Anomaly Detection Engine**:
-  - **Broadcast Storm Detection**: Alerts when >50 broadcasts/second
-  - **Unsecure Protocol Alerts**: Flags plaintext HTTP, FTP, Telnet traffic
-  - **DoS Pattern Detection**: Identifies high packet rates (>500 pps) from single sources
-- **Visual Alert System**: 
-  - Flashing red alerts for recent threats (<10 seconds)
-  - Alert history with timestamps
-  - "System Normal" indicator when no threats detected
+### Dashboard
 
-### MITM Mode
-- Advanced man-in-the-middle capabilities for deep network analysis
-  - ARP cache poisoning for traffic redirection
-  - Automatic IP forwarding management
-  - Traffic interception and analysis
-  - See encrypted traffic metadata (SNI) even without SSL decryption
+| Traffic | Protocols |
+|:---:|:---:|
+| <img src="docs/screenshots/traffic.png" alt="Traffic tab" width="440"> | <img src="docs/screenshots/protocols.png" alt="Protocols tab" width="440"> |
 
-### Forensic Analysis
-- Analyze pre-recorded `.pcap` files
-- Review historical network behavior
+<p align="center">
+  <img src="docs/screenshots/domains.png" alt="Domains tab" width="900">
+</p>
 
 ## Requirements
 
 - Go 1.25.4 or later
-- Tshark (Wireshark CLI) installed and available in PATH
-- Linux or Windows (with Wireshark installed)
+- TShark 4.x in `PATH`
+- Linux for the full feature set, including MITM/IP forwarding
+- A terminal of at least **48×15** with Unicode and Braille glyphs
+- Packet-capture privileges: run with `sudo`, or configure `dumpcap` for
+  unprivileged capture. MITM always requires root.
+- `libpcap` for device discovery and MITM
+
+> On Windows and macOS, passive capture works only where TShark and the Go
+> dependencies work. MITM and automatic gateway detection are Linux-only.
 
 ## Installation
 
-1. Clone the repository:
 ```bash
-git clone <repository-url>
+git clone https://github.com/superapple8x/GoNetWatch.git
 cd GoNetWatch
+go build -o gonetwatch .
 ```
 
-2. Install dependencies:
+Dependencies are downloaded automatically by Go. To fetch them explicitly:
+
 ```bash
 go mod download
 ```
 
-3. Build the project:
+## Quick start
+
+Run without arguments for the guided setup:
+
 ```bash
-go build -o gonetwatch
+./gonetwatch
 ```
 
-## Usage
+Choose the interface, Passive or MITM mode, refresh interval and report
+behavior, then press **Enter**. Settings are remembered and setup is skipped on
+later launches.
 
-### Basic Monitoring
+Direct passive capture, for a one-off session:
 
-Monitor traffic on a specific network interface:
 ```bash
-./gonetwatch -i wlan0
+./gonetwatch -i wlp147s0
 ```
 
-Replace `wlan0` with your network interface name (e.g., `eth0`, `enp0s3`).
+One-off MITM session:
 
-### MITM Mode
-
-For advanced analysis with man-in-the-middle capabilities:
 ```bash
-sudo ./gonetwatch -i wlan0 -target 192.168.1.100 -gateway 192.168.1.1
+sudo ./gonetwatch -i wlp147s0 -target 192.168.1.50 -gateway 192.168.1.1
 ```
 
-**Note**: MITM mode requires root/sudo privileges and will:
-- Enable IP forwarding automatically
-- Perform ARP cache poisoning to redirect traffic
-- Filter out duplicate packets from your own machine
+Manage saved preferences:
 
-### Phase 5: Deep Inspection Features
-
-#### View Domain Names (Passive Mode)
-Monitor DNS queries without MITM:
 ```bash
-sudo ./gonetwatch -i wlan0
+./gonetwatch -setup   # review/change settings, then exit
+./gonetwatch -reset   # remove saved settings and exit
 ```
 
-You'll see DNS queries in the **Live Domain Log** (center panel) highlighted in yellow.
+`-i` on its own is always passive, even when MITM was saved. Passing `-i`
+bypasses saved settings for that run and leaves them intact.
 
-#### Full Deep Inspection (MITM Mode)
-See HTTPS destination domains via SNI extraction:
-```bash
-sudo ./gonetwatch -i wlan0 -target 192.168.1.50 -gateway 192.168.1.1
+## Setup and configuration
+
+The setup screen covers:
+
+| Setting | Values |
+|---|---|
+| Network interface | Any interface, including a real adapter or `any` for passive capture |
+| Mode | Passive or MITM |
+| MITM target / gateway | Validated IPv4 addresses; required only for MITM |
+| Scan for devices | ARP-scan the local subnet and pick a target from the results |
+| Dashboard refresh | 250 ms, 500 ms, 1 s or 2 s (display only) |
+| Report on exit | Ask, Always or Never |
+| Remember settings | Save for the next launch, or apply to this session only |
+
+In MITM mode, **Scan for devices** probes the selected interface's subnet and
+opens a picker with IP and MAC addresses. On Linux the gateway is read from
+`/proc/net/route`, marked in the list and filled into the form; it cannot be
+selected as the target. The scan is an active ARP sweep, requires root, and must
+only be used on networks you own or are authorized to test. Typed entry remains
+available if the scan is unavailable.
+
+Config is stored at:
+
+```text
+$XDG_CONFIG_HOME/gonetwatch/config.json
+~/.config/gonetwatch/config.json     # default when XDG_CONFIG_HOME is unset
 ```
 
-- **Green domains (SNI)**: HTTPS traffic (e.g., `youtube.com`, `google.com`)
-- **Yellow domains (DNS)**: DNS queries
-- **Red domains (HTTP)**: Plaintext HTTP (security risk!)
+Under `sudo`, this is usually `/root/.config/gonetwatch/config.json`. Set up
+once with `sudo` if you normally run MITM with `sudo`; otherwise the first root
+launch shows setup again. The directory is created with user-only permissions.
 
-#### Security Monitoring
-The right panel shows real-time anomaly detection:
+Example (MITM disabled; stale target values are ignored):
 
-- **Broadcast Storm Alert**: Too many broadcast packets detected
-- **Unsecure Protocol Alert**: Plaintext traffic (HTTP/FTP/Telnet) detected
-- **DoS Pattern Alert**: High packet rate from single source
-
-Alerts flash **red** when recent (<10 seconds), then fade to show history.
-
-### Dashboard Layout
-
+```json
+{
+  "interface": "wlp147s0",
+  "mitm": false,
+  "refresh_ms": 250,
+  "report_on_exit": "Ask"
+}
 ```
-┌─────────────────────────────────────────────────────────┐
-│ GoNetWatch - Monitoring: wlan0 [MITM Target: x.x.x.x]  │
-└─────────────────────────────────────────────────────────┘
-┌─────────┬──────────────────┬────────────────────────────┐
-│ Metrics │ Traffic & Domains│ Security Monitoring        │
-│         │                  │                            │
-│ • BW    │ • Top Talkers    │ • Anomaly Detection Engine │
-│ • PPS   │ • Domain Log     │ • Real-time Alerts         │
-│ • Info  │                  │ • System Status            │
-└─────────┴──────────────────┴────────────────────────────┘
+
+## Dashboard
+
+Five views:
+
+| View | Contents |
+|---|---|
+| **Overview** | Headline rates, sparklines, bandwidth graph, top sources, protocol mix, recent events |
+| **Traffic** | Top 100 sources by sent bytes, current two-way rate, share, sortable and filterable |
+| **Protocols** | Transport protocol distribution and top service ports; unknown ports collapsed |
+| **Domains** | Grouped SNI/DNS/HTTP names, observation counts and last-seen time |
+| **Alerts** | Recent anomaly and target-liveness events, newest first |
+
+### Controls
+
+| Key | Action |
+|---|---|
+| `1`–`5`, Tab, ←/→ | Switch view |
+| `g` | Graph: local down/up, all frames, packet rate |
+| `w` | Time span: 10 s, 1 min, 5 min |
+| `f` | Expand the graph; `Esc` returns |
+| `m` | Toggle one-second smoothing |
+| `Space` | Freeze/resume the display; capture and analysis continue |
+| ↑/↓ or `j`/`k`, PgUp/PgDn | Select rows or page |
+| `Home` / `End` | Jump to first/last row |
+| `Enter` | Row details, or expand/collapse a port group |
+| `Esc` | Clear selection/filter or leave expanded graph |
+| `/` then Enter | Filter the current list; `Esc` clears |
+| `s` | Traffic sort: sent bytes or IP |
+| `a` | Traffic: active (non-zero rate) sources only |
+| `o` | Protocols: expand unknown ports |
+| `r` | Domains: raw recent log, including repeated entries |
+| `d` / `l` | Domains: include reverse lookups / local discovery |
+| `?` | Keyboard shortcut overlay |
+| `i` | Session details and capture health |
+| `q` | Quit using the configured report preference |
+
+The graph starts with a one-second moving average. Press `m` to see the
+original 250 ms samples. Numeric rates always average the last completed
+second.
+
+## MITM mode
+
+MITM is an active network operation and requires root. GoNetWatch:
+
+1. Enables IPv4 forwarding (`net.ipv4.ip_forward=1`).
+2. Resolves target and gateway MAC addresses.
+3. Sends periodic ARP replies to redirect their traffic through this host.
+4. Captures everything except frames sourced by this host to avoid
+   double-counting forwarded packets.
+5. Restores the original ARP mappings when it exits.
+
+### Target liveness supervisor
+
+A quiet target is not assumed dead. After **15 s** without source traffic, the
+supervisor begins active ARP probes (one every **5 s**, **2 s** timeout). After
+**two consecutive failures** it:
+
+- pauses ARP spoofing,
+- sends a corrective ARP burst so the gateway stops forwarding the dead
+  target's traffic,
+- raises one `TARGET_OFFLINE` alert.
+
+Spoofing resumes when target traffic reappears or a probe succeeds, and the
+cached MAC is refreshed in case the device reconnected with a new address. The
+dashboard shows `online`, `quiet` or `OFFLINE` next to the MITM target.
+
+Use MITM only on networks and devices you own or are explicitly authorized to
+test. ARP spoofing is disruptive and can break connectivity for other hosts.
+
+## Reports
+
+At exit, choose **Save Session Report?** when prompted. The report preference
+can also be set to Always or Never in setup.
+
+Reports are written to:
+
+```text
+reports/report_YYYYMMDD_HHMMSS.html
 ```
+
+Each report is a single HTML file with session metadata, totals, top talkers,
+protocol and port breakdowns, domains, alerts, static SVG charts and an
+interactive Chart.js enhancement when the browser allows it. HTML is currently
+the only report format.
+
+## Measurement model
+
+- Rates use four completed 250 ms capture-time buckets, so display refresh or
+  pausing cannot distort the numbers.
+- The in-memory graph keeps up to five minutes of 250 ms samples.
+- Late frames outside the rate window still count toward session totals.
+- Local download/upload direction is based on the machine's IPv4/IPv6 addresses
+  captured at startup. Traffic with both or neither endpoint local appears only
+  in the total.
+- IPv4 and IPv6 addresses are both accounted for.
+- **Parse errors** are malformed TShark rows rejected before counting.
+- **Analysis drops** are frames counted in traffic totals but skipped by domain
+  and anomaly processing because the worker queue was full.
+- Neither counter represents kernel or TShark capture loss; that is not measured
+  yet.
+
+## Anomaly detection
+
+| Alert | Rule |
+|---|---|
+| `BROADCAST_STORM` | More than 50 broadcast frames in one second |
+| `UNSECURE_PROTOCOL` | HTTP (80), FTP (21) or Telnet (23), throttled to one alert per source/port per 10 s |
+| `POSSIBLE_DOS` | A single source exceeds its adaptive packet-rate limit |
+| `TARGET_OFFLINE` | MITM target failed liveness checks and spoofing paused |
+| `TARGET_RECONNECTED` | MITM target returned and spoofing resumed |
+
+Packet-rate detection starts with a 500 pps floor. After 30 consecutive active
+seconds, the limit becomes the source's moving mean plus the larger of 50% or
+four standard deviations, never below 500 pps. Spikes after warm-up do not
+raise their own threshold. An idle second restarts training. One alert is
+emitted per sustained episode.
+
+High packet rates are a signal, not proof of an attack. Correlate alerts with
+context before acting.
+
+## CLI reference
+
+| Flag | Description |
+|---|---|
+| `-i <iface>` | Capture interface; bypasses saved settings |
+| `-discover` | Legacy interactive subnet scan and target/gateway prompt |
+| `-target <ip>` | MITM target; requires `-gateway` |
+| `-gateway <ip>` | MITM gateway; requires `-target` |
+| `-setup` | Edit saved settings and exit |
+| `-reset` | Delete saved settings and exit |
+| `-scan-timeout <duration>` | Discovery scan timeout (default 10 s) |
+| `-scan-idle-wait <duration>` | Wait for late ARP replies (default 500 ms) |
+| `-scan-rate <duration>` | Delay between ARP probes (default 50 µs) |
+| `-scan-max-hosts <n>` | Cap probes on large subnets (default 4096; `0`/negative disables cap) |
+| `-scan-promisc` | Capture in promiscuous mode during discovery (default true) |
+| `-target-timeout <duration>` | Silence before liveness probing (default 15 s) |
+| `-probe-interval <duration>` | Minimum gap between probes (default 5 s) |
+| `-probe-timeout <duration>` | Per-probe ARP timeout (default 2 s) |
 
 ## Architecture
 
-The system follows a pipeline architecture:
-
-1. **Data Source**: Tshark performs packet capture and protocol decoding
-2. **Transport**: Packet data streamed via stdout in JSON/EK format
-3. **Processing Core**: Go application parses, aggregates statistics, and calculates rates
-4. **Presentation Layer**: Bubbletea framework renders the TUI
-
-## Project Structure
-
+```text
+TShark (selected interface)
+   │  tab-separated fields (time, length, IPs, ports, SNI/DNS/HTTP, MAC)
+   ▼
+reader / parser ──► TrafficStats (fast path)
+                         │
+                         ├─► 250 ms rate windows + 5 min history
+                         ├─► analysis worker ──► domains + anomaly detector
+                         └─► HTML report
+                         │
+                         ▼
+                  Bubble Tea dashboard
 ```
+
+MITM runs in parallel:
+
+```text
+ARP spoofer ◄── liveness supervisor ──► TrafficStats last-seen
+   │                    │
+   └── pcap injection   └── active ARP probes / gateway heal
+```
+
+## Project layout
+
+```text
 GoNetWatch/
-├── main.go                 # Entry point
+├── main.go                  # flags, setup, capture + UI lifecycle, reports
 ├── internal/
-│   ├── analysis/          # Traffic statistics and analysis
-│   ├── models/            # Data models
-│   ├── spoofer/           # MITM functionality (ARP spoofing, forwarding)
-│   ├── tshark/            # Tshark integration and monitoring
-│   └── tui/               # Terminal UI components
-└── legacy/                # Backup files
+│   ├── analysis/            # rate windows, history, alerts, service names
+│   ├── discovery/           # ARP scan and default-gateway parsing
+│   ├── models/              # packet data
+│   ├── reporting/           # HTML session report
+│   ├── spoofer/             # ARP poisoning, forwarding, target resolution
+│   ├── supervisor/          # MITM target liveness and pause/resume
+│   ├── tshark/              # TShark process and TSV parser
+│   └── tui/                 # setup screen and interactive dashboard
+├── docs/screenshots/        # dashboard screenshots used by this README
+├── legacy/                  # early prototypes
+└── project idea/            # design notes
 ```
 
-## Dependencies
+## Development
 
-- [Bubbletea](https://github.com/charmbracelet/bubbletea) - TUI framework
-- [Lipgloss](https://github.com/charmbracelet/lipgloss) - Styling
-- [gopacket](https://github.com/google/gopacket) - Packet processing
+The test suite is hermetic: scanner and capture paths are injected, so no root,
+live network or real TShark process is needed.
+
+```bash
+go test ./...
+go test -race ./...
+go vet ./...
+go build -o gonetwatch .
+```
+
+New UI work should be checked at 48×15, 80×24 and wide terminals. Keep the
+history graphs independent of wall-clock refresh rates; they are built from
+capture-time buckets by design.
+
+## Known limitations
+
+- **ARP is link-local.** Device discovery and MITM only work on the selected
+  interface's L2 segment. Hosts behind WireGuard, VPNs, routed VLANs or an
+  overlapping subnet cannot be discovered with ARP and cannot be spoofed.
+- **Discovery can return no devices on some Wi-Fi/driver setups** even when the
+  local router answers ARP. Typed target entry remains available. This is a
+  known unresolved issue.
+- **MITM and gateway auto-detection are Linux-only.** MITM changes the system
+  IP-forwarding setting and requires root.
+- **No kernel capture-loss accounting.** The dashboard reports parse errors and
+  analysis drops, not frames dropped by the kernel or TShark.
+- **HTML reports only.**
+- Settings are per-user. A `sudo` run reads root's config, not the invoking
+  user's config.
+
+## Roadmap
+
+- Historical metrics storage and session comparison
+- Headless capture with JSON/CSV/Prometheus export
+- More configurable alert thresholds and severity levels
+- Optional pcap replay for offline analysis
 
 ## License
 
-[Add your license here]
-
-## Contributing
-
-Contributions are welcome! Please feel free to submit a Pull Request.
-
-
-
-
-
+No license has been specified for this repository. Add a license before
+redistributing or reusing the code.

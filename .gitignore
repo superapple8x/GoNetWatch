@@ -1,6 +1,5 @@
 /.cursor
 /dummy.pcap
-/docs
 /gonetwatch
 *.pcap
 *.pcapng
