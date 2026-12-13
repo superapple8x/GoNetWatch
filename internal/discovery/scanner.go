@@ -3,8 +3,10 @@ package discovery
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"sort"
 	"sync"
@@ -15,17 +17,29 @@ import (
 	"github.com/google/gopacket/pcap"
 )
 
+const (
+	defaultRateLimit = 1 * time.Millisecond
+	defaultIdleWait  = 1 * time.Second
+	defaultMaxHosts  = 4096
+	defaultPasses    = 3
+	defaultRetryWait = 300 * time.Millisecond
+	pcapPollTimeout  = 50 * time.Millisecond
+)
+
 // ScanConfig controls the scanning behavior.
 type ScanConfig struct {
 	// RateLimit introduces a delay between ARP requests to avoid overrunning buffers.
-	// Defaults to 50µs if unset or <= 0.
+	// Defaults to 1ms if unset or <= 0.
 	RateLimit time.Duration
-	// IdleWait is how long to wait for late replies after sending probes.
-	// Defaults to 500ms if unset or <= 0.
+	// IdleWait is how long to wait for late replies after the final probe pass.
+	// Defaults to 1s if unset or <= 0.
 	IdleWait time.Duration
 	// MaxHosts caps how many hosts we will probe in large subnets to avoid long scans.
 	// Defaults to 4096 if unset. Set to 0 or a negative number to disable the cap.
 	MaxHosts int
+	// Passes is how many ARP probe passes to run (retrying only unanswered hosts).
+	// Defaults to 3 if unset or <= 0.
+	Passes int
 	// Promisc controls whether we open the interface in promiscuous mode.
 	// Defaults to true if unset.
 	Promisc *bool
@@ -34,29 +48,30 @@ type ScanConfig struct {
 func applyDefaults(cfg *ScanConfig) ScanConfig {
 	if cfg == nil {
 		return ScanConfig{
-			RateLimit: 50 * time.Microsecond,
-			IdleWait:  500 * time.Millisecond,
-			MaxHosts:  4096,
+			RateLimit: defaultRateLimit,
+			IdleWait:  defaultIdleWait,
+			MaxHosts:  defaultMaxHosts,
+			Passes:    defaultPasses,
 			Promisc:   ptrBool(true),
 		}
 	}
 
 	out := *cfg
 	if out.RateLimit <= 0 {
-		out.RateLimit = 50 * time.Microsecond
+		out.RateLimit = defaultRateLimit
 	}
 	if out.IdleWait <= 0 {
-		out.IdleWait = 500 * time.Millisecond
+		out.IdleWait = defaultIdleWait
 	}
-	if out.MaxHosts == 0 {
-		// Explicitly disable cap when zero.
+	if out.MaxHosts <= 0 {
+		// Explicitly disable cap when zero or negative.
 		out.MaxHosts = -1
-	} else if out.MaxHosts < 0 {
-		out.MaxHosts = -1
-	}
-	if out.MaxHosts > 0 && out.MaxHosts < 512 {
+	} else if out.MaxHosts < 512 {
 		// Keep a sane minimum if capped.
 		out.MaxHosts = 512
+	}
+	if out.Passes <= 0 {
+		out.Passes = defaultPasses
 	}
 	if out.Promisc == nil {
 		out.Promisc = ptrBool(true)
@@ -64,210 +79,250 @@ func applyDefaults(cfg *ScanConfig) ScanConfig {
 	return out
 }
 
+// arpTransport abstracts the pcap handle for unit testing.
+type arpTransport interface {
+	ReadPacketData() ([]byte, gopacket.CaptureInfo, error)
+	WritePacketData([]byte) error
+	LinkType() layers.LinkType
+	Close()
+}
+
+func openARPHandle(interfaceName string, promisc bool) (*pcap.Handle, error) {
+	inactive, err := pcap.NewInactiveHandle(interfaceName)
+	if err != nil {
+		return nil, fmt.Errorf("could not create pcap handle: %w", err)
+	}
+	defer inactive.CleanUp()
+
+	if err := inactive.SetSnapLen(65536); err != nil {
+		return nil, fmt.Errorf("could not set snaplen: %w", err)
+	}
+	if err := inactive.SetPromisc(promisc); err != nil {
+		return nil, fmt.Errorf("could not set promiscuous mode: %w", err)
+	}
+	if err := inactive.SetTimeout(pcapPollTimeout); err != nil {
+		return nil, fmt.Errorf("could not set read timeout: %w", err)
+	}
+	// Immediate mode ensures Linux libpcap (TPACKET_V3) delivers ARP replies
+	// as soon as they arrive instead of buffering them until the block fills
+	// or a long timeout expires.
+	if err := inactive.SetImmediateMode(true); err != nil {
+		return nil, fmt.Errorf("could not enable immediate mode: %w", err)
+	}
+
+	handle, err := inactive.Activate()
+	if err != nil {
+		return nil, fmt.Errorf("could not open handle: %w", err)
+	}
+	if err := handle.SetBPFFilter("arp"); err != nil {
+		handle.Close()
+		return nil, fmt.Errorf("could not set BPF filter: %w", err)
+	}
+	return handle, nil
+}
+
 // Scan performs an ARP scan on the specified interface to discover hosts.
 // It returns a list of discovered hosts.
 func Scan(ctx context.Context, interfaceName string, cfg *ScanConfig) ([]Host, error) {
 	config := applyDefaults(cfg)
 
-	// Get interface details
 	iface, err := net.InterfaceByName(interfaceName)
 	if err != nil {
 		return nil, fmt.Errorf("could not get interface: %v", err)
 	}
+	if len(iface.HardwareAddr) != 6 {
+		return nil, fmt.Errorf("interface %s has no Ethernet MAC address", interfaceName)
+	}
 
-	// Get local IP and netmask
 	var localIP net.IP
 	var localNet *net.IPNet
 	addrs, err := iface.Addrs()
 	if err != nil {
 		return nil, fmt.Errorf("could not get interface addresses: %v", err)
 	}
-
-	foundIPv4 := false
 	for _, addr := range addrs {
 		if ipnet, ok := addr.(*net.IPNet); ok {
 			if ip4 := ipnet.IP.To4(); ip4 != nil {
 				localIP = ip4
 				localNet = ipnet
-				foundIPv4 = true
 				break
 			}
 		}
 	}
-
-	if !foundIPv4 {
+	if localIP == nil {
 		return nil, errors.New("no IPv4 address found on interface")
 	}
 
-	// Open handle for reading and writing
-	// Use a timeout to ensure we can check context cancellation
-	handle, err := pcap.OpenLive(interfaceName, 65536, *config.Promisc, 1*time.Second)
+	handle, err := openARPHandle(interfaceName, *config.Promisc)
 	if err != nil {
-		return nil, fmt.Errorf("could not open handle: %v", err)
+		return nil, err
 	}
 	defer handle.Close()
 
-	// Set filter to only see ARP replies
-	if err := handle.SetBPFFilter("arp"); err != nil {
-		return nil, fmt.Errorf("could not set BPF filter: %v", err)
-	}
+	return scanWithTransport(ctx, handle, iface.HardwareAddr, localIP, localNet, config)
+}
 
-	// Channel to collect results
-	hostsChan := make(chan Host, 100) // Buffer to prevent blocking the reader
+func scanWithTransport(
+	ctx context.Context,
+	transport arpTransport,
+	localMAC net.HardwareAddr,
+	localIP net.IP,
+	localNet *net.IPNet,
+	config ScanConfig,
+) ([]Host, error) {
 	doneChan := make(chan struct{})
-
-	// Map to store unique hosts
 	discoveredHosts := make(map[string]Host)
 	var mu sync.Mutex
-
-	// WaitGroups for synchronization
 	var wgReader sync.WaitGroup
-	var wgCollector sync.WaitGroup
 
-	// Start reading packets in a goroutine
+	linkType := transport.LinkType()
+	if linkType == layers.LinkTypeNull {
+		linkType = layers.LinkTypeEthernet
+	}
+
 	wgReader.Add(1)
 	go func() {
 		defer wgReader.Done()
-		src := gopacket.NewPacketSource(handle, layers.LayerTypeEthernet)
-		in := src.Packets()
-
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-doneChan:
 				return
-			case packet, ok := <-in:
-				if !ok {
+			default:
+			}
+
+			data, _, err := transport.ReadPacketData()
+			if err != nil {
+				if errors.Is(err, pcap.NextErrorTimeoutExpired) {
+					continue
+				}
+				if errors.Is(err, io.EOF) {
 					return
 				}
-				arpLayer := packet.Layer(layers.LayerTypeARP)
-				if arpLayer == nil {
-					continue
-				}
-				arp := arpLayer.(*layers.ARP)
-
-				// We only care about replies (Operation 2)
-				if arp.Operation != layers.ARPReply {
-					continue
-				}
-
-				// Check if the reply is from our subnet
-				ip := net.IP(arp.SourceProtAddress)
-				if !localNet.Contains(ip) {
-					continue
-				}
-
-				// Ignore our own IP
-				if ip.Equal(localIP) {
-					continue
-				}
-
-				mac := net.HardwareAddr(arp.SourceHwAddress)
-
-				host := Host{
-					IP:  ip,
-					MAC: mac,
-				}
-				hostsChan <- host
+				return
 			}
-		}
-	}()
 
-	// Start a goroutine to collect results
-	wgCollector.Add(1)
-	go func() {
-		defer wgCollector.Done()
-		for host := range hostsChan {
+			packet := gopacket.NewPacket(data, linkType, gopacket.NoCopy)
+			arpLayer := packet.Layer(layers.LayerTypeARP)
+			if arpLayer == nil {
+				continue
+			}
+			arp := arpLayer.(*layers.ARP)
+			if arp.Operation != layers.ARPReply {
+				continue
+			}
+			if len(arp.SourceProtAddress) != 4 || len(arp.SourceHwAddress) != 6 {
+				continue
+			}
+
+			ip := net.IP(append([]byte(nil), arp.SourceProtAddress...))
+			if !localNet.Contains(ip) || ip.Equal(localIP) {
+				continue
+			}
+			mac := net.HardwareAddr(append([]byte(nil), arp.SourceHwAddress...))
+
 			mu.Lock()
-			if _, exists := discoveredHosts[host.IP.String()]; !exists {
-				discoveredHosts[host.IP.String()] = host
+			if _, exists := discoveredHosts[ip.String()]; !exists {
+				discoveredHosts[ip.String()] = Host{IP: ip, MAC: mac}
 			}
 			mu.Unlock()
 		}
 	}()
 
-	// Send ARP requests
-	// We iterate through the subnet.
-	// Optimization: Iterator approach to avoid pre-allocating millions of IPs for large subnets.
-
-	// Calculate network address (start)
-	// We use localIP which we forced to 4 bytes earlier.
-	// We need to ensure we use the correct mask for the 4-byte IP.
-	ones, _ := localNet.Mask.Size()
-	mask := net.CIDRMask(ones, 32)
-	
-	// Apply mask to get network address
-	currentIP := localIP.Mask(mask)
-	if currentIP == nil {
-		// Should not happen if we forced localIP to 4 bytes and used /32 mask base
-		return nil, fmt.Errorf("could not calculate network address")
+	var stopOnce sync.Once
+	stopReader := func() {
+		stopOnce.Do(func() {
+			close(doneChan)
+			wgReader.Wait()
+		})
 	}
-	
-	// Ensure currentIP is 4 bytes (Mask returns a slice, might be referencing backing array or new)
-	// Make a clean copy to be safe for iteration
-	currentIP = currentIP.To4()
+	defer stopReader()
 
-	// Calculate broadcast address for filtering
-	broadcastIP := make(net.IP, len(currentIP))
-	copy(broadcastIP, currentIP)
-	for i := range broadcastIP {
-		broadcastIP[i] |= ^mask[i]
+	start, end, ok := scanRange(localIP, localNet, config.MaxHosts)
+	if !ok {
+		return nil, nil
 	}
 
-	// Use a ticker to limit the rate slightly to avoid overwhelming the local buffer
-	ticker := time.NewTicker(config.RateLimit)
+	passes := config.Passes
+	if passes <= 0 {
+		passes = defaultPasses
+	}
+	rateLimit := config.RateLimit
+	totalHosts := uint64(end) - uint64(start) + 1
+	// Keep large-subnet scans within typical 10-20s scan timeouts.
+	if totalHosts > 1024 {
+		if passes > 2 {
+			passes = 2
+		}
+		if rateLimit > 500*time.Microsecond {
+			rateLimit = 500 * time.Microsecond
+		}
+	}
+
+	retryWait := defaultRetryWait
+	if config.IdleWait < retryWait {
+		retryWait = config.IdleWait
+	}
+
+	ticker := time.NewTicker(rateLimit)
 	defer ticker.Stop()
 
-	// Flag to skip the very first IP (Network Address) if it matches currentIP
-	// (It will match initially)
-	first := true
-	scanned := 0
+	var (
+		sent        int
+		lastSendErr error
+		probeIP     = make(net.IP, 4)
+	)
 
-	for ; localNet.Contains(currentIP); inc(currentIP) {
-		// Cap scan size for very large subnets
-		if config.MaxHosts > 0 && scanned >= config.MaxHosts {
+	isDiscovered := func(ip net.IP) bool {
+		mu.Lock()
+		_, exists := discoveredHosts[ip.String()]
+		mu.Unlock()
+		return exists
+	}
+
+	for pass := 0; pass < passes; pass++ {
+		passProbed := 0
+		for cur := uint64(start); cur <= uint64(end); cur++ {
+			binary.BigEndian.PutUint32(probeIP, uint32(cur))
+			if probeIP.Equal(localIP) {
+				continue
+			}
+			if pass > 0 && isDiscovered(probeIP) {
+				continue
+			}
+
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-ticker.C:
+			}
+
+			passProbed++
+			if err := sendARPRequest(transport, localMAC, localIP, probeIP); err != nil {
+				lastSendErr = err
+				continue
+			}
+			sent++
+		}
+
+		if sent == 0 && lastSendErr != nil {
+			return nil, fmt.Errorf("failed to send ARP requests: %w", lastSendErr)
+		}
+		if passProbed == 0 {
 			break
 		}
 
-		// Check context
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-ticker.C:
+		if pass < passes-1 && retryWait > 0 {
+			gap := time.NewTimer(retryWait)
+			select {
+			case <-ctx.Done():
+				gap.Stop()
+				return nil, ctx.Err()
+			case <-gap.C:
+			}
 		}
-
-		// Clone IP for sending because inc modifies it in place,
-		// and while sendARPRequest doesn't store it, it's safer/cleaner to use a copy
-		// if we were passing it to a goroutine.
-		// Here, sendARPRequest uses it synchronously for serialization.
-		// However, we need to be careful about not skipping the first one if logic demands,
-		// but typically we skip network address (first) and broadcast (last).
-
-		if first {
-			first = false
-			continue // Skip network address
-		}
-
-		if currentIP.Equal(broadcastIP) {
-			continue // Skip broadcast address
-		}
-
-		// Don't scan self
-		if currentIP.Equal(localIP) {
-			continue
-		}
-
-		if err := sendARPRequest(handle, iface, localIP, currentIP); err != nil {
-			// Log error but continue?
-			continue
-		}
-		scanned++
 	}
-
-	// Wait for replies for a short period, or until context is done
-	// We already have a goroutine reading into hostsChan.
-	// We just need to wait a bit for stragglers.
 
 	waitTimer := time.NewTimer(config.IdleWait)
 	defer waitTimer.Stop()
@@ -277,13 +332,8 @@ func Scan(ctx context.Context, interfaceName string, cfg *ScanConfig) ([]Host, e
 	case <-waitTimer.C:
 	}
 
-	// Clean shutdown sequence to avoid panics and ensure all data is collected
-	close(doneChan)   // Signal reader to stop
-	wgReader.Wait()   // Wait for reader to finish (it might be in a select)
-	close(hostsChan)  // Close hosts channel
-	wgCollector.Wait() // Wait for collector to finish draining hostsChan
+	stopReader()
 
-	// Convert map to slice
 	mu.Lock()
 	defer mu.Unlock()
 
@@ -292,7 +342,6 @@ func Scan(ctx context.Context, interfaceName string, cfg *ScanConfig) ([]Host, e
 		result = append(result, host)
 	}
 
-	// Sort by IP
 	sort.Slice(result, func(i, j int) bool {
 		return bytes.Compare(result[i].IP, result[j].IP) < 0
 	})
@@ -300,23 +349,59 @@ func Scan(ctx context.Context, interfaceName string, cfg *ScanConfig) ([]Host, e
 	return result, nil
 }
 
-func inc(ip net.IP) {
-	for j := len(ip) - 1; j >= 0; j-- {
-		ip[j]++
-		if ip[j] > 0 {
-			break
-		}
+// scanRange computes the inclusive IPv4 host range [start, end] to probe within
+// localNet. When the subnet has more hosts than maxHosts, the window is centered
+// around localIP so nearby hosts (such as the local /24 and gateway) are probed.
+func scanRange(localIP net.IP, localNet *net.IPNet, maxHosts int) (start, end uint32, ok bool) {
+	ip4 := localIP.To4()
+	if ip4 == nil || localNet == nil {
+		return 0, 0, false
 	}
+	ones, bits := localNet.Mask.Size()
+	if bits == 128 && ones >= 96 {
+		ones -= 96
+	}
+	mask := net.CIDRMask(ones, 32)
+	netIP := ip4.Mask(mask).To4()
+	if netIP == nil {
+		return 0, 0, false
+	}
+	netU := binary.BigEndian.Uint32(netIP)
+	maskU := binary.BigEndian.Uint32(mask)
+	bcastU := netU | ^maskU
+
+	if bcastU <= netU+1 {
+		return 0, 0, false
+	}
+
+	firstHost := uint64(netU) + 1
+	lastHost := uint64(bcastU) - 1
+	total := lastHost - firstHost + 1
+
+	if maxHosts > 0 && total > uint64(maxHosts) {
+		localU := uint64(binary.BigEndian.Uint32(ip4))
+		half := uint64(maxHosts) / 2
+		winStart := firstHost
+		if localU > firstHost+half {
+			winStart = localU - half
+		}
+		if winStart+uint64(maxHosts)-1 > lastHost {
+			winStart = lastHost - uint64(maxHosts) + 1
+		}
+		return uint32(winStart), uint32(winStart + uint64(maxHosts) - 1), true
+	}
+
+	return uint32(firstHost), uint32(lastHost), true
 }
 
 func ptrBool(v bool) *bool {
 	return &v
 }
 
-// sendARPRequest sends a single ARP request
-func sendARPRequest(handle *pcap.Handle, iface *net.Interface, srcIP, dstIP net.IP) error {
+// sendARPRequest sends a single ARP request.
+func sendARPRequest(transport arpTransport, srcMAC net.HardwareAddr, srcIP, dstIP net.IP) error {
 	eth := layers.Ethernet{
-		SrcMAC:       iface.HardwareAddr,
+		SrcMAC:       srcMAC,
 		DstMAC:       net.HardwareAddr{0xff, 0xff, 0xff, 0xff, 0xff, 0xff},
 		EthernetType: layers.EthernetTypeARP,
 	}
@@ -326,7 +411,7 @@ func sendARPRequest(handle *pcap.Handle, iface *net.Interface, srcIP, dstIP net.
 		HwAddressSize:     6,
 		ProtAddressSize:   4,
 		Operation:         layers.ARPRequest,
-		SourceHwAddress:   []byte(iface.HardwareAddr),
+		SourceHwAddress:   []byte(srcMAC),
 		SourceProtAddress: []byte(srcIP.To4()),
 		DstHwAddress:      []byte{0, 0, 0, 0, 0, 0},
 		DstProtAddress:    []byte(dstIP.To4()),
@@ -340,5 +425,5 @@ func sendARPRequest(handle *pcap.Handle, iface *net.Interface, srcIP, dstIP net.
 	if err := gopacket.SerializeLayers(buf, opts, &eth, &arp); err != nil {
 		return err
 	}
-	return handle.WritePacketData(buf.Bytes())
+	return transport.WritePacketData(buf.Bytes())
 }
