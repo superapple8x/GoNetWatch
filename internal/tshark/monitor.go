@@ -5,140 +5,133 @@ import (
 	"context"
 	"fmt"
 	"gonetwatch/internal/models"
-	"os"
 	"os/exec"
 	"strconv"
 	"strings"
 	"time"
 )
 
-// StartCapture begins the tshark process and streams parsed packets to the out channel.
-func StartCapture(ctx context.Context, interfaceName string, captureFilter string, out chan<- models.PacketData) error {
-	// Construct the tshark command
-	// -l: flush stdout after each packet
-	// -n: disable name resolution
-	// -T fields: output specific fields (TSV by default)
-	// -e ...: fields to extract
-	args := []string{
-		"-l", "-n", "-T", "fields",
-		// Field order MUST match the parsing logic below
-		"-e", "frame.len", // 0
-		"-e", "ip.src", // 1
-		"-e", "ip.dst", // 2
-		"-e", "tcp.srcport", // 3
-		"-e", "tcp.dstport", // 4
-		"-e", "udp.srcport", // 5
-		"-e", "udp.dstport", // 6
-		"-e", "dns.qry.name", // 7
-		"-e", "tls.handshake.extensions_server_name", // 8
-		"-e", "http.host", // 9
-		"-e", "eth.dst", // 10
+var fields = [...]string{
+	"frame.time_epoch", "frame.len", "ip.src", "ip.dst",
+	"tcp.srcport", "tcp.dstport", "udp.srcport", "udp.dstport",
+	"dns.qry.name", "tls.handshake.extensions_server_name", "http.host",
+	"eth.dst", "arp.src.proto_ipv4", "arp.dst.proto_ipv4",
+	"ipv6.src", "ipv6.dst",
+}
+
+// Capture runs until cancellation or failure. The callback receives only valid frames.
+func Capture(ctx context.Context, iface, filter string, accept func(models.PacketData), rejected func()) error {
+	args := []string{"-i", iface, "-l", "-n", "-T", "fields", "-E", "occurrence=f"}
+	for _, field := range fields {
+		args = append(args, "-e", field)
 	}
-
-	if interfaceName != "" {
-		args = append([]string{"-i", interfaceName}, args...)
+	if filter != "" {
+		args = append(args, "-f", filter)
 	}
+	return stream(ctx, exec.CommandContext(ctx, "tshark", args...), accept, rejected)
+}
 
-	if captureFilter != "" {
-		args = append(args, "-f", captureFilter)
-	}
+// Keep diagnostics bounded even for long sessions with repeated warnings.
+type diagnostics struct{ strings.Builder }
 
-	cmd := exec.CommandContext(ctx, "tshark", args...)
+func (d *diagnostics) Write(b []byte) (int, error) {
+	d.Builder.Write(b[:min(len(b), 4096-d.Len())])
+	return len(b), nil
+}
 
-	cmd.Stderr = os.Stderr
-
-	stdout, err := cmd.StdoutPipe()
+func stream(ctx context.Context, cmd *exec.Cmd, accept func(models.PacketData), rejected func()) error {
+	var stderr diagnostics
+	cmd.Stderr = &stderr
+	out, err := cmd.StdoutPipe()
 	if err != nil {
-		return fmt.Errorf("failed to get stdout pipe: %v", err)
+		return fmt.Errorf("tshark stdout: %w", err)
 	}
-
 	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("failed to start tshark: %v", err)
+		return fmt.Errorf("start tshark: %w", err)
 	}
-
-	go func() {
-		scanner := bufio.NewScanner(stdout)
-
-		// Wait for command to finish
-		defer func() {
-			cmd.Wait()
-		}()
-
-		for scanner.Scan() {
-			line := scanner.Text()
-			if line == "" {
-				continue
-			}
-
-			// Tshark -T fields uses tab as default separator
-			fields := strings.Split(line, "\t")
-
-			// Ensure we have enough fields (we asked for 11 fields)
-			if len(fields) < 11 {
-				continue
-			}
-
-			// Parse the fields into PacketData
-			pkt := models.PacketData{
-				Timestamp: time.Now(),
-			}
-
-			// 0: frame.len
-			if len(fields[0]) > 0 {
-				if l, err := strconv.Atoi(fields[0]); err == nil {
-					pkt.Length = l
-				}
-			}
-
-			// 1: ip.src
-			pkt.SrcIP = fields[1]
-
-			// 2: ip.dst
-			pkt.DstIP = fields[2]
-
-			// Determine Protocol & Ports
-			// 3: tcp.srcport, 4: tcp.dstport
-			if len(fields[3]) > 0 {
-				pkt.Protocol = "TCP"
-				pkt.SrcPort, _ = strconv.Atoi(fields[3])
-				pkt.DstPort, _ = strconv.Atoi(fields[4])
-			} else if len(fields[5]) > 0 {
-				// 5: udp.srcport, 6: udp.dstport
-				pkt.Protocol = "UDP"
-				pkt.SrcPort, _ = strconv.Atoi(fields[5])
-				pkt.DstPort, _ = strconv.Atoi(fields[6])
-			} else {
-				pkt.Protocol = "OTHER"
-			}
-
-			// Layer 7 Metadata (Phase 5)
-			// Priority: TLS SNI > DNS > HTTP
-			// Note: tshark might return multiple comma-separated values for a field if multiple layers match
-			// We usually take the first one.
-
-			// 8: tls.handshake.extensions_server_name
-			if len(fields[8]) > 0 {
-				pkt.Hostname = strings.Split(fields[8], ",")[0]
-			} else if len(fields[7]) > 0 {
-				// 7: dns.qry.name
-				pkt.Hostname = strings.Split(fields[7], ",")[0]
-			} else if len(fields[9]) > 0 {
-				// 9: http.host
-				pkt.Hostname = strings.Split(fields[9], ",")[0]
-			}
-
-			// 10: eth.dst
-			pkt.EthDst = fields[10]
-
-			// Filter: If we didn't get IP src/dst, it might be a non-IP frame (ARP, etc)
-			// But we still want to count its bytes if possible.
-			// However, TrafficStats mainly keys off IP.
-			// Let's pass it if we have at least a length.
-			if pkt.Length > 0 {
-				out <- pkt
-			}
+	scanner := bufio.NewScanner(out)
+	scanner.Buffer(nil, 1024*1024)
+	for scanner.Scan() {
+		if ctx.Err() != nil {
+			break
 		}
-	}()
+		pkt, err := parsePacket(scanner.Text())
+		if err != nil {
+			rejected()
+			continue
+		}
+		accept(pkt)
+	}
+	if scanner.Err() != nil {
+		// A child blocked writing to an unread pipe would never exit on its own.
+		_ = cmd.Process.Kill()
+	}
+	err = cmd.Wait()
+	switch {
+	case ctx.Err() != nil:
+		return nil
+	case scanner.Err() != nil:
+		return fmt.Errorf("read tshark: %w", scanner.Err())
+	case err != nil:
+		return fmt.Errorf("tshark: %w: %s", err, strings.TrimSpace(stderr.String()))
+	default:
+		return fmt.Errorf("tshark stopped unexpectedly: %s", strings.TrimSpace(stderr.String()))
+	}
+}
 
-	return nil
+func parsePacket(line string) (models.PacketData, error) {
+	var p models.PacketData
+	f := strings.Split(line, "\t")
+	if len(f) != len(fields) {
+		return p, fmt.Errorf("unexpected field count: %d", len(f))
+	}
+	// Avoid float64 rounding of fractional epoch seconds.
+	whole, fraction, decimal := strings.Cut(f[0], ".")
+	sec, err := strconv.ParseUint(whole, 10, 63)
+	if err != nil || len(fraction) > 9 || (decimal && fraction == "") {
+		return p, fmt.Errorf("invalid epoch")
+	}
+	ns, err := strconv.ParseUint(fraction+strings.Repeat("0", 9-len(fraction)), 10, 32)
+	if err != nil {
+		return p, err
+	}
+	p.Timestamp = time.Unix(int64(sec), int64(ns))
+	length, err := strconv.ParseUint(f[1], 10, 31)
+	if err != nil || length == 0 {
+		return p, fmt.Errorf("invalid frame length")
+	}
+	p.Length = int(length)
+	p.SrcIP, p.DstIP = f[2], f[3]
+	if p.SrcIP == "" && p.DstIP == "" {
+		p.SrcIP, p.DstIP = f[14], f[15]
+	}
+	if p.SrcIP == "" {
+		p.SrcIP = f[12]
+	}
+	if p.DstIP == "" {
+		p.DstIP = f[13]
+	}
+	p.Protocol = "OTHER"
+	for i, proto := range []string{"TCP", "UDP"} {
+		src, dst := f[4+i*2], f[5+i*2]
+		if src == "" && dst == "" {
+			continue
+		}
+		s, e1 := strconv.ParseUint(src, 10, 16)
+		d, e2 := strconv.ParseUint(dst, 10, 16)
+		if e1 != nil || e2 != nil {
+			return p, fmt.Errorf("invalid %s ports", proto)
+		}
+		p.Protocol, p.SrcPort, p.DstPort = proto, int(s), int(d)
+		break
+	}
+	p.Hostname = f[9]
+	if p.Hostname == "" {
+		p.Hostname = f[8]
+	}
+	if p.Hostname == "" {
+		p.Hostname = f[10]
+	}
+	p.EthDst = f[11]
+	return p, nil
 }

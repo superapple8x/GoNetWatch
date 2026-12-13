@@ -4,72 +4,79 @@ import (
 	"gonetwatch/internal/analysis"
 	"time"
 
-	"github.com/charmbracelet/bubbles/table"
 	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
 )
 
 type AnalysisModel struct {
-	stats         *analysis.TrafficStats
-	bps           float64
-	pps           float64
-	topTalkers    []analysis.IPStat
-	protocols     []analysis.ProtocolStat
-	portStats     []analysis.PortStat
-	table         table.Model
-	interfaceName string
-	mitmTarget    string
+	Settings                 Settings
+	stats                    *analysis.TrafficStats
+	metrics                  analysis.TrafficMetrics
+	rejected, dropped        uint64
+	totalBytes, totalPackets int64
+	tab, graph, span, offset int
+	frozen, sortName         bool
+	activeOnly, otherPorts   bool
+	raw, reverse, local      bool
+	fullscreen, smooth       bool
+	overlay                  string
+	snapshot                 string
+	elapsed                  time.Duration
+	filtering                bool
+	filter                   string
+	topTalkers               []analysis.IPStat
+	protocols                []analysis.ProtocolStat
+	portStats                []analysis.PortStat
+	interfaceName            string
+	mitmTarget               string
 
 	// Phase 5: Deep Inspection
 	domainLog []analysis.DomainEntry
 	alerts    []analysis.Alert
 
+	// Target liveness (MITM mode). targetOnline reflects the spoof
+	// state (not just raw silence): suspect-quiet shows as online until
+	// the supervisor confirms offline and pauses. Display only — the
+	// supervisor owns pause/resume.
+	targetTimeout time.Duration
+	targetOnline  bool
+	targetSuspect bool
+	targetIdle    time.Duration
+	isPaused      func() bool
+
 	// UI State
-	width       int
-	height      int
-	quitting    bool
-	reportSaved bool
-	reportPath  string
+	width      int
+	height     int
+	quitting   bool
+	SaveReport bool
 }
 
-func NewAnalysisModel(stats *analysis.TrafficStats, iface string, mitmTarget string) AnalysisModel {
-	columns := []table.Column{
-		{Title: "Source IP", Width: 20},
-		{Title: "Bytes", Width: 15},
-	}
-
-	t := table.New(
-		table.WithColumns(columns),
-		table.WithFocused(false),
-		table.WithHeight(10),
-	)
-
-	s := table.DefaultStyles()
-	s.Header = s.Header.
-		BorderStyle(lipgloss.NormalBorder()).
-		BorderForeground(lipgloss.Color("240")).
-		BorderBottom(true).
-		Bold(true)
-	s.Selected = s.Selected.
-		Foreground(lipgloss.Color("229")).
-		Background(lipgloss.Color("57")).
-		Bold(false)
-	t.SetStyles(s)
-
+func NewAnalysisModel(stats *analysis.TrafficStats, iface string, mitmTarget string, targetTimeout time.Duration) AnalysisModel {
 	return AnalysisModel{
+		Settings:      DefaultSettings(),
 		stats:         stats,
 		interfaceName: iface,
-		table:         t,
+		span:          1,
+		smooth:        true,
 		mitmTarget:    mitmTarget,
+		targetTimeout: targetTimeout,
+		targetOnline:  true,
 	}
+}
+
+// SetPauseChecker wires the spoof-engine pause state into the display so
+// the TUI reports OFFLINE only when spoofing is actually paused (the
+// supervisor confirms with an ARP probe before pausing). Call before
+// passing the model to tea.NewProgram. Nil is allowed (passive display).
+func (m *AnalysisModel) SetPauseChecker(fn func() bool) {
+	m.isPaused = fn
 }
 
 func (m AnalysisModel) Init() tea.Cmd {
-	return tickCmd()
+	return m.tickCmd()
 }
 
-func tickCmd() tea.Cmd {
-	return tea.Tick(250*time.Millisecond, func(t time.Time) tea.Msg {
+func (m AnalysisModel) tickCmd() tea.Cmd {
+	return tea.Tick(time.Duration(m.Settings.RefreshMS)*time.Millisecond, func(t time.Time) tea.Msg {
 		return TickMsg(t)
 	})
 }

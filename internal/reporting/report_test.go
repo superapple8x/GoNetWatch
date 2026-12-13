@@ -9,18 +9,6 @@ import (
 	"time"
 )
 
-func waitForDomains(t *testing.T, stats *analysis.TrafficStats, want int) {
-	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if len(stats.GetAllDomains()) >= want {
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	t.Fatalf("timed out waiting for %d domains, got %d", want, len(stats.GetAllDomains()))
-}
-
 func TestGenerateSessionReport(t *testing.T) {
 	// Setup mock stats
 	stats := analysis.NewTrafficStats()
@@ -45,7 +33,7 @@ func TestGenerateSessionReport(t *testing.T) {
 		DstPort:  53,
 	}
 	stats.ProcessPacket(pkt2)
-	waitForDomains(t, stats, 2)
+	stats.Close()
 
 	// Generate report
 	filename, err := GenerateSessionReport(stats, "html")
@@ -86,7 +74,8 @@ func TestReportReadableFormatting(t *testing.T) {
 	stats.ProcessPacket(models.PacketData{SrcIP: "10.0.0.1", DstIP: "1.1.1.1", Length: 2048, Protocol: "TCP", SrcPort: 12345, DstPort: 443, Hostname: "video.example.com"})
 	stats.ProcessPacket(models.PacketData{SrcIP: "10.0.0.2", DstIP: "8.8.8.8", Length: 1024, Protocol: "UDP", SrcPort: 54321, DstPort: 53, Hostname: "dns.example.org"})
 	stats.ProcessPacket(models.PacketData{SrcIP: "10.0.0.1", DstIP: "9.9.9.9", Length: 512, Protocol: "TCP", SrcPort: 12345, DstPort: 80})
-	waitForDomains(t, stats, 2)
+	stats.RecordParseError()
+	stats.Close()
 
 	meta := SessionMeta{Interface: "eth0", MitmTarget: "10.0.0.1", StartTime: time.Now().Add(-90 * time.Second), EndTime: time.Now()}
 	filename, err := GenerateSessionReportWithMeta(stats, meta, "html")
@@ -102,11 +91,13 @@ func TestReportReadableFormatting(t *testing.T) {
 	html := string(raw)
 
 	checks := []string{
+		"Parse errors: 1",
+		"Analysis drops: 0",
 		"data-theme=\"dark\"",
 		"eth0",
 		"10.0.0.1", // mitm target + talker
 		"Total data",
-		"2.0 KB",   // human bytes for a talker (2048+512=2560 -> 2.5 KB; 2048 alone -> 2.0 KB)
+		"2.0 KB", // human bytes for a talker (2048+512=2560 -> 2.5 KB; 2048 alone -> 2.0 KB)
 		"Protocols",
 		"Top ports",
 		"443",
@@ -132,7 +123,7 @@ func TestReportEscapesHTML(t *testing.T) {
 	stats := analysis.NewTrafficStats()
 	evil := `<script>alert("x")</script>.example.com`
 	stats.ProcessPacket(models.PacketData{SrcIP: "10.0.0.9", DstIP: "1.1.1.1", Length: 100, Protocol: "TCP", DstPort: 443, Hostname: evil})
-	waitForDomains(t, stats, 1)
+	stats.Close()
 
 	filename, err := GenerateSessionReport(stats, "html")
 	if err != nil {

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"sync"
 	"time"
 
 	"github.com/google/gopacket"
@@ -19,7 +20,9 @@ type Engine struct {
 	TargetMAC     net.HardwareAddr
 	GatewayMAC    net.HardwareAddr
 	HostMAC       net.HardwareAddr
-	
+
+	mu        sync.RWMutex // Guards paused + TargetMAC/GatewayMAC
+	paused    bool
 	handle    *pcap.Handle
 	stopChan  chan struct{}
 	isRunning bool
@@ -105,6 +108,9 @@ func (e *Engine) spoofLoop() {
 		case <-e.stopChan:
 			return
 		case <-ticker.C:
+			if e.IsPaused() {
+				continue
+			}
 			if err := e.sendSpoofPackets(); err != nil {
 				log.Printf("Error sending spoof packets: %v", err)
 			}
@@ -112,16 +118,100 @@ func (e *Engine) spoofLoop() {
 	}
 }
 
+// Pause suspends spoof packet emission (e.g. target confirmed offline).
+// The loop keeps running so Resume takes effect immediately.
+func (e *Engine) Pause() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if !e.paused {
+		e.paused = true
+		log.Println("Spoofer paused (target offline)")
+	}
+}
+
+// Resume re-enables spoof packet emission.
+func (e *Engine) Resume() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.paused {
+		e.paused = false
+		log.Println("Spoofer resumed (target back online)")
+	}
+}
+
+// IsPaused reports whether spoof emission is currently suspended.
+func (e *Engine) IsPaused() bool {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.paused
+}
+
+// UpdateTargetMAC replaces the cached target MAC (e.g. after the target
+// reconnects with a different NIC / DHCP lease reuses the IP).
+// Nil is ignored.
+func (e *Engine) UpdateTargetMAC(mac net.HardwareAddr) {
+	if mac == nil {
+		return
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.TargetMAC = mac
+}
+
+// Snapshot of the cached target MAC (locked read for cross-goroutine use).
+func (e *Engine) GetTargetMAC() net.HardwareAddr {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.TargetMAC
+}
+
+// HealGateway restores the gateway's legitimate ARP mapping for the target
+// (cached real TargetMAC -> TargetIP) with a short corrective burst.
+// Called once when the target is declared offline so the poisoned gateway
+// stops delivering the dead target's downlink to us immediately instead of
+// waiting for its ARP entry to age out. No-op when the engine was never
+// started (no pcap handle).
+func (e *Engine) HealGateway() {
+	e.mu.RLock()
+	targetMAC := e.TargetMAC
+	targetIP := e.TargetIP
+	gatewayMAC := e.GatewayMAC
+	gatewayIP := e.GatewayIP
+	handle := e.handle
+	e.mu.RUnlock()
+
+	if handle == nil || targetMAC == nil || gatewayMAC == nil ||
+		targetIP == nil || gatewayIP == nil {
+		return
+	}
+	log.Printf("Healing gateway ARP for %s", targetIP)
+	for i := 0; i < 3; i++ {
+		if err := e.sendARP(targetMAC, targetIP, gatewayMAC, gatewayIP); err != nil {
+			log.Printf("Gateway heal failed: %v", err)
+			return
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
 func (e *Engine) sendSpoofPackets() error {
+	e.mu.RLock()
+	hostMAC := e.HostMAC
+	gatewayIP := e.GatewayIP
+	targetMAC := e.TargetMAC
+	targetIP := e.TargetIP
+	gatewayMAC := e.GatewayMAC
+	e.mu.RUnlock()
+
 	// Tell Target that WE are the Gateway
 	// SrcMAC: Host, SrcIP: Gateway -> DstMAC: Target
-	if err := e.sendARP(e.HostMAC, e.GatewayIP, e.TargetMAC, e.TargetIP); err != nil {
+	if err := e.sendARP(hostMAC, gatewayIP, targetMAC, targetIP); err != nil {
 		return err
 	}
 
 	// Tell Gateway that WE are the Target
 	// SrcMAC: Host, SrcIP: Target -> DstMAC: Gateway
-	if err := e.sendARP(e.HostMAC, e.TargetIP, e.GatewayMAC, e.GatewayIP); err != nil {
+	if err := e.sendARP(hostMAC, targetIP, gatewayMAC, gatewayIP); err != nil {
 		return err
 	}
 	return nil
@@ -129,10 +219,16 @@ func (e *Engine) sendSpoofPackets() error {
 
 func (e *Engine) cleanup() {
 	log.Println("Restoring network (Unspoofing)...")
+	e.mu.RLock()
+	targetMAC := e.TargetMAC
+	gatewayMAC := e.GatewayMAC
+	targetIP := e.TargetIP
+	gatewayIP := e.GatewayIP
+	e.mu.RUnlock()
 	// Tell Target the REAL Gateway MAC
 	for i := 0; i < 3; i++ {
-		_ = e.sendARP(e.GatewayMAC, e.GatewayIP, e.TargetMAC, e.TargetIP)
-		_ = e.sendARP(e.TargetMAC, e.TargetIP, e.GatewayMAC, e.GatewayIP)
+		_ = e.sendARP(gatewayMAC, gatewayIP, targetMAC, targetIP)
+		_ = e.sendARP(targetMAC, targetIP, gatewayMAC, gatewayIP)
 		time.Sleep(100 * time.Millisecond)
 	}
 }

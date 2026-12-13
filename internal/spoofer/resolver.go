@@ -12,8 +12,14 @@ import (
 )
 
 // GetMAC resolves the MAC address for a given IP on the specified network interface.
-// It sends an ARP broadcast request and waits for a reply.
+// It sends an ARP broadcast request and waits for a reply (3s timeout).
 func GetMAC(ipStr string, interfaceName string) (net.HardwareAddr, error) {
+	return GetMACWithTimeout(ipStr, interfaceName, 3*time.Second)
+}
+
+// GetMACWithTimeout resolves the MAC address with a caller-controlled timeout.
+// A short timeout (e.g. 2s) is suitable for periodic liveness probes.
+func GetMACWithTimeout(ipStr string, interfaceName string, timeout time.Duration) (net.HardwareAddr, error) {
 	targetIP := net.ParseIP(ipStr)
 	if targetIP == nil {
 		return nil, fmt.Errorf("invalid IP address: %s", ipStr)
@@ -86,9 +92,10 @@ func GetMAC(ipStr string, interfaceName string) (net.HardwareAddr, error) {
 	// Wait for reply
 	start := time.Now()
 	packetSource := gopacket.NewPacketSource(handle, handle.LinkType())
-	
-	// Set a timeout logic loop
-	timeout := 3 * time.Second
+
+	if timeout <= 0 {
+		timeout = 3 * time.Second
+	}
 
 	for {
 		if time.Since(start) > timeout {

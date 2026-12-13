@@ -3,6 +3,7 @@ package analysis
 import (
 	"fmt"
 	"gonetwatch/internal/models"
+	"math"
 	"sync"
 	"time"
 )
@@ -14,6 +15,8 @@ const (
 	AnomalyBroadcastStorm AnomalyType = "BROADCAST_STORM"
 	AnomalyUnsecure       AnomalyType = "UNSECURE_PROTOCOL"
 	AnomalyDoS            AnomalyType = "POSSIBLE_DOS"
+	AnomalyTargetOffline  AnomalyType = "TARGET_OFFLINE"
+	AnomalyTargetBack     AnomalyType = "TARGET_RECONNECTED"
 )
 
 // Config holds configuration for the anomaly detector.
@@ -58,8 +61,7 @@ type AnomalyDetector struct {
 	unsecureAlerts map[string]time.Time // key: "IP:port" -> last alert time
 
 	// DoS Detection (per-IP packet rate)
-	ipPacketCount map[string]int       // IP -> packet count
-	ipWindow      map[string]time.Time // IP -> window start time
+	rates map[string]*sourceRate
 
 	// Alert History (circular buffer for UI)
 	alerts    []Alert
@@ -67,6 +69,9 @@ type AnomalyDetector struct {
 
 	// Full Alert History for Report
 	allAlerts []Alert
+
+	// Target liveness alerts (set once per offline episode, no spam).
+	targetOffline map[string]bool
 
 	lastCleanup time.Time
 }
@@ -76,12 +81,11 @@ func NewAnomalyDetector(cfg Config) *AnomalyDetector {
 	return &AnomalyDetector{
 		config:         cfg,
 		unsecureAlerts: make(map[string]time.Time),
-		ipPacketCount:  make(map[string]int),
-		ipWindow:       make(map[string]time.Time),
+		rates:          make(map[string]*sourceRate),
 		alerts:         make([]Alert, 0),
 		maxAlerts:      20, // Keep last 20 alerts
 		allAlerts:      make([]Alert, 0),
-		lastCleanup:    time.Now(),
+		targetOffline:  make(map[string]bool),
 	}
 }
 
@@ -90,10 +94,13 @@ func (ad *AnomalyDetector) ProcessPacket(pkt models.PacketData) {
 	ad.mu.Lock()
 	defer ad.mu.Unlock()
 
-	now := time.Now()
+	now := pkt.Timestamp
+	if now.IsZero() {
+		now = time.Now()
+	}
 
 	// Lazy cleanup
-	if now.Sub(ad.lastCleanup) > ad.config.CleanupInterval {
+	if ad.lastCleanup.IsZero() || now.Sub(ad.lastCleanup) > ad.config.CleanupInterval {
 		ad.cleanup(now)
 		ad.lastCleanup = now
 	}
@@ -118,10 +125,9 @@ func (ad *AnomalyDetector) cleanup(now time.Time) {
 	}
 
 	// Cleanup DoS tracking
-	for ip, windowStart := range ad.ipWindow {
-		if now.Sub(windowStart) > ad.config.DataRetention {
-			delete(ad.ipWindow, ip)
-			delete(ad.ipPacketCount, ip)
+	for ip, rate := range ad.rates {
+		if now.Sub(rate.start) > ad.config.DataRetention {
+			delete(ad.rates, ip)
 		}
 	}
 }
@@ -131,7 +137,7 @@ func (ad *AnomalyDetector) detectBroadcastStorm(pkt models.PacketData, now time.
 	// Check if destination MAC is broadcast address
 	if pkt.EthDst == "ff:ff:ff:ff:ff:ff" {
 		// Reset counter if window expired
-		if now.Sub(ad.broadcastWindow) > time.Second {
+		if now.Sub(ad.broadcastWindow) >= time.Second {
 			ad.broadcastCount = 0
 			ad.broadcastWindow = now
 		}
@@ -180,39 +186,102 @@ func (ad *AnomalyDetector) detectUnsecureProtocol(pkt models.PacketData, now tim
 	}
 }
 
-// detectDoS checks for single-source high packet rate.
+type sourceRate struct {
+	start                 time.Time
+	count, samples, limit int
+	mean, variance        float64
+	alerted               bool
+}
+
+// Learn from consecutive, completed seconds. A quiet gap restarts training.
+// After warm-up, exclude spikes so they cannot raise their own threshold.
+func (r *sourceRate) advance(now time.Time, floor int) {
+	if r.start.IsZero() || now.Sub(r.start) >= 2*time.Second {
+		*r = sourceRate{start: now, limit: floor}
+		return
+	}
+	if r.samples < 30 || r.count <= r.limit {
+		delta := float64(r.count) - r.mean
+		alpha := 1 / float64(min(30, r.samples+1))
+		r.mean += alpha * delta
+		r.variance = (1 - alpha) * (r.variance + alpha*delta*delta)
+		r.samples++
+	}
+	if r.samples >= 30 {
+		r.limit = max(floor, int(math.Ceil(r.mean+max(4*math.Sqrt(r.variance), r.mean*0.5))))
+	}
+	r.alerted = r.alerted && r.count > r.limit
+	r.start = r.start.Add(time.Second)
+	r.count = 0
+}
+
 func (ad *AnomalyDetector) detectDoS(pkt models.PacketData, now time.Time) {
 	if pkt.SrcIP == "" {
 		return
 	}
 
-	// Initialize window if not exists
-	if _, exists := ad.ipWindow[pkt.SrcIP]; !exists {
-		ad.ipWindow[pkt.SrcIP] = now
-		ad.ipPacketCount[pkt.SrcIP] = 0
+	r := ad.rates[pkt.SrcIP]
+	if r == nil {
+		r = &sourceRate{}
+		ad.rates[pkt.SrcIP] = r
 	}
-
-	// Reset counter if window expired
-	if now.Sub(ad.ipWindow[pkt.SrcIP]) > time.Second {
-		ad.ipPacketCount[pkt.SrcIP] = 0
-		ad.ipWindow[pkt.SrcIP] = now
+	if r.start.IsZero() || now.Sub(r.start) >= time.Second {
+		r.advance(now, ad.config.DoSThreshold)
 	}
-
-	ad.ipPacketCount[pkt.SrcIP]++
-
-	// Trigger alert if threshold exceeded
-	if ad.ipPacketCount[pkt.SrcIP] > ad.config.DoSThreshold {
+	if now.Before(r.start) {
+		return
+	}
+	r.count++
+	if r.count > r.limit && !r.alerted {
+		message := fmt.Sprintf("%s: %d packets in 1s (limit %d)", pkt.SrcIP, r.count, r.limit)
+		if r.samples >= 30 {
+			message += fmt.Sprintf(" · baseline %.0f pps", r.mean)
+		}
 		alert := Alert{
 			Type:      AnomalyDoS,
 			Source:    pkt.SrcIP,
-			Message:   fmt.Sprintf("High packet rate from %s: %d pps", pkt.SrcIP, ad.ipPacketCount[pkt.SrcIP]),
+			Message:   message,
 			Timestamp: now,
 		}
 		ad.addAlert(alert)
-		// Reset to avoid spam
-		ad.ipPacketCount[pkt.SrcIP] = 0
-		ad.ipWindow[pkt.SrcIP] = now
+		r.alerted = true
 	}
+}
+
+// ReportTargetOffline records a TARGET_OFFLINE alert once per episode.
+// Repeated calls for the same IP are no-ops until ReportTargetBack.
+func (ad *AnomalyDetector) ReportTargetOffline(ip string, idle time.Duration) {
+	ad.mu.Lock()
+	defer ad.mu.Unlock()
+
+	if ad.targetOffline[ip] {
+		return
+	}
+	ad.targetOffline[ip] = true
+	ad.addAlert(Alert{
+		Type:      AnomalyTargetOffline,
+		Source:    ip,
+		Message:   fmt.Sprintf("Target %s offline: no traffic for %ds, spoofing paused", ip, int(idle.Seconds())),
+		Timestamp: time.Now(),
+	})
+}
+
+// ReportTargetBack records a TARGET_RECONNECTED alert and clears the
+// offline flag so a future outage alerts again. No-op if not offline.
+func (ad *AnomalyDetector) ReportTargetBack(ip string) {
+	ad.mu.Lock()
+	defer ad.mu.Unlock()
+
+	if !ad.targetOffline[ip] {
+		return
+	}
+	delete(ad.targetOffline, ip)
+	ad.addAlert(Alert{
+		Type:      AnomalyTargetBack,
+		Source:    ip,
+		Message:   fmt.Sprintf("Target %s reconnected, spoofing resumed", ip),
+		Timestamp: time.Now(),
+	})
 }
 
 // addAlert adds an alert to the history (circular buffer).
@@ -232,21 +301,40 @@ func (ad *AnomalyDetector) GetRecentAlerts(limit int) []Alert {
 	ad.mu.Lock()
 	defer ad.mu.Unlock()
 
+	return ad.recentAlertsLocked(limit, nil)
+}
+
+// GetRecentSecurityAlerts returns recent alerts excluding target-liveness
+// episodes (TARGET_OFFLINE/TARGET_RECONNECTED), which have dedicated UI.
+// This keeps one flap from evicting DoS/broadcast/unsecure alerts.
+func (ad *AnomalyDetector) GetRecentSecurityAlerts(limit int) []Alert {
+	ad.mu.Lock()
+	defer ad.mu.Unlock()
+
+	exclude := map[AnomalyType]bool{AnomalyTargetOffline: true, AnomalyTargetBack: true}
+	return ad.recentAlertsLocked(limit, exclude)
+}
+
+func (ad *AnomalyDetector) recentAlertsLocked(limit int, exclude map[AnomalyType]bool) []Alert {
 	if len(ad.alerts) == 0 {
 		return []Alert{}
 	}
 
-	// Return last N alerts (newest last)
-	start := 0
-	if len(ad.alerts) > limit {
-		start = len(ad.alerts) - limit
+	// Walk newest-first, collecting non-excluded alerts.
+	collected := make([]Alert, 0, limit)
+	for i := len(ad.alerts) - 1; i >= 0 && len(collected) < limit; i-- {
+		if exclude[ad.alerts[i].Type] {
+			continue
+		}
+		collected = append(collected, ad.alerts[i])
 	}
 
-	// Make a copy to avoid race conditions
-	result := make([]Alert, len(ad.alerts)-start)
-	copy(result, ad.alerts[start:])
+	// Restore chronological order (newest last, as before).
+	for i, j := 0, len(collected)-1; i < j; i, j = i+1, j-1 {
+		collected[i], collected[j] = collected[j], collected[i]
+	}
 
-	return result
+	return collected
 }
 
 // GetAllAlerts returns all alerts generated during the session.

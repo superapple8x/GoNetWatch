@@ -73,39 +73,40 @@ type alertRow struct {
 
 // reportData is the template model. SVG fields are pre-escaped template.HTML.
 type reportData struct {
-	Title         string
-	GeneratedAt   string
-	FileStamp     string
-	Interface     string
-	MitmTarget    string
-	StartStr      string
-	EndStr        string
-	DurationStr   string
-	TotalBytes    int64
-	TotalHuman    string
-	TotalPackets  int64
-	AvgBps        float64
-	AvgBpsHuman   string
-	AvgPps        float64
-	UniqueDomains int
-	AlertCount    int
-	Talkers       []talkerRow
-	Protocols     []protoRow
-	Ports         []portRow
-	Domains       []domainRow
-	SNICount      int
-	DNSCount      int
-	HTTPCount     int
-	OtherCount    int
-	Alerts        []alertRow
-	ProtoSVG      template.HTML
-	TalkerSVG     template.HTML
-	ChartJSON     template.JS
-	HasTalkers    bool
-	HasProtocols  bool
-	HasPorts      bool
-	HasDomains    bool
-	HasAlerts     bool
+	Title                      string
+	GeneratedAt                string
+	FileStamp                  string
+	Interface                  string
+	MitmTarget                 string
+	StartStr                   string
+	EndStr                     string
+	DurationStr                string
+	TotalBytes                 int64
+	TotalHuman                 string
+	TotalPackets               int64
+	ParseErrors, AnalysisDrops uint64
+	AvgBps                     float64
+	AvgBpsHuman                string
+	AvgPps                     float64
+	UniqueDomains              int
+	AlertCount                 int
+	Talkers                    []talkerRow
+	Protocols                  []protoRow
+	Ports                      []portRow
+	Domains                    []domainRow
+	SNICount                   int
+	DNSCount                   int
+	HTTPCount                  int
+	OtherCount                 int
+	Alerts                     []alertRow
+	ProtoSVG                   template.HTML
+	TalkerSVG                  template.HTML
+	ChartJSON                  template.JS
+	HasTalkers                 bool
+	HasProtocols               bool
+	HasPorts                   bool
+	HasDomains                 bool
+	HasAlerts                  bool
 }
 
 // GenerateSessionReport generates a report of the session's activity.
@@ -137,7 +138,7 @@ func GenerateSessionReportWithMeta(stats *analysis.TrafficStats, meta SessionMet
 		end, start = start, end
 	}
 	durationSecs := end.Sub(start).Seconds()
-	if durationSecs < 1 {
+	if durationSecs <= 0 {
 		durationSecs = 1
 	}
 
@@ -156,6 +157,7 @@ func GenerateSessionReportWithMeta(stats *analysis.TrafficStats, meta SessionMet
 	ports := stats.GetTopPorts(10)
 
 	data := buildReportData(meta, start, end, now, fileStamp, durationSecs, totalBytes, totalPackets, domains, alerts, talkers, protocols, ports)
+	data.ParseErrors, data.AnalysisDrops = stats.LossCounts()
 
 	tmpl, err := template.New("report").Parse(reportTemplate)
 	if err != nil {
@@ -166,10 +168,12 @@ func GenerateSessionReportWithMeta(stats *analysis.TrafficStats, meta SessionMet
 	if err != nil {
 		return "", err
 	}
-	defer file.Close()
-
 	if err := tmpl.Execute(file, data); err != nil {
+		_ = file.Close()
 		return "", fmt.Errorf("failed to render report: %v", err)
+	}
+	if err := file.Close(); err != nil {
+		return "", fmt.Errorf("close report: %w", err)
 	}
 
 	return filename, nil
@@ -584,12 +588,13 @@ a{color:var(--blue)}
   <h1>{{.Title}}</h1>
   <p class="sub">Generated <span class="mono">{{.GeneratedAt}}</span> &middot; Session <span class="mono">{{.StartStr}} &rarr; {{.EndStr}}</span> ({{.DurationStr}})</p>
   <p class="sub">Interface <span class="mono">{{if .Interface}}{{.Interface}}{{else}}unknown{{end}}</span>{{if .MitmTarget}} &middot; MITM target <span class="mono">{{.MitmTarget}}</span>{{end}}</p>
+  <p class="sub">Parse errors: {{.ParseErrors}} &middot; Analysis drops: {{.AnalysisDrops}} (included in packet totals)</p>
   <div class="kpis">
     <div class="kpi"><div class="k">Total data</div><div class="v">{{.TotalHuman}}</div><div class="s">{{.TotalBytes}} bytes</div></div>
     <div class="kpi"><div class="k">Packets</div><div class="v">{{.TotalPackets}}</div><div class="s">{{.AvgPps | printf "%.1f"}} pps avg</div></div>
     <div class="kpi"><div class="k">Avg rate</div><div class="v">{{.AvgBpsHuman}}</div><div class="s">over {{.DurationStr}}</div></div>
     <div class="kpi"><div class="k">Domains</div><div class="v">{{.UniqueDomains}}</div><div class="s">SNI {{.SNICount}} &middot; DNS {{.DNSCount}} &middot; HTTP {{.HTTPCount}}</div></div>
-    <div class="kpi"><div class="k">Alerts</div><div class="v">{{.AlertCount}}</div><div class="s">{{if .HasAlerts}}review below{{else}}system normal{{end}}</div></div>
+    <div class="kpi"><div class="k">Alerts</div><div class="v">{{.AlertCount}}</div><div class="s">{{if .HasAlerts}}review below{{else}}none recorded{{end}}</div></div>
   </div>
 </header>
 

@@ -4,6 +4,7 @@ import (
 	"gonetwatch/internal/models"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -34,26 +35,24 @@ type DomainEntry struct {
 
 // TrafficStats tracks network statistics.
 type TrafficStats struct {
-	mu            sync.Mutex // Protects basic stats
-	totalBytes    int64
-	totalPackets  int64
-	startTime     time.Time
-	windowBytes   int64
-	windowPackets int64
-	// smoothingWindowCount controls how many windows are averaged for bandwidth.
-	// Defaults to 4 (≈1s with the 250ms UI tick).
-	smoothingWindowCount int
-	bandwidthHistory     []float64
-	ipBandwidthHistory   map[string][]float64
-
-	// Per-IP Window Stats for Bandwidth Calculation
-	windowRxBytes map[string]int64
-	windowTxBytes map[string]int64
-
-	lastTick       time.Time
+	mu             sync.Mutex // Protects basic stats
+	totalBytes     int64
+	totalPackets   int64
+	startTime      time.Time
+	windows        [5]rateWindow // four completed quarters plus the open quarter
+	history        [HistorySize + 1]historyBucket
+	localIPs       map[string]bool
+	parseErrors    atomic.Uint64
+	analysisDrops  atomic.Uint64
+	workerDone     chan struct{}
 	ipBytes        map[string]int
 	protocolCounts map[string]int64
 	portBytes      map[int]int
+
+	// Target liveness: last time each IP sourced traffic.
+	// Guarded by mu. Used for passive offline detection. Deliberately
+	// source-only; see ProcessPacket.
+	lastSeen map[string]time.Time
 
 	// Phase 5: Deep Inspection (Async Pipeline)
 	analysisChan    chan models.PacketData
@@ -66,31 +65,29 @@ type TrafficStats struct {
 
 // TrafficMetrics holds calculated rates for a time window.
 type TrafficMetrics struct {
-	GlobalBps   float64
-	GlobalPps   float64
-	IPBps       map[string]float64 // Total BPS (Rx+Tx) per IP
-	DurationSec float64
+	DownloadBps, UploadBps float64
+	History                []Sample
+	GlobalBps              float64
+	GlobalPps              float64
+	IPBps                  map[string]float64 // Total BPS (Rx+Tx) per IP
+	DurationSec            float64
 }
 
 // NewTrafficStats creates a new TrafficStats instance.
 func NewTrafficStats() *TrafficStats {
 	now := time.Now()
 	s := &TrafficStats{
-		startTime:            now,
-		lastTick:             now,
-		ipBytes:              make(map[string]int),
-		protocolCounts:       make(map[string]int64),
-		portBytes:            make(map[int]int),
-		windowRxBytes:        make(map[string]int64),
-		windowTxBytes:        make(map[string]int64),
-		bandwidthHistory:     make([]float64, 0, 4),
-		ipBandwidthHistory:   make(map[string][]float64),
-		smoothingWindowCount: 4,
-		analysisChan:         make(chan models.PacketData, 2048), // Buffer for analysis
-		domainLog:            make([]DomainEntry, 0),
-		maxDomainLog:         50, // Keep last 50 domain entries for UI
-		allDomains:           make(map[string]DomainEntry),
-		anomalyDetector:      NewAnomalyDetector(DefaultConfig()),
+		startTime:       now,
+		ipBytes:         make(map[string]int),
+		protocolCounts:  make(map[string]int64),
+		portBytes:       make(map[int]int),
+		lastSeen:        make(map[string]time.Time),
+		workerDone:      make(chan struct{}),
+		analysisChan:    make(chan models.PacketData, 2048), // Buffer for analysis
+		domainLog:       make([]DomainEntry, 0),
+		maxDomainLog:    50, // Keep last 50 domain entries for UI
+		allDomains:      make(map[string]DomainEntry),
+		anomalyDetector: NewAnomalyDetector(DefaultConfig()),
 	}
 
 	// Start background analysis worker
@@ -104,17 +101,23 @@ func NewTrafficStats() *TrafficStats {
 func (s *TrafficStats) ProcessPacket(pkt models.PacketData) {
 	s.mu.Lock()
 
+	now := time.Now()
 	s.totalBytes += int64(pkt.Length)
 	s.totalPackets++
-	s.windowBytes += int64(pkt.Length)
-	s.windowPackets++
-
-	// Update Windowed Per-IP Stats
-	if pkt.SrcIP != "" {
-		s.windowTxBytes[pkt.SrcIP] += int64(pkt.Length)
+	if pkt.Timestamp.IsZero() {
+		pkt.Timestamp = now
 	}
-	if pkt.DstIP != "" {
-		s.windowRxBytes[pkt.DstIP] += int64(pkt.Length)
+	s.recordRate(pkt)
+
+	// Update target-liveness tracking.
+	// Sourced traffic ONLY (SrcIP). Traffic merely addressed TO an IP
+	// (DstIP) must not count: with MITM active the poisoned gateway keeps
+	// delivering downlink/retransmit packets for a dead target to us, and
+	// "who-has-X?" ARP requests arrive as DstIP==X. Counting those would
+	// keep a disconnected target looking alive forever (and reset the
+	// supervisor's consecutive-failure counter via intermittent trickle).
+	if pkt.SrcIP != "" {
+		s.lastSeen[pkt.SrcIP] = now
 	}
 
 	// Update Top Talkers (Source IP)
@@ -143,13 +146,25 @@ func (s *TrafficStats) ProcessPacket(pkt models.PacketData) {
 	select {
 	case s.analysisChan <- pkt:
 	default:
-		// Channel full: Drop packet for analysis ONLY.
-		// We already counted it for bandwidth stats, so accuracy is preserved.
+		s.analysisDrops.Add(1)
 	}
+}
+
+// Close drains accepted analysis work. Call once after the producer stops.
+func (s *TrafficStats) Close() {
+	close(s.analysisChan)
+	<-s.workerDone
+}
+
+func (s *TrafficStats) RecordParseError() { s.parseErrors.Add(1) }
+
+func (s *TrafficStats) LossCounts() (parseErrors, analysisDrops uint64) {
+	return s.parseErrors.Load(), s.analysisDrops.Load()
 }
 
 // analysisWorker processes packets for Deep Inspection and Anomaly Detection.
 func (s *TrafficStats) analysisWorker() {
+	defer close(s.workerDone)
 	for pkt := range s.analysisChan {
 		// 1. Domain Logging
 		if pkt.Hostname != "" {
@@ -164,7 +179,7 @@ func (s *TrafficStats) analysisWorker() {
 
 			entry := DomainEntry{
 				Hostname:  pkt.Hostname,
-				Timestamp: time.Now(),
+				Timestamp: pkt.Timestamp,
 				Source:    source,
 			}
 			s.domainLog = append(s.domainLog, entry)
@@ -187,70 +202,81 @@ func (s *TrafficStats) analysisWorker() {
 	}
 }
 
-// GetMetrics calculates and returns bandwidth metrics since the last call.
+const rateInterval = 250 * time.Millisecond
+
+type rateWindow struct {
+	index          int64
+	bytes, packets int64
+	ipBytes        map[string]int64
+}
+
+// Caller holds mu. A late frame can fill a recent bucket but never evict a newer one.
+func (s *TrafficStats) recordRate(pkt models.PacketData) {
+	elapsed := pkt.Timestamp.Sub(s.startTime)
+	if elapsed < 0 {
+		return
+	}
+	index := int64(elapsed / rateInterval)
+	s.recordHistory(index, pkt)
+	w := &s.windows[index%int64(len(s.windows))]
+	if w.index > index {
+		return
+	}
+	if w.index != index || w.ipBytes == nil {
+		*w = rateWindow{index: index, ipBytes: make(map[string]int64)}
+	}
+	w.bytes += int64(pkt.Length)
+	w.packets++
+	if pkt.SrcIP != "" {
+		w.ipBytes[pkt.SrcIP] += int64(pkt.Length)
+	}
+	if pkt.DstIP != "" && pkt.DstIP != pkt.SrcIP {
+		w.ipBytes[pkt.DstIP] += int64(pkt.Length)
+	}
+}
+
+// GetMetrics snapshots the last second of complete capture-time buckets.
+// Reads never reset counters, and idle intervals contribute zero.
 func (s *TrafficStats) GetMetrics() TrafficMetrics {
+	return s.metricsAt(time.Now())
+}
+
+func (s *TrafficStats) metricsAt(now time.Time) TrafficMetrics {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	now := time.Now()
-	duration := now.Sub(s.lastTick).Seconds()
-
-	metrics := TrafficMetrics{
-		IPBps:       make(map[string]float64),
-		DurationSec: duration,
+	end := int64(now.Sub(s.startTime) / rateInterval)
+	metrics := TrafficMetrics{IPBps: make(map[string]float64)}
+	if end <= 0 {
+		return metrics
 	}
-
-	if duration > 0 {
-		windowBps := (float64(s.windowBytes) * 8) / duration
-		s.bandwidthHistory = appendAndTrim(s.bandwidthHistory, windowBps, s.smoothingWindowCount)
-
-		// Global Stats (smoothed over recent windows)
-		metrics.GlobalBps = average(s.bandwidthHistory)
-		metrics.GlobalPps = float64(s.windowPackets) / duration
-
-		// Per-IP Stats
-		// We iterate over all IPs seen in this window (Rx or Tx)
-		// We can essentially union the keys from Rx and Tx maps
-		seenIPs := make(map[string]struct{})
-		for ip := range s.windowTxBytes {
-			seenIPs[ip] = struct{}{}
+	count := min(end, int64(len(s.windows)-1))
+	duration := (time.Duration(count) * rateInterval).Seconds()
+	metrics.DurationSec = duration
+	metrics.History = s.historyAt(end)
+	for _, sample := range metrics.History[len(metrics.History)-int(count):] {
+		metrics.DownloadBps += sample.Download / float64(count)
+		metrics.UploadBps += sample.Upload / float64(count)
+	}
+	for _, w := range s.windows {
+		if w.index < end-count || w.index >= end {
+			continue
 		}
-		for ip := range s.windowRxBytes {
-			seenIPs[ip] = struct{}{}
-		}
-
-		for ip := range seenIPs {
-			tx := s.windowTxBytes[ip]
-			rx := s.windowRxBytes[ip]
-			totalBits := float64(tx+rx) * 8
-			ipBps := totalBits / duration
-			s.ipBandwidthHistory[ip] = appendAndTrim(s.ipBandwidthHistory[ip], ipBps, s.smoothingWindowCount)
-		}
-
-		// For IPs not observed in this window, push a zero so their rate decays smoothly.
-		for ip := range s.ipBandwidthHistory {
-			if _, ok := seenIPs[ip]; !ok {
-				s.ipBandwidthHistory[ip] = appendAndTrim(s.ipBandwidthHistory[ip], 0, s.smoothingWindowCount)
-			}
-		}
-
-		// Compute smoothed averages, dropping stale zeroed entries to keep the map small.
-		for ip, history := range s.ipBandwidthHistory {
-			avg := average(history)
-			if avg == 0 && len(history) >= s.smoothingWindowCount {
-				delete(s.ipBandwidthHistory, ip)
-				continue
-			}
-			metrics.IPBps[ip] = avg
+		metrics.GlobalBps += float64(w.bytes) * 8 / duration
+		metrics.GlobalPps += float64(w.packets) / duration
+		for ip, bytes := range w.ipBytes {
+			metrics.IPBps[ip] += float64(bytes) * 8 / duration
 		}
 	}
 
-	// Reset window
-	s.windowBytes = 0
-	s.windowPackets = 0
-	s.windowTxBytes = make(map[string]int64)
-	s.windowRxBytes = make(map[string]int64)
-	s.lastTick = now
+	// Prune liveness entries unseen for over an hour so the map stays
+	// bounded by the active address space. (Only affects ~idle-since-start
+	// reporting for hosts quiet longer than the cutoff.)
+	for ip, t := range s.lastSeen {
+		if now.Sub(t) > time.Hour {
+			delete(s.lastSeen, ip)
+		}
+	}
 
 	return metrics
 }
@@ -262,50 +288,29 @@ func (s *TrafficStats) GetRates() (float64, float64) {
 	return m.GlobalBps, m.GlobalPps
 }
 
-// GetBandwidth returns the bandwidth in bits per second since the last call.
+// GetBandwidth returns the current bandwidth in bits per second.
 // Deprecated: Use GetMetrics instead.
 func (s *TrafficStats) GetBandwidth() float64 {
 	m := s.GetMetrics()
 	return m.GlobalBps
 }
 
-func appendAndTrim(history []float64, value float64, max int) []float64 {
-	if max <= 0 {
-		max = 1
-	}
-
-	history = append(history, value)
-	if len(history) > max {
-		history = history[len(history)-max:]
-	}
-	return history
-}
-
-func average(values []float64) float64 {
-	if len(values) == 0 {
-		return 0
-	}
-
-	var sum float64
-	for _, v := range values {
-		sum += v
-	}
-	return sum / float64(len(values))
-}
-
 // GetTopTalkers returns the top N IPs by volume.
 func (s *TrafficStats) GetTopTalkers(limit int) []IPStat {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 
 	// Convert map to slice
 	stats := make([]IPStat, 0, len(s.ipBytes))
 	for ip, bytes := range s.ipBytes {
 		stats = append(stats, IPStat{IP: ip, Bytes: bytes})
 	}
+	s.mu.Unlock()
 
 	// Sort descending by bytes
 	sort.Slice(stats, func(i, j int) bool {
+		if stats[i].Bytes == stats[j].Bytes {
+			return stats[i].IP < stats[j].IP
+		}
 		return stats[i].Bytes > stats[j].Bytes
 	})
 
@@ -337,15 +342,18 @@ func (s *TrafficStats) GetProtocolStats() []ProtocolStat {
 // GetTopPorts returns the top N ports by volume.
 func (s *TrafficStats) GetTopPorts(limit int) []PortStat {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 
 	stats := make([]PortStat, 0, len(s.portBytes))
 	for port, bytes := range s.portBytes {
 		stats = append(stats, PortStat{Port: port, Bytes: bytes})
 	}
+	s.mu.Unlock()
 
 	// Sort descending by bytes
 	sort.Slice(stats, func(i, j int) bool {
+		if stats[i].Bytes == stats[j].Bytes {
+			return stats[i].Port < stats[j].Port
+		}
 		return stats[i].Bytes > stats[j].Bytes
 	})
 
@@ -368,9 +376,21 @@ func (s *TrafficStats) GetDomainLog() []DomainEntry {
 }
 
 // GetAlerts returns recent security alerts (Phase 5).
+// Target-liveness episodes are excluded; they have dedicated UI. Use
+// GetAllAlerts for the full history including liveness.
 func (s *TrafficStats) GetAlerts() []Alert {
 	// Anomaly detector has its own mutex, no need to lock here
-	return s.anomalyDetector.GetRecentAlerts(5)
+	return s.anomalyDetector.GetRecentSecurityAlerts(20)
+}
+
+// ReportTargetOffline records a target-offline alert (deduped per episode).
+func (s *TrafficStats) ReportTargetOffline(ip string, idle time.Duration) {
+	s.anomalyDetector.ReportTargetOffline(ip, idle)
+}
+
+// ReportTargetBack records a target-reconnected alert.
+func (s *TrafficStats) ReportTargetBack(ip string) {
+	s.anomalyDetector.ReportTargetBack(ip)
 }
 
 // GetAllDomains returns all unique domains visited during the session.
@@ -408,6 +428,27 @@ func (s *TrafficStats) GetStartTime() time.Time {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.startTime
+}
+
+// GetLastSeen returns the last time the given IP sourced a packet.
+// The second return value is false when the IP has never sourced traffic.
+func (s *TrafficStats) GetLastSeen(ip string) (time.Time, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	t, ok := s.lastSeen[ip]
+	return t, ok
+}
+
+// GetIdleDuration returns how long ago the given IP last sourced traffic.
+// An IP that never sourced traffic is treated as idle since engine start,
+// so callers get a growing duration instead of zero.
+func (s *TrafficStats) GetIdleDuration(ip string) time.Duration {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if t, ok := s.lastSeen[ip]; ok {
+		return time.Since(t)
+	}
+	return time.Since(s.startTime)
 }
 
 // GetAllAlerts returns all alerts generated during the session.

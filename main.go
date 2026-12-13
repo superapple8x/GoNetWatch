@@ -7,11 +7,13 @@ import (
 	"fmt"
 	"gonetwatch/internal/analysis"
 	"gonetwatch/internal/discovery"
-	"gonetwatch/internal/models"
+	"gonetwatch/internal/reporting"
 	"gonetwatch/internal/spoofer"
+	"gonetwatch/internal/supervisor"
 	"gonetwatch/internal/tshark"
 	"gonetwatch/internal/tui"
 	"log"
+	"net"
 	"os"
 	"strconv"
 	"strings"
@@ -21,7 +23,16 @@ import (
 )
 
 func main() {
+	if err := run(); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func run() error {
+	setup := flag.Bool("setup", false, "Review or change saved monitoring settings, then exit")
+	reset := flag.Bool("reset", false, "Clear saved monitoring settings and exit")
 	interfaceName := flag.String("i", "", "Network interface to capture from (e.g., eth0, wlan0)")
+	discover := flag.Bool("discover", false, "Open the interactive discovery prompt")
 	targetIP := flag.String("target", "", "Target IP for MITM (requires -gateway)")
 	gatewayIP := flag.String("gateway", "", "Gateway IP for MITM (requires -target)")
 	scanTimeout := flag.Duration("scan-timeout", 10*time.Second, "Timeout for network discovery scan")
@@ -29,12 +40,48 @@ func main() {
 	scanRate := flag.Duration("scan-rate", 50*time.Microsecond, "Delay between ARP probe sends during discovery")
 	scanMaxHosts := flag.Int("scan-max-hosts", 4096, "Maximum hosts to probe during discovery (caps large subnets). Set 0 or negative to scan the full subnet.")
 	scanPromisc := flag.Bool("scan-promisc", true, "Open capture in promiscuous mode during discovery")
+	targetTimeout := flag.Duration("target-timeout", supervisor.DefaultTargetTimeout, "Silence duration before the MITM target is probed for liveness")
+	probeInterval := flag.Duration("probe-interval", supervisor.DefaultProbeInterval, "Minimum gap between target liveness ARP probes")
+	probeTimeout := flag.Duration("probe-timeout", supervisor.DefaultProbeTimeout, "Timeout for each target liveness ARP probe")
 	flag.Parse()
 
-	if *interfaceName == "" {
-		fmt.Println("Please provide an interface name with -i")
-		fmt.Println("Example: ./gonetwatch -i wlan0")
-		return
+	if (*setup || *reset) && flag.NFlag() != 1 {
+		return fmt.Errorf("use -setup or -reset on its own")
+	}
+	if *reset {
+		if err := tui.ResetSettings(); err != nil {
+			return err
+		}
+		fmt.Println("Saved monitoring settings cleared.")
+		return nil
+	}
+	settings := tui.DefaultSettings()
+	if *setup {
+		saved, err := tui.Configure(true)
+		if err != nil {
+			return err
+		}
+		if saved.Interface != "" {
+			fmt.Println("Settings saved.")
+		}
+		return nil
+	}
+	if flag.NFlag() == 0 {
+		var err error
+		settings, err = tui.Configure(false)
+		if err != nil {
+			return err
+		}
+		if settings.Interface == "" {
+			return nil
+		}
+		*interfaceName = settings.Interface
+		// MITM is saved alongside the rest of the setup choices.
+		if settings.MITM {
+			*targetIP, *gatewayIP = settings.Target, settings.Gateway
+		}
+	} else if *interfaceName == "" {
+		return fmt.Errorf("provide an interface with -i or run without flags for setup")
 	}
 
 	// MITM Setup
@@ -42,7 +89,7 @@ func main() {
 	var mitmTarget string
 
 	// Interactive Discovery if target is not specified
-	if *targetIP == "" {
+	if *targetIP == "" && *discover {
 		fmt.Printf("No target specified. Scanning network on %s...\n", *interfaceName)
 
 		// Create a context with a timeout for the scan
@@ -65,7 +112,7 @@ func main() {
 
 		if len(hosts) == 0 {
 			fmt.Println("No hosts found.")
-			return
+			return nil
 		}
 
 		fmt.Println("\nAvailable Targets:")
@@ -95,13 +142,15 @@ func main() {
 		}
 	}
 
+	var engine *spoofer.Engine
+
 	if *targetIP != "" && *gatewayIP != "" {
 		fmt.Println("Starting MITM setup...")
 		mitmTarget = *targetIP
 
 		// 1. Enable IP Forwarding
 		if err := spoofer.EnableIPForwarding(); err != nil {
-			log.Fatalf("Failed to enable IP forwarding: %v", err)
+			return fmt.Errorf("MITM requires root (run with sudo), and IP forwarding must be enabled: %w", err)
 		}
 		defer func() {
 			fmt.Println("Disabling IP Forwarding...")
@@ -109,7 +158,8 @@ func main() {
 		}()
 
 		// 2. Initialize Spoofer Engine
-		engine, err := spoofer.NewEngine(*targetIP, *gatewayIP, *interfaceName)
+		var err error
+		engine, err = spoofer.NewEngine(*targetIP, *gatewayIP, *interfaceName)
 		if err != nil {
 			log.Fatalf("Failed to initialize spoofer: %v", err)
 		}
@@ -133,39 +183,69 @@ func main() {
 		log.Fatal("Both -target and -gateway must be specified for MITM mode")
 	}
 
-	// Create channel for packets
-	packetChan := make(chan models.PacketData, 1000)
-
 	// Create context for cancellation
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	// Start Tshark capture
-	err := tshark.StartCapture(ctx, *interfaceName, captureFilter, packetChan)
-	if err != nil {
-		log.Fatalf("Error starting capture: %v", err)
-	}
-
 	// Initialize analysis engine
 	stats := analysis.NewTrafficStats()
-
-	// Background packet processor
-	go func() {
-		for pkt := range packetChan {
-			stats.ProcessPacket(pkt)
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		log.Printf("Local traffic directions unavailable: %v", err)
+	}
+	var localIPs []string
+	for _, addr := range addrs {
+		if ip, _, err := net.ParseCIDR(addr.String()); err == nil {
+			localIPs = append(localIPs, ip.String())
 		}
-	}()
+	}
+	stats.SetLocalIPs(localIPs)
+
+	// Supervise MITM target liveness: pause spoofing when the target is
+	// confirmed offline, resume (with refreshed MAC) when it returns.
+	if engine != nil && mitmTarget != "" {
+		go supervisor.Run(ctx, *interfaceName, mitmTarget, engine, stats, supervisor.Config{
+			TargetTimeout:    *targetTimeout,
+			ProbeInterval:    *probeInterval,
+			ProbeTimeout:     *probeTimeout,
+			MinProbeFailures: supervisor.DefaultMinProbeFailures,
+		})
+	}
 
 	// Initialize and run the TUI
 	// We pass the mitmTarget string to update the UI header
-	model := tui.NewAnalysisModel(stats, *interfaceName, mitmTarget)
+	model := tui.NewAnalysisModel(stats, *interfaceName, mitmTarget, *targetTimeout)
+	model.Settings = settings
+	if engine != nil {
+		model.SetPauseChecker(engine.IsPaused)
+	}
 	p := tea.NewProgram(model, tea.WithAltScreen()) // Use AltScreen for full terminal UI
 
-	if _, err := p.Run(); err != nil {
-		// TUI exited with error
-		log.Printf("Error running TUI: %v", err)
-		// Defers will run here
+	done := make(chan error, 1)
+	go func() {
+		err := tshark.Capture(ctx, *interfaceName, captureFilter, stats.ProcessPacket, stats.RecordParseError)
+		done <- err
+		if err != nil {
+			p.Quit()
+		}
+	}()
+	final, uiErr := p.Run()
+	cancel()
+	captureErr := <-done
+	stats.Close()
+	if captureErr != nil {
+		return captureErr
 	}
-
-	// Normal exit - defers will run
+	if uiErr != nil {
+		return uiErr
+	}
+	if final.(tui.AnalysisModel).SaveReport {
+		meta := reporting.SessionMeta{Interface: *interfaceName, MitmTarget: mitmTarget, StartTime: stats.GetStartTime(), EndTime: time.Now()}
+		path, err := reporting.GenerateSessionReportWithMeta(stats, meta, "html")
+		if err != nil {
+			return fmt.Errorf("save report: %w", err)
+		}
+		fmt.Println("Report saved:", path)
+	}
+	return nil
 }
