@@ -152,7 +152,7 @@ func (ad *AnomalyDetector) cleanup(now time.Time) {
 // detectBroadcastStorm checks for excessive broadcast packets.
 func (ad *AnomalyDetector) detectBroadcastStorm(pkt models.PacketData, now time.Time) {
 	// Check if destination MAC is broadcast address
-	if pkt.EthDst == "ff:ff:ff:ff:ff:ff" {
+	if pkt.IsBroadcast {
 		// Reset counter if window expired
 		if now.Sub(ad.broadcastWindow) >= time.Second {
 			if now.Sub(ad.broadcastWindow) >= 2*time.Second || ad.broadcastCount <= ad.config.BroadcastThreshold {

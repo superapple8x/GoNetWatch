@@ -13,6 +13,6 @@ type PacketData struct {
 	Length    int
 
 	// Layer 7 Metadata (Phase 5)
-	Hostname string // Best available hostname (SNI > DNS > HTTP)
-	EthDst   string // Destination MAC address (for broadcast detection)
+	Hostname    string // Best available hostname (SNI > DNS > HTTP)
+	IsBroadcast bool   // True when destination MAC is Ethernet broadcast (ff:ff:ff:ff:ff:ff)
 }
