@@ -13,6 +13,7 @@ package supervisor
 
 import (
 	"context"
+	"errors"
 	"log"
 	"net"
 	"time"
@@ -52,7 +53,8 @@ type Config struct {
 	TickInterval time.Duration
 	// MinProbeFailures is the consecutive failures required to pause.
 	MinProbeFailures int
-	// Probe resolves the target MAC. Defaults to spoofer.GetMACWithTimeout.
+	// Probe resolves the target MAC. When nil, Run uses a lazily-opened reusable
+	// spoofer.ARPResolver for the duration of suspect/offline episodes.
 	Probe ProbeFunc
 }
 
@@ -64,7 +66,6 @@ func DefaultConfig() Config {
 		ProbeTimeout:     DefaultProbeTimeout,
 		TickInterval:     DefaultTickInterval,
 		MinProbeFailures: DefaultMinProbeFailures,
-		Probe:            spoofer.GetMACWithTimeout,
 	}
 }
 
@@ -91,9 +92,18 @@ func Run(ctx context.Context, iface, target string, engine *spoofer.Engine, stat
 	if cfg.MinProbeFailures <= 0 {
 		cfg.MinProbeFailures = DefaultMinProbeFailures
 	}
-	if cfg.Probe == nil {
-		cfg.Probe = spoofer.GetMACWithTimeout
+
+	// Lazily open a reusable ARPResolver only when probing is actually needed
+	// (target suspect/offline), and close it once the target is healthy again so
+	// idle/healthy runs keep zero extra pcap descriptors open.
+	var resolver *spoofer.ARPResolver
+	closeResolver := func() {
+		if resolver != nil {
+			resolver.Close()
+			resolver = nil
+		}
 	}
+	defer closeResolver()
 
 	ticker := time.NewTicker(cfg.TickInterval)
 	defer ticker.Stop()
@@ -103,7 +113,25 @@ func Run(ctx context.Context, iface, target string, engine *spoofer.Engine, stat
 
 	probe := func() (net.HardwareAddr, error) {
 		lastProbe = time.Now()
-		return cfg.Probe(target, iface, cfg.ProbeTimeout)
+		if cfg.Probe != nil {
+			return cfg.Probe(target, iface, cfg.ProbeTimeout)
+		}
+		if resolver == nil {
+			r, err := spoofer.NewARPResolver(iface)
+			if err != nil {
+				return nil, err
+			}
+			resolver = r
+		}
+		mac, err := resolver.Resolve(target, cfg.ProbeTimeout)
+		if err != nil {
+			// On non-timeout I/O errors (e.g. interface reset), close so the next probe reopens.
+			if !errors.Is(err, spoofer.ErrARPTimeout) {
+				closeResolver()
+			}
+			return nil, err
+		}
+		return mac, nil
 	}
 
 	for {
@@ -117,6 +145,7 @@ func Run(ctx context.Context, iface, target string, engine *spoofer.Engine, stat
 				// Online path: only probe once SUSPECT.
 				if idle < cfg.TargetTimeout {
 					failures = 0
+					closeResolver()
 					continue
 				}
 				if time.Since(lastProbe) < cfg.ProbeInterval {
@@ -140,6 +169,7 @@ func Run(ctx context.Context, iface, target string, engine *spoofer.Engine, stat
 					lastProbe = time.Time{}
 				} else {
 					failures = 0
+					closeResolver()
 				}
 				continue
 			}
@@ -154,6 +184,7 @@ func Run(ctx context.Context, iface, target string, engine *spoofer.Engine, stat
 				} else if mac != nil {
 					engine.UpdateTargetMAC(mac)
 				}
+				closeResolver()
 				engine.Resume()
 				stats.ReportTargetBack(target)
 				failures = 0
@@ -169,6 +200,7 @@ func Run(ctx context.Context, iface, target string, engine *spoofer.Engine, stat
 			if mac != nil {
 				engine.UpdateTargetMAC(mac)
 			}
+			closeResolver()
 			engine.Resume()
 			stats.ReportTargetBack(target)
 			failures = 0

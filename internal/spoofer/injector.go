@@ -1,16 +1,54 @@
 package spoofer
 
 import (
+	"encoding/binary"
 	"fmt"
 	"log"
 	"net"
 	"sync"
 	"time"
 
-	"github.com/google/gopacket"
-	"github.com/google/gopacket/layers"
 	"github.com/google/gopacket/pcap"
 )
+
+const (
+	// Reject-all BPF filter for the TX-only spoofer handle so the kernel drops
+	// RX frames immediately instead of cloning every NIC packet into an unread ring.
+	txOnlyBPFFilter  = "less 0"
+	txOnlySnapLen    = 64
+	txOnlyBufferSize = 64 * 1024
+)
+
+func openTXOnlyHandle(interfaceName string) (*pcap.Handle, error) {
+	inactive, err := pcap.NewInactiveHandle(interfaceName)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create pcap handle: %w", err)
+	}
+	defer inactive.CleanUp()
+
+	if err := inactive.SetSnapLen(txOnlySnapLen); err != nil {
+		return nil, fmt.Errorf("failed to set snaplen: %w", err)
+	}
+	if err := inactive.SetPromisc(false); err != nil {
+		return nil, fmt.Errorf("failed to disable promiscuous mode: %w", err)
+	}
+	if err := inactive.SetTimeout(pcap.BlockForever); err != nil {
+		return nil, fmt.Errorf("failed to set timeout: %w", err)
+	}
+	if err := inactive.SetBufferSize(txOnlyBufferSize); err != nil {
+		return nil, fmt.Errorf("failed to set buffer size: %w", err)
+	}
+
+	handle, err := inactive.Activate()
+	if err != nil {
+		return nil, fmt.Errorf("failed to open pcap handle: %w", err)
+	}
+	if err := handle.SetBPFFilter(txOnlyBPFFilter); err != nil {
+		handle.Close()
+		return nil, fmt.Errorf("failed to set tx-only BPF filter: %w", err)
+	}
+	return handle, nil
+}
 
 // Engine manages the ARP spoofing lifecycle.
 type Engine struct {
@@ -72,11 +110,11 @@ func NewEngine(targetIPStr, gatewayIPStr, interfaceName string) (*Engine, error)
 // Start begins the ARP spoofing loop in a background goroutine.
 func (e *Engine) Start() error {
 	var err error
-	e.handle, err = pcap.OpenLive(e.InterfaceName, 65536, true, pcap.BlockForever)
+	e.handle, err = openTXOnlyHandle(e.InterfaceName)
 	if err != nil {
-		return fmt.Errorf("failed to open pcap handle: %v", err)
+		return err
 	}
-	
+
 	e.isRunning = true
 	go e.spoofLoop()
 	return nil
@@ -233,29 +271,38 @@ func (e *Engine) cleanup() {
 	}
 }
 
-func (e *Engine) sendARP(srcMAC net.HardwareAddr, srcIP net.IP, dstMAC net.HardwareAddr, dstIP net.IP) error {
-	eth := layers.Ethernet{
-		SrcMAC:       srcMAC,
-		DstMAC:       dstMAC,
-		EthernetType: layers.EthernetTypeARP,
+// buildARPFrame encodes an Ethernet+IPv4 ARP packet into a padded 60-byte
+// Ethernet frame with zero heap allocations.
+func buildARPFrame(op uint16, srcMAC net.HardwareAddr, srcIP net.IP, dstMAC, targetMAC net.HardwareAddr, dstIP net.IP) ([60]byte, error) {
+	var frame [60]byte
+	sIP := srcIP.To4()
+	dIP := dstIP.To4()
+	if len(srcMAC) != 6 || len(dstMAC) != 6 || len(targetMAC) != 6 || sIP == nil || dIP == nil {
+		return frame, fmt.Errorf("invalid ARP address lengths")
 	}
-	arp := layers.ARP{
-		AddrType:          layers.LinkTypeEthernet,
-		Protocol:          layers.EthernetTypeIPv4,
-		HwAddressSize:     6,
-		ProtAddressSize:   4,
-		Operation:         layers.ARPReply,
-		SourceHwAddress:   []byte(srcMAC),
-		SourceProtAddress: []byte(srcIP.To4()),
-		DstHwAddress:      []byte(dstMAC),
-		DstProtAddress:    []byte(dstIP.To4()),
-	}
+	// Ethernet header (14 bytes)
+	copy(frame[0:6], dstMAC)
+	copy(frame[6:12], srcMAC)
+	binary.BigEndian.PutUint16(frame[12:14], 0x0806) // EtherType ARP
+	// ARP header (28 bytes)
+	binary.BigEndian.PutUint16(frame[14:16], 1)      // Hardware type: Ethernet
+	binary.BigEndian.PutUint16(frame[16:18], 0x0800) // Protocol type: IPv4
+	frame[18] = 6                                    // Hardware size
+	frame[19] = 4                                    // Protocol size
+	binary.BigEndian.PutUint16(frame[20:22], op)
+	copy(frame[22:28], srcMAC)
+	copy(frame[28:32], sIP)
+	copy(frame[32:38], targetMAC)
+	copy(frame[38:42], dIP)
+	// Bytes 42..59 remain zero (60-byte minimum Ethernet frame padding).
+	return frame, nil
+}
 
-	buf := gopacket.NewSerializeBuffer()
-	opts := gopacket.SerializeOptions{FixLengths: true, ComputeChecksums: true}
-	if err := gopacket.SerializeLayers(buf, opts, &eth, &arp); err != nil {
+func (e *Engine) sendARP(srcMAC net.HardwareAddr, srcIP net.IP, dstMAC net.HardwareAddr, dstIP net.IP) error {
+	frame, err := buildARPFrame(2, srcMAC, srcIP, dstMAC, dstMAC, dstIP)
+	if err != nil {
 		return err
 	}
-	return e.handle.WritePacketData(buf.Bytes())
+	return e.handle.WritePacketData(frame[:])
 }
 

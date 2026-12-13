@@ -2,20 +2,21 @@ package spoofer
 
 import (
 	"fmt"
-	"os/exec"
+	"os"
 	"runtime"
 )
 
+const ipForwardProcPath = "/proc/sys/net/ipv4/ip_forward"
+
 // EnableIPForwarding enables the kernel's IP forwarding feature.
-// Currently supports Linux via sysctl.
+// Currently supports Linux via /proc/sys/net/ipv4/ip_forward.
 func EnableIPForwarding() error {
 	if runtime.GOOS != "linux" {
 		return fmt.Errorf("ip forwarding not implemented for %s", runtime.GOOS)
 	}
 
-	cmd := exec.Command("sysctl", "-w", "net.ipv4.ip_forward=1")
-	if output, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("failed to enable ip forwarding: %v (%s)", err, string(output))
+	if err := os.WriteFile(ipForwardProcPath, []byte("1\n"), 0); err != nil {
+		return fmt.Errorf("failed to enable ip forwarding: %w", err)
 	}
 	return nil
 }
@@ -26,9 +27,8 @@ func DisableIPForwarding() error {
 		return nil // No-op for non-Linux to avoid errors on cleanup
 	}
 
-	cmd := exec.Command("sysctl", "-w", "net.ipv4.ip_forward=0")
-	if output, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("failed to disable ip forwarding: %v (%s)", err, string(output))
+	if err := os.WriteFile(ipForwardProcPath, []byte("0\n"), 0); err != nil {
+		return fmt.Errorf("failed to disable ip forwarding: %w", err)
 	}
 	return nil
 }

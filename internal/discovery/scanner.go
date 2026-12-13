@@ -24,6 +24,9 @@ const (
 	defaultPasses    = 3
 	defaultRetryWait = 300 * time.Millisecond
 	pcapPollTimeout  = 50 * time.Millisecond
+	// ARP frames are 42-60 bytes (64 with 802.1Q VLAN); 128 B avoids 64 KiB kernel copies.
+	arpSnapLen    = 128
+	arpBufferSize = 512 * 1024
 )
 
 // ScanConfig controls the scanning behavior.
@@ -94,7 +97,7 @@ func openARPHandle(interfaceName string, promisc bool) (*pcap.Handle, error) {
 	}
 	defer inactive.CleanUp()
 
-	if err := inactive.SetSnapLen(65536); err != nil {
+	if err := inactive.SetSnapLen(arpSnapLen); err != nil {
 		return nil, fmt.Errorf("could not set snaplen: %w", err)
 	}
 	if err := inactive.SetPromisc(promisc); err != nil {
@@ -102,6 +105,9 @@ func openARPHandle(interfaceName string, promisc bool) (*pcap.Handle, error) {
 	}
 	if err := inactive.SetTimeout(pcapPollTimeout); err != nil {
 		return nil, fmt.Errorf("could not set read timeout: %w", err)
+	}
+	if err := inactive.SetBufferSize(arpBufferSize); err != nil {
+		return nil, fmt.Errorf("could not set buffer size: %w", err)
 	}
 	// Immediate mode ensures Linux libpcap (TPACKET_V3) delivers ARP replies
 	// as soon as they arrive instead of buffering them until the block fills
@@ -171,9 +177,15 @@ func scanWithTransport(
 	config ScanConfig,
 ) ([]Host, error) {
 	doneChan := make(chan struct{})
-	discoveredHosts := make(map[string]Host)
+	discoveredHosts := make(map[uint32]Host)
 	var mu sync.Mutex
 	var wgReader sync.WaitGroup
+
+	localIP4 := localIP.To4()
+	if localIP4 == nil {
+		return nil, errors.New("local IP is not IPv4")
+	}
+	localIPU32 := binary.BigEndian.Uint32(localIP4)
 
 	linkType := transport.LinkType()
 	if linkType == layers.LinkTypeNull {
@@ -203,28 +215,23 @@ func scanWithTransport(
 				return
 			}
 
-			packet := gopacket.NewPacket(data, linkType, gopacket.NoCopy)
-			arpLayer := packet.Layer(layers.LayerTypeARP)
-			if arpLayer == nil {
-				continue
-			}
-			arp := arpLayer.(*layers.ARP)
-			if arp.Operation != layers.ARPReply {
-				continue
-			}
-			if len(arp.SourceProtAddress) != 4 || len(arp.SourceHwAddress) != 6 {
+			srcIPBytes, srcMACBytes, ok := parseARPReply(data, linkType)
+			if !ok {
 				continue
 			}
 
-			ip := net.IP(append([]byte(nil), arp.SourceProtAddress...))
-			if !localNet.Contains(ip) || ip.Equal(localIP) {
+			ipKey := binary.BigEndian.Uint32(srcIPBytes)
+			if ipKey == localIPU32 || !localNet.Contains(net.IP(srcIPBytes)) {
 				continue
 			}
-			mac := net.HardwareAddr(append([]byte(nil), arp.SourceHwAddress...))
 
 			mu.Lock()
-			if _, exists := discoveredHosts[ip.String()]; !exists {
-				discoveredHosts[ip.String()] = Host{IP: ip, MAC: mac}
+			if _, exists := discoveredHosts[ipKey]; !exists {
+				ip := make(net.IP, 4)
+				copy(ip, srcIPBytes)
+				mac := make(net.HardwareAddr, 6)
+				copy(mac, srcMACBytes)
+				discoveredHosts[ipKey] = Host{IP: ip, MAC: mac}
 			}
 			mu.Unlock()
 		}
@@ -239,7 +246,7 @@ func scanWithTransport(
 	}
 	defer stopReader()
 
-	start, end, ok := scanRange(localIP, localNet, config.MaxHosts)
+	start, end, ok := scanRange(localIP4, localNet, config.MaxHosts)
 	if !ok {
 		return nil, nil
 	}
@@ -268,15 +275,21 @@ func scanWithTransport(
 	ticker := time.NewTicker(rateLimit)
 	defer ticker.Stop()
 
+	// Pre-build a single 60-byte Ethernet+ARP request template and mutate only
+	// the 4-byte target IPv4 address (bytes 38..41) for each probe.
+	var frame [60]byte
+	if err := initARPRequestTemplate(&frame, localMAC, localIP4); err != nil {
+		return nil, err
+	}
+
 	var (
 		sent        int
 		lastSendErr error
-		probeIP     = make(net.IP, 4)
 	)
 
-	isDiscovered := func(ip net.IP) bool {
+	isDiscovered := func(ipKey uint32) bool {
 		mu.Lock()
-		_, exists := discoveredHosts[ip.String()]
+		_, exists := discoveredHosts[ipKey]
 		mu.Unlock()
 		return exists
 	}
@@ -284,11 +297,11 @@ func scanWithTransport(
 	for pass := 0; pass < passes; pass++ {
 		passProbed := 0
 		for cur := uint64(start); cur <= uint64(end); cur++ {
-			binary.BigEndian.PutUint32(probeIP, uint32(cur))
-			if probeIP.Equal(localIP) {
+			ipKey := uint32(cur)
+			if ipKey == localIPU32 {
 				continue
 			}
-			if pass > 0 && isDiscovered(probeIP) {
+			if pass > 0 && isDiscovered(ipKey) {
 				continue
 			}
 
@@ -299,7 +312,8 @@ func scanWithTransport(
 			}
 
 			passProbed++
-			if err := sendARPRequest(transport, localMAC, localIP, probeIP); err != nil {
+			binary.BigEndian.PutUint32(frame[38:42], ipKey)
+			if err := transport.WritePacketData(frame[:]); err != nil {
 				lastSendErr = err
 				continue
 			}
@@ -398,32 +412,65 @@ func ptrBool(v bool) *bool {
 	return &v
 }
 
-// sendARPRequest sends a single ARP request.
-func sendARPRequest(transport arpTransport, srcMAC net.HardwareAddr, srcIP, dstIP net.IP) error {
-	eth := layers.Ethernet{
-		SrcMAC:       srcMAC,
-		DstMAC:       net.HardwareAddr{0xff, 0xff, 0xff, 0xff, 0xff, 0xff},
-		EthernetType: layers.EthernetTypeARP,
+func initARPRequestTemplate(frame *[60]byte, srcMAC net.HardwareAddr, srcIP4 net.IP) error {
+	if len(srcMAC) != 6 || len(srcIP4) != 4 {
+		return errors.New("invalid local MAC or IPv4 address")
 	}
-	arp := layers.ARP{
-		AddrType:          layers.LinkTypeEthernet,
-		Protocol:          layers.EthernetTypeIPv4,
-		HwAddressSize:     6,
-		ProtAddressSize:   4,
-		Operation:         layers.ARPRequest,
-		SourceHwAddress:   []byte(srcMAC),
-		SourceProtAddress: []byte(srcIP.To4()),
-		DstHwAddress:      []byte{0, 0, 0, 0, 0, 0},
-		DstProtAddress:    []byte(dstIP.To4()),
+	// Ethernet header (14 bytes): broadcast dst, local src, EtherType ARP (0x0806).
+	for i := 0; i < 6; i++ {
+		frame[i] = 0xff
+	}
+	copy(frame[6:12], srcMAC)
+	binary.BigEndian.PutUint16(frame[12:14], 0x0806)
+	// ARP header (28 bytes): Ethernet(1), IPv4(0x0800), hw=6, proto=4, op=Request(1).
+	binary.BigEndian.PutUint16(frame[14:16], 1)
+	binary.BigEndian.PutUint16(frame[16:18], 0x0800)
+	frame[18] = 6
+	frame[19] = 4
+	binary.BigEndian.PutUint16(frame[20:22], 1)
+	copy(frame[22:28], srcMAC)
+	copy(frame[28:32], srcIP4)
+	// Bytes 32..37 (target MAC) and 42..59 (Ethernet padding) stay zero.
+	return nil
+}
+
+// parseARPReply extracts source IPv4 and MAC slices from an ARP reply without
+// allocating a gopacket.Packet on the common Ethernet path (including 802.1Q).
+func parseARPReply(data []byte, linkType layers.LinkType) (srcIP, srcMAC []byte, ok bool) {
+	if linkType == layers.LinkTypeEthernet {
+		off := 14
+		if len(data) < 42 {
+			return nil, nil, false
+		}
+		ethType := binary.BigEndian.Uint16(data[12:14])
+		if ethType == 0x8100 { // 802.1Q VLAN
+			if len(data) < 46 {
+				return nil, nil, false
+			}
+			ethType = binary.BigEndian.Uint16(data[16:18])
+			off = 18
+		}
+		if ethType != 0x0806 {
+			return nil, nil, false
+		}
+		arp := data[off:]
+		if binary.BigEndian.Uint16(arp[0:2]) != 1 ||
+			binary.BigEndian.Uint16(arp[2:4]) != 0x0800 ||
+			arp[4] != 6 || arp[5] != 4 ||
+			binary.BigEndian.Uint16(arp[6:8]) != 2 {
+			return nil, nil, false
+		}
+		return arp[14:18], arp[8:14], true
 	}
 
-	buf := gopacket.NewSerializeBuffer()
-	opts := gopacket.SerializeOptions{
-		FixLengths:       true,
-		ComputeChecksums: true,
+	packet := gopacket.NewPacket(data, linkType, gopacket.NoCopy)
+	arpLayer := packet.Layer(layers.LayerTypeARP)
+	if arpLayer == nil {
+		return nil, nil, false
 	}
-	if err := gopacket.SerializeLayers(buf, opts, &eth, &arp); err != nil {
-		return err
+	arp := arpLayer.(*layers.ARP)
+	if arp.Operation != layers.ARPReply || len(arp.SourceProtAddress) != 4 || len(arp.SourceHwAddress) != 6 {
+		return nil, nil, false
 	}
-	return transport.WritePacketData(buf.Bytes())
+	return arp.SourceProtAddress, arp.SourceHwAddress, true
 }

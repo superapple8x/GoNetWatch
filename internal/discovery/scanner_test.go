@@ -328,3 +328,40 @@ func TestScanRange(t *testing.T) {
 		})
 	}
 }
+
+func TestParseARPReplyVLAN(t *testing.T) {
+	srcMAC := net.HardwareAddr{0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01}
+	dstMAC := net.HardwareAddr{0x00, 0x11, 0x22, 0x33, 0x44, 0x55}
+	srcIP := net.IPv4(192, 168, 1, 9).To4()
+	dstIP := net.IPv4(192, 168, 1, 10).To4()
+	base := buildARPPacket(layers.ARPReply, srcMAC, srcIP, dstMAC, dstIP)
+	vlan := make([]byte, 0, len(base)+4)
+	vlan = append(vlan, base[:12]...)
+	vlan = append(vlan, 0x81, 0x00, 0x00, 0x0a)
+	vlan = append(vlan, base[12:]...)
+
+	gotIP, gotMAC, ok := parseARPReply(vlan, layers.LinkTypeEthernet)
+	if !ok || net.IP(gotIP).String() != "192.168.1.9" || net.HardwareAddr(gotMAC).String() != srcMAC.String() {
+		t.Fatalf("VLAN parse failed: ok=%v ip=%v mac=%v", ok, net.IP(gotIP), net.HardwareAddr(gotMAC))
+	}
+}
+
+func BenchmarkARPProbeTemplateAndParse(b *testing.B) {
+	localMAC := net.HardwareAddr{0x00, 0x11, 0x22, 0x33, 0x44, 0x55}
+	localIP := net.IPv4(192, 168, 1, 10).To4()
+	reply := buildARPPacket(layers.ARPReply, net.HardwareAddr{0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01}, net.IPv4(192, 168, 1, 9).To4(), localMAC, localIP)
+
+	var frame [60]byte
+	if err := initARPRequestTemplate(&frame, localMAC, localIP); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		binary.BigEndian.PutUint32(frame[38:42], uint32(0xc0a80101+i%254))
+		ip, mac, ok := parseARPReply(reply, layers.LinkTypeEthernet)
+		if !ok || len(ip) != 4 || len(mac) != 6 {
+			b.Fatal("parse failed")
+		}
+	}
+}
