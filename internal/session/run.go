@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"strings"
 	"time"
 
 	"gonetwatch/internal/analysis"
@@ -17,30 +18,20 @@ import (
 
 type Monitor struct {
 	// Started receives the committed session ID before Display starts.
-	Started               func(int64)
-	Interface, Filter, DB string
-	Options               config.Options
-	Duration              time.Duration
-	Display               func(context.Context, *analysis.TrafficStats) (bool, error)
-	Export                bool
+	Started                       func(int64)
+	Interface, Filter, Target, DB string
+	Options                       config.Options
+	Duration                      time.Duration
+	Display                       func(context.Context, *analysis.TrafficStats) (bool, error)
+	Export                        bool
 }
 
-func Run(parent context.Context, m Monitor) (*storage.Snapshot, error) {
-	if err := m.Options.Validate(); err != nil {
-		return nil, err
-	}
-	var store *storage.Store
-	retention := time.Duration(m.Options.Storage.RetentionDays) * 24 * time.Hour
-	if m.Options.Storage.Enabled {
-		var err error
-		store, err = storage.Open(m.DB, true)
-		if err != nil {
-			return nil, err
+func localIPs(target string) []string {
+	if target = strings.TrimSpace(target); target != "" {
+		if ip := net.ParseIP(target); ip != nil {
+			target = ip.String()
 		}
-		defer store.Close()
-		if err = store.Prune(time.Now().Add(-retention)); err != nil {
-			return nil, err
-		}
+		return []string{target}
 	}
 	addrs, err := net.InterfaceAddrs()
 	if err != nil {
@@ -52,8 +43,28 @@ func Run(parent context.Context, m Monitor) (*storage.Snapshot, error) {
 			local = append(local, ip.String())
 		}
 	}
+	return local
+}
+
+func Run(parent context.Context, m Monitor) (*storage.Snapshot, error) {
+	var err error
+	if err = m.Options.Validate(); err != nil {
+		return nil, err
+	}
+	var store *storage.Store
+	retention := time.Duration(m.Options.Storage.RetentionDays) * 24 * time.Hour
+	if m.Options.Storage.Enabled {
+		store, err = storage.Open(m.DB, true)
+		if err != nil {
+			return nil, err
+		}
+		defer store.Close()
+		if err = store.Prune(time.Now().Add(-retention)); err != nil {
+			return nil, err
+		}
+	}
 	stats := analysis.NewWithConfig(m.Options.Detector())
-	stats.SetLocalIPs(local)
+	stats.SetLocalIPs(localIPs(m.Target))
 	stats.EnableHistory()
 	r := recorder{store: store, stats: stats, meta: storage.Summary{Interface: m.Interface, Start: stats.GetStartTime().UTC(), Options: m.Options}}
 	if store != nil {

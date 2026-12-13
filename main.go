@@ -230,7 +230,7 @@ func run() error {
 			log.Fatal("Both -target and -gateway must be specified for MITM mode")
 		}
 
-		m := session.Monitor{Interface: *interfaceName, Filter: captureFilter, Options: settings.Options, DB: *db, Duration: *duration, Export: *output != ""}
+		m := session.Monitor{Interface: *interfaceName, Filter: captureFilter, Target: mitmTarget, Options: settings.Options, DB: *db, Duration: *duration, Export: *output != ""}
 		if !*headless {
 			m.Display = func(ctx context.Context, stats *analysis.TrafficStats) (bool, error) {
 

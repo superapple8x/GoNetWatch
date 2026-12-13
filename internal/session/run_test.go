@@ -3,6 +3,7 @@ package session
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -142,5 +143,67 @@ func TestHeadless(t *testing.T) {
 				t.Fatalf("outcome %+v %v", s, err)
 			}
 		})
+	}
+}
+
+func TestMITMTargetDirection(t *testing.T) {
+	got := localIPs(" 192.168.100.240 ")
+	if len(got) != 1 || got[0] != "192.168.100.240" {
+		t.Fatalf("localIPs(target) = %v", got)
+	}
+
+	dir := t.TempDir()
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	script := `#!/bin/sh
+ts=$(date +%s.%N)
+printf '%s\t1000\t198.51.100.10\t192.168.100.240\t443\t54321\t\t\t\t\t\taa:bb:cc:dd:ee:ff\t\t\t\t\n' "$ts"
+printf '%s\t400\t192.168.100.240\t198.51.100.10\t54321\t443\t\t\t\t\t\taa:bb:cc:dd:ee:ff\t\t\t\t\n' "$ts"
+printf '%s\t250\t198.51.100.20\t198.51.100.30\t80\t50000\t\t\t\t\t\taa:bb:cc:dd:ee:ff\t\t\t\t\n' "$ts"
+exec /bin/sleep 30
+`
+	if err := os.WriteFile(filepath.Join(dir, "tshark"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	opts := config.Default()
+	opts.Storage.Enabled = false
+	var downTotal, upTotal int64
+	var liveMetrics analysis.TrafficMetrics
+	snap, err := Run(context.Background(), Monitor{
+		Interface: "fixture",
+		Target:    "192.168.100.240",
+		Options:   opts,
+		Export:    true,
+		Display: func(ctx context.Context, stats *analysis.TrafficStats) (bool, error) {
+			deadline := time.Now().Add(3 * time.Second)
+			for time.Now().Before(deadline) {
+				if stats.GetTotalPackets() >= 3 {
+					downTotal, upTotal = stats.DirectionTotals()
+					liveMetrics = stats.GetMetrics()
+					if liveMetrics.DownloadBps > 0 && liveMetrics.UploadBps > 0 {
+						return false, nil
+					}
+				}
+				time.Sleep(50 * time.Millisecond)
+			}
+			return false, fmt.Errorf("timed out waiting for target metrics: pkts=%d down=%d up=%d metrics=%+v", stats.GetTotalPackets(), downTotal, upTotal, liveMetrics)
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if downTotal != 1000 || upTotal != 400 {
+		t.Fatalf("DirectionTotals = (%d, %d), want (1000, 400)", downTotal, upTotal)
+	}
+	if liveMetrics.DownloadBps <= 0 || liveMetrics.UploadBps <= 0 {
+		t.Fatalf("expected non-zero target DownloadBps and UploadBps, got %+v", liveMetrics)
+	}
+	var snapDown, snapUp int64
+	for _, iv := range snap.Intervals {
+		snapDown += iv.Download
+		snapUp += iv.Upload
+	}
+	if snapDown != 1000 || snapUp != 400 {
+		t.Fatalf("snapshot interval totals = (%d, %d), want (1000, 400)", snapDown, snapUp)
 	}
 }

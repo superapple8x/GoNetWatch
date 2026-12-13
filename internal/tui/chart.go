@@ -100,6 +100,9 @@ func (m AnalysisModel) chart(width, height int) []string {
 		return fmt.Sprintf("%.0f pps", v)
 	}
 	title := []string{"Local traffic", "All frames", "Packet rate"}[m.graph]
+	if m.graph == 0 && m.mitmTarget != "" {
+		title = "Target traffic"
+	}
 	if m.smooth {
 		title += " · 1s mean"
 	}

@@ -145,3 +145,18 @@ func TestDashboardFreezeAndFilter(t *testing.T) {
 		t.Fatal("scroll or clear filter failed")
 	}
 }
+
+func TestMITMTargetChartTitle(t *testing.T) {
+	passive := NewAnalysisModel(nil, "eth0", "", 0)
+	passive.width, passive.height = 100, 24
+	if !strings.Contains(passive.View(), "Local traffic") {
+		t.Fatalf("passive view missing Local traffic:\n%s", passive.View())
+	}
+
+	mitm := NewAnalysisModel(nil, "eth0", "192.168.100.240", 0)
+	mitm.width, mitm.height = 100, 24
+	v := mitm.View()
+	if !strings.Contains(v, "Target traffic") || strings.Contains(v, "Local traffic") {
+		t.Fatalf("MITM view should show Target traffic:\n%s", v)
+	}
+}
