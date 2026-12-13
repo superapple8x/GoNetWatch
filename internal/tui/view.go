@@ -69,6 +69,9 @@ func (m AnalysisModel) header(w int) []string {
 	if m.frozen {
 		live = warning.Render("Ⅱ Paused")
 	}
+	if m.stats != nil && m.stats.HistoryIncomplete.Load() {
+		live = critical.Render("History gap")
+	}
 	name := text.Bold(true).Render("GoNetWatch")
 	if m.mitmTarget != "" {
 		name += dim.Render("   MITM")
@@ -105,6 +108,13 @@ func (m AnalysisModel) header(w int) []string {
 	return []string{split(name, right, w), rule(w), strings.Join(labels, gap)}
 }
 
+func (m AnalysisModel) qAction() string {
+	if m.recording {
+		return "back"
+	}
+	return "quit"
+}
+
 func (m AnalysisModel) footer(w int) string {
 	if m.filtering {
 		return split("/ "+clean(m.filter), "Enter apply  Esc clear", w)
@@ -128,7 +138,7 @@ func (m AnalysisModel) footer(w int) string {
 	if m.tab != 0 && w >= 64 {
 		hints += "   / filter"
 	}
-	end := "? help   q quit"
+	end := "? help   q " + m.qAction()
 	if w >= 76 && lipgloss.Width(hints)+32 <= w {
 		end = "Space pause   " + end
 	}
@@ -156,7 +166,7 @@ func (m AnalysisModel) modal() string {
 			"s / a             Traffic sort / active only",
 			"o                 Show other ports",
 			"r / d / l         Raw / reverse / local DNS",
-			"i / q             Session / quit",
+			"i / q             Session / " + m.qAction(),
 		}, "\n")
 	case "Session":
 		body = fmt.Sprintf("Interface     %s\nElapsed       %s\nTransferred   %s\nPackets       %d\nAll frames    %s\nParse errors  %d\nAnalysis drops %d", clean(m.interfaceName), clock(m.elapsed), humanBytes(m.totalBytes), m.totalPackets, rate(m.metrics.GlobalBps), m.rejected, m.dropped)
@@ -181,7 +191,7 @@ func (m AnalysisModel) View() string {
 		return lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center, "Save Session Report?\n[y] Yes  [n] No  [Esc] Return")
 	}
 	if m.width < 48 || m.height < 15 {
-		return "Enlarge to 48×15 · q quit"
+		return "Enlarge to 48×15 · q " + m.qAction()
 	}
 	if m.overlay != "" {
 		return m.modal()

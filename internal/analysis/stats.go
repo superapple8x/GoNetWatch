@@ -35,19 +35,21 @@ type DomainEntry struct {
 
 // TrafficStats tracks network statistics.
 type TrafficStats struct {
-	mu             sync.Mutex // Protects basic stats
-	totalBytes     int64
-	totalPackets   int64
-	startTime      time.Time
-	windows        [5]rateWindow // four completed quarters plus the open quarter
-	history        [HistorySize + 1]historyBucket
-	localIPs       map[string]bool
-	parseErrors    atomic.Uint64
-	analysisDrops  atomic.Uint64
-	workerDone     chan struct{}
-	ipBytes        map[string]int
-	protocolCounts map[string]int64
-	portBytes      map[int]int
+	recorder          *intervalBuffer
+	HistoryIncomplete atomic.Bool
+	mu                sync.Mutex // Protects basic stats
+	totalBytes        int64
+	totalPackets      int64
+	startTime         time.Time
+	windows           [5]rateWindow // four completed quarters plus the open quarter
+	history           [HistorySize + 1]historyBucket
+	localIPs          map[string]bool
+	parseErrors       atomic.Uint64
+	analysisDrops     atomic.Uint64
+	workerDone        chan struct{}
+	ipBytes           map[string]int
+	protocolCounts    map[string]int64
+	portBytes         map[int]int
 
 	// Target liveness: last time each IP sourced traffic.
 	// Guarded by mu. Used for passive offline detection. Deliberately
@@ -75,6 +77,10 @@ type TrafficMetrics struct {
 
 // NewTrafficStats creates a new TrafficStats instance.
 func NewTrafficStats() *TrafficStats {
+	return NewWithConfig(DefaultConfig())
+}
+
+func NewWithConfig(cfg Config) *TrafficStats {
 	now := time.Now()
 	s := &TrafficStats{
 		startTime:       now,
@@ -87,7 +93,7 @@ func NewTrafficStats() *TrafficStats {
 		domainLog:       make([]DomainEntry, 0),
 		maxDomainLog:    50, // Keep last 50 domain entries for UI
 		allDomains:      make(map[string]DomainEntry),
-		anomalyDetector: NewAnomalyDetector(DefaultConfig()),
+		anomalyDetector: NewAnomalyDetector(cfg),
 	}
 
 	// Start background analysis worker
@@ -108,6 +114,9 @@ func (s *TrafficStats) ProcessPacket(pkt models.PacketData) {
 		pkt.Timestamp = now
 	}
 	s.recordRate(pkt)
+	if s.recorder != nil {
+		s.recordInterval(pkt)
+	}
 
 	// Update target-liveness tracking.
 	// Sourced traffic ONLY (SrcIP). Traffic merely addressed TO an IP
@@ -116,12 +125,12 @@ func (s *TrafficStats) ProcessPacket(pkt models.PacketData) {
 	// "who-has-X?" ARP requests arrive as DstIP==X. Counting those would
 	// keep a disconnected target looking alive forever (and reset the
 	// supervisor's consecutive-failure counter via intermittent trickle).
-	if pkt.SrcIP != "" {
+	if pkt.SrcIP != "" && (len(s.lastSeen) < maxKeys || !s.lastSeen[pkt.SrcIP].IsZero()) {
 		s.lastSeen[pkt.SrcIP] = now
 	}
 
 	// Update Top Talkers (Source IP)
-	if pkt.SrcIP != "" {
+	if pkt.SrcIP != "" && (len(s.ipBytes) < maxKeys || s.ipBytes[pkt.SrcIP] != 0) {
 		s.ipBytes[pkt.SrcIP] += pkt.Length
 	}
 
@@ -147,6 +156,7 @@ func (s *TrafficStats) ProcessPacket(pkt models.PacketData) {
 	case s.analysisChan <- pkt:
 	default:
 		s.analysisDrops.Add(1)
+		s.recordLoss(false)
 	}
 }
 
@@ -156,7 +166,7 @@ func (s *TrafficStats) Close() {
 	<-s.workerDone
 }
 
-func (s *TrafficStats) RecordParseError() { s.parseErrors.Add(1) }
+func (s *TrafficStats) RecordParseError() { s.parseErrors.Add(1); s.recordLoss(true) }
 
 func (s *TrafficStats) LossCounts() (parseErrors, analysisDrops uint64) {
 	return s.parseErrors.Load(), s.analysisDrops.Load()
@@ -189,8 +199,8 @@ func (s *TrafficStats) analysisWorker() {
 				s.domainLog = s.domainLog[len(s.domainLog)-s.maxDomainLog:]
 			}
 
-			// Keep full history for report (unique domains)
-			if _, exists := s.allDomains[pkt.Hostname]; !exists {
+			// Keep first observations within the live report budget.
+			if _, exists := s.allDomains[pkt.Hostname]; !exists && len(s.allDomains) < maxKeys {
 				s.allDomains[pkt.Hostname] = entry
 			}
 			s.domainMu.Unlock()
@@ -227,10 +237,10 @@ func (s *TrafficStats) recordRate(pkt models.PacketData) {
 	}
 	w.bytes += int64(pkt.Length)
 	w.packets++
-	if pkt.SrcIP != "" {
+	if pkt.SrcIP != "" && (len(w.ipBytes) < maxKeys || w.ipBytes[pkt.SrcIP] != 0) {
 		w.ipBytes[pkt.SrcIP] += int64(pkt.Length)
 	}
-	if pkt.DstIP != "" && pkt.DstIP != pkt.SrcIP {
+	if pkt.DstIP != "" && pkt.DstIP != pkt.SrcIP && (len(w.ipBytes) < maxKeys || w.ipBytes[pkt.DstIP] != 0) {
 		w.ipBytes[pkt.DstIP] += int64(pkt.Length)
 	}
 }

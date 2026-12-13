@@ -1,34 +1,32 @@
 # GoNetWatch
 
-GoNetWatch is a terminal network monitor for Linux. It captures with
-[TShark](https://www.wireshark.org/docs/man-pages/tshark.html), keeps
-capture-time traffic statistics, extracts domain names from TLS SNI, DNS and
-HTTP, flags suspicious traffic, and renders everything in an interactive
-[Bubble Tea](https://github.com/charmbracelet/bubbletea) dashboard.
+**Monitor Linux network traffic from the terminal, live or unattended.**
+GoNetWatch uses [TShark](https://www.wireshark.org/docs/man-pages/tshark.html)
+to capture traffic and SQLite to save one-second summaries. Reopen a session
+to inspect a bandwidth spike, check for recording gaps, or export the data.
+
+[Install](#installation) · [Quick start](#quick-start) · [Controls](#controls) ·
+[History](#history) · [Reports](#reports) · [systemd](#running-under-systemd) ·
+[GPL-2.0-only](LICENSE)
 
 <p align="center">
   <img src="docs/screenshots/overview.png" alt="GoNetWatch overview dashboard" width="900">
 </p>
 
-## Highlights
+## Choose a workflow
 
-- **Live per-second telemetry** for bandwidth, packet rate, hosts, protocols,
-  ports and local download/upload direction.
-- **Domain visibility without decryption**: TLS SNI, DNS query names and
-  plaintext HTTP hosts, grouped into a searchable list.
-- **Interactive dashboard** with five views, Braille line graphs, three graph
-  modes, three time spans, row details, filtering and pause/resume.
-- **Adaptive anomaly detection** for broadcast storms, plaintext protocols and
-  per-source packet-rate spikes.
-- **Capture health that is visible**, not silent: parse errors and analysis
-  drops are counted separately, and unexpected TShark exits stop the dashboard
-  with an error.
-- **Guided setup** with remembered interface, refresh interval, report behavior
-  and optional MITM preferences.
-- **MITM mode** with ARP spoofing, automatic IP forwarding, local-subnet device
-  discovery and a target-liveness supervisor that pauses spoofing when the
-  target disappears.
-- **HTML session reports** with static SVG charts and alert history.
+| Goal | Start here |
+|---|---|
+| Watch upload, download, packet rates and top talkers | `./gonetwatch` → **Live Monitor** |
+| Record a session while you work | `./gonetwatch` → **Tab** → **Record** |
+| Find an earlier spike or incident | `./gonetwatch` → **3** → select a session → **Enter** |
+| Share a report or analyze the samples | `./gonetwatch` → **4** → choose HTML, JSON or CSV |
+| Monitor a server without a terminal | `./gonetwatch monitor -i eth0 --headless` |
+
+Passive sessions save history by default. SQLite stores aggregate counters
+and incident details, including source addresses, for seven days by default.
+Raw frames and domain logs stay out of the database. Use `--no-history`
+for a one-off live session without persistence.
 
 ### Dashboard
 
@@ -43,46 +41,83 @@ HTTP, flags suspicious traffic, and renders everything in an interactive
 ## Requirements
 
 - Go 1.25.4 or later
-- TShark 4.x in `PATH`
+- TShark 4.x in `PATH` for live capture. Reviewing and exporting saved
+  sessions requires only the compiled binary and access to the database.
 - Linux for the full feature set, including MITM/IP forwarding
-- A terminal of at least **48×15** with Unicode and Braille glyphs
+- For interactive use: a terminal of at least **48×15** with Unicode and Braille glyphs
 - Packet-capture privileges: run with `sudo`, or configure `dumpcap` for
   unprivileged capture. MITM always requires root.
-- `libpcap` for device discovery and MITM
-
-> On Windows and macOS, passive capture works only where TShark and the Go
-> dependencies work. MITM and automatic gateway detection are Linux-only.
+- Build dependencies: CGO, a C compiler and `libpcap` development headers
+  (e.g. `build-essential libpcap-dev` on Debian). The Go SQLite driver
+  bundles SQLite; no database server or `sqlite3` CLI is needed.
 
 ## Installation
 
 ```bash
-git clone https://github.com/superapple8x/GoNetWatch.git
+git clone --branch master https://github.com/superapple8x/GoNetWatch.git
 cd GoNetWatch
 go build -o gonetwatch .
 ```
 
-Dependencies are downloaded automatically by Go. To fetch them explicitly:
+Go downloads module dependencies during the build. To check the installation
+without starting a capture:
 
 ```bash
-go mod download
+./gonetwatch --help
 ```
 
 ## Quick start
 
-Run without arguments for the guided setup:
+Run without arguments to open **Live Monitor**:
 
 ```bash
 ./gonetwatch
 ```
 
-Choose the interface, Passive or MITM mode, refresh interval and report
-behavior, then press **Enter**. Settings are remembered and setup is skipped on
-later launches.
+Saved preferences prefill the form. Press **Enter** to start, or **Tab** to
+switch straight to Record. **Shift+Tab** goes back. The startup screen opens
+on every no-argument launch, even with saved settings.
 
-Direct passive capture, for a one-off session:
+| Shortcut | Tab | What to do |
+|---|---|---|
+| `1` | Live Monitor | Choose an interface, refresh rate, history and report preferences. `q` in the dashboard ends capture and returns here. |
+| `2` | Record | Set a duration or choose **Until stopped**. Optionally export on finish. `d` opens the dashboard, `q` or `Esc` returns to recording progress, and `s` stops and saves. |
+| `3` | History | `←`/`→` change period, `s` sorts, `/` searches by interface or session ID, `r` refreshes, `Enter` reviews, `e` exports and `d` asks to delete. |
+| `4` | Export | Choose a saved session and HTML, JSON or CSV. Leave the filename blank for a unique name. |
+| `5` | Settings | Change categories with `←`/`→`, select a field with `↓` and save with `Ctrl+S`. |
+
+Use `↑`/`↓` to select fields and `←`/`→` to change values. Press `e` to edit
+numbers or paths, `Ctrl+U` to clear, `Enter` to apply or `Esc` to cancel.
+Shortcuts are suspended while typing. Press `?` for help or `q` to quit.
+
+**Review a session:** switch between Overview, Protocols, Incidents and
+Health with `Tab` or `1`–`4`. Use `+`/`-` to zoom, `←`/`→` to pan and
+`Esc` to return to the list. An `!` marks incomplete history. Review and
+export work without starting capture. To open a particular database in
+the startup interface, run `./gonetwatch --db lab.db`.
+
+### Record and review from the CLI
+
+Replace `eth0` with your interface. Run these commands as the same user so
+they share a history database:
 
 ```bash
-./gonetwatch -i wlp147s0
+./gonetwatch monitor -i eth0 --headless --duration 30m
+./gonetwatch sessions
+./gonetwatch history --last 24h
+./gonetwatch report --session 1 --format html  # replace 1 with a listed ID
+```
+
+The exit report prompt is independent of SQLite recording. Omit `--duration`
+to monitor until SIGINT or SIGTERM. Both signals drain analysis and flush
+the last partial second. Headless logs go to stderr as JSON; a capture,
+recording or export failure returns a nonzero exit code.
+
+### Direct launch
+
+```bash
+./gonetwatch -i eth0                         # open the live dashboard
+./gonetwatch -i eth0 --no-history            # skip SQLite
 ```
 
 One-off MITM session:
@@ -98,12 +133,13 @@ Manage saved preferences:
 ./gonetwatch -reset   # remove saved settings and exit
 ```
 
-`-i` on its own is always passive, even when MITM was saved. Passing `-i`
-bypasses saved settings for that run and leaves them intact.
+`-i` on its own is always passive, even when MITM was saved. It skips the
+saved interface, mode and UI choices but reads shared storage, alert and
+reporting settings. `monitor` and `--headless` support passive capture only.
 
 ## Setup and configuration
 
-The setup screen covers:
+The Live Monitor tab covers:
 
 | Setting | Values |
 |---|---|
@@ -112,6 +148,7 @@ The setup screen covers:
 | MITM target / gateway | Validated IPv4 addresses; required only for MITM |
 | Scan for devices | ARP-scan the local subnet and pick a target from the results |
 | Dashboard refresh | 250 ms, 500 ms, 1 s or 2 s (display only) |
+| Save session history | Store passive session aggregates in SQLite, independently of reports |
 | Report on exit | Ask, Always or Never |
 | Remember settings | Save for the next launch, or apply to this session only |
 
@@ -129,9 +166,8 @@ $XDG_CONFIG_HOME/gonetwatch/config.json
 ~/.config/gonetwatch/config.json     # default when XDG_CONFIG_HOME is unset
 ```
 
-Under `sudo`, this is usually `/root/.config/gonetwatch/config.json`. Set up
-once with `sudo` if you normally run MITM with `sudo`; otherwise the first root
-launch shows setup again. The directory is created with user-only permissions.
+Under `sudo`, this is usually `/root/.config/gonetwatch/config.json`. The
+directory is created with user-only permissions.
 
 Example (MITM disabled; stale target values are ignored):
 
@@ -140,9 +176,32 @@ Example (MITM disabled; stale target values are ignored):
   "interface": "wlp147s0",
   "mitm": false,
   "refresh_ms": 250,
-  "report_on_exit": "Ask"
+  "report_on_exit": "Ask",
+  "storage": {
+    "enabled": true,
+    "retention_days": 7,
+    "flush_seconds": 5
+  },
+  "alerts": {
+    "broadcast_pps": 50,
+    "source_pps": 500,
+    "cooldown_seconds": 10,
+    "adaptive": true,
+    "baseline_seconds": 30
+  },
+  "reporting": {
+    "format": "html",
+    "directory": "./reports"
+  }
 }
 ```
+
+Use Settings or edit the JSON file. `storage.path` overrides the default
+database location without moving old sessions. Missing fields use the
+defaults above. `flush_seconds` accepts 1–30, `retention_days` 1–36500,
+`baseline_seconds` 2–86400 and `cooldown_seconds` 1–86400. Packet thresholds
+must be positive. Set `adaptive` to `false` for a fixed source threshold.
+`-reset` removes the preferences, not the database.
 
 ## Dashboard
 
@@ -178,9 +237,9 @@ Five views:
 | `d` / `l` | Domains: include reverse lookups / local discovery |
 | `?` | Keyboard shortcut overlay |
 | `i` | Session details and capture health |
-| `q` | Quit using the configured report preference |
+| `q` | **Live Monitor:** end capture using the report preference. **Record dashboard:** return to progress while recording continues. |
 
-The graph starts with a one-second moving average. Press `m` to see the
+By default the graph starts with a one-second moving average. Press `m` to see the
 original 250 ms samples. Numeric rates always average the last completed
 second.
 
@@ -213,21 +272,86 @@ dashboard shows `online`, `quiet` or `OFFLINE` next to the MITM target.
 Use MITM only on networks and devices you own or are explicitly authorized to
 test. ARP spoofing is disruptive and can break connectivity for other hosts.
 
+## History
+
+The default database is `$XDG_STATE_HOME/gonetwatch/history.db`, falling back
+to `~/.local/state/gonetwatch/history.db`. Use the same account and database
+path for recording and reading. `--db` explicitly enables storage.
+
+```bash
+./gonetwatch monitor -i eth0 --headless --duration 10m --db lab.db
+./gonetwatch sessions --db lab.db
+./gonetwatch history --db lab.db --session 1
+./gonetwatch history --db lab.db --last 1h
+```
+
+`sessions` lists the latest committed totals and status. `history` writes
+tab-separated UTC intervals, newest session first, chronological within each
+session. `--last` filters by interval start. A zero count is an observed idle
+interval; missing rows are gaps. Counts are integers. Divide by the actual
+duration to get packets/s, or multiply bytes by eight and divide by seconds
+for bits/s. The last interval may be shorter than one second.
+
+- **Stored:** totals, directional bytes, packets, parse errors, analysis drops,
+  protocol counts, effective options and incidents (including source addresses).
+  Raw frames, domain logs, talker rankings and port tables stay out of SQLite.
+- **Reliability:** one writer per local database, concurrent readers, batched
+  WAL transactions. The recorder allows one second for late frames and buffers
+  up to 120 seconds. Frames arriving after their interval closes still count
+  in session totals. `History gap` signals incomplete recording. A write
+  failure during capture is logged and recording is retried on the next batch.
+- **Recovery:** an unclean stop shows `interrupted` at the last checkpoint.
+  Recent uncommitted samples can be lost. `failed` indicates a capture or
+  dashboard failure. Recording completeness is tracked separately.
+- **Retention:** startup and hourly cleanup delete whole closed sessions older
+  than the retention period. A running session is never pruned. Use timed
+  runs to bound the size of individual sessions.
+
 ## Reports
 
 At exit, choose **Save Session Report?** when prompted. The report preference
 can also be set to Always or Never in setup.
 
-Reports are written to:
-
-```text
-reports/report_YYYYMMDD_HHMMSS.html
+```bash
+./gonetwatch report --session 1 --format html
+./gonetwatch report --session 1 --format json --output session.json
+./gonetwatch report --session 1 --format csv --output samples.csv
+./gonetwatch monitor -i eth0 --headless --duration 5m --format json --output run.json
 ```
 
-Each report is a single HTML file with session metadata, totals, top talkers,
-protocol and port breakdowns, domains, alerts, static SVG charts and an
-interactive Chart.js enhancement when the browser allows it. HTML is currently
-the only report format.
+Without `--output`, `report` creates a unique file under `reports/` by
+default. Explicit output paths must be new files. A `.json`, `.csv` or `.html`
+extension selects the format unless `--format` overrides it. Headless monitoring writes
+a report only when `--output` is supplied.
+
+| Format | Contents |
+|---|---|
+| HTML | Summary, bandwidth and packet-rate timelines, peaks, averages, protocol charts, capture health and incident recovery. SVG works offline; optional Chart.js enhancements use a CDN. |
+| JSON | Session metadata, totals, settings, protocol counts, `Intervals` and `Alerts`. `DurationNS` is nanoseconds. |
+| CSV | One row per interval with UTC start, duration in nanoseconds, byte counts, packet counts, health deltas, completeness and status. |
+
+Interactive exit reports can also include live talker, port and domain
+details. With storage disabled, the export timeline covers at most the last
+300 intervals and alert history the latest 4,096 events. Session counters
+still cover the full run. Exporting a saved report loads the session into
+memory; use `history` to stream large time ranges.
+
+## Running under systemd
+
+The [example unit](deployments/gonetwatch.service) starts a fresh session
+every 24 hours. Install the binary at `/usr/local/bin/gonetwatch` and create
+a `gonetwatch` system account with permission to run `dumpcap` on the chosen
+interface. Set `INTERFACE` in the unit before installation. Optional shared
+settings go in `/etc/gonetwatch/config.json`.
+
+```bash
+sudo install -m 0755 gonetwatch /usr/local/bin/gonetwatch
+sudo install -m 0644 deployments/gonetwatch.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now gonetwatch
+journalctl -u gonetwatch -f
+sudo -u gonetwatch /usr/local/bin/gonetwatch sessions --db /var/lib/gonetwatch/history.db
+```
 
 ## Measurement model
 
@@ -259,7 +383,8 @@ Packet-rate detection starts with a 500 pps floor. After 30 consecutive active
 seconds, the limit becomes the source's moving mean plus the larger of 50% or
 four standard deviations, never below 500 pps. Spikes after warm-up do not
 raise their own threshold. An idle second restarts training. One alert is
-emitted per sustained episode.
+emitted per sustained episode. A full quiet or below-threshold window records
+recovery. Stopping the session does not imply recovery.
 
 High packet rates are a signal, not proof of an attack. Correlate alerts with
 context before acting.
@@ -268,7 +393,13 @@ context before acting.
 
 | Flag | Description |
 |---|---|
-| `-i <iface>` | Capture interface; bypasses saved settings |
+| `-i <iface>` | Capture interface; bypasses guided setup |
+| `--db <path>` | Use a specific SQLite history database |
+| `--no-history` | Disable persistent history for this run |
+| `--headless` | Passive monitoring without prompts or dashboard |
+| `--duration <duration>` | Stop headless capture after e.g. `15m` or `2h` |
+| `--format <format>` | `html`, `json` or `csv` |
+| `--output <path>` | Request an export at shutdown |
 | `-discover` | Legacy interactive subnet scan and target/gateway prompt |
 | `-target <ip>` | MITM target; requires `-gateway` |
 | `-gateway <ip>` | MITM gateway; requires `-target` |
@@ -293,7 +424,7 @@ reader / parser ──► TrafficStats (fast path)
                          │
                          ├─► 250 ms rate windows + 5 min history
                          ├─► analysis worker ──► domains + anomaly detector
-                         └─► HTML report
+                         └─► recorder ──► SQLite ──► history / HTML / JSON / CSV
                          │
                          ▼
                   Bubble Tea dashboard
@@ -311,16 +442,20 @@ ARP spoofer ◄── liveness supervisor ──► TrafficStats last-seen
 
 ```text
 GoNetWatch/
-├── main.go                  # flags, setup, capture + UI lifecycle, reports
+├── main.go, history.go      # CLI, setup and dashboard entry points
+├── deployments/             # systemd unit
 ├── internal/
 │   ├── analysis/            # rate windows, history, alerts, service names
 │   ├── discovery/           # ARP scan and default-gateway parsing
 │   ├── models/              # packet data
-│   ├── reporting/           # HTML session report
+│   ├── config/              # shared monitoring options
+│   ├── reporting/           # HTML, JSON and CSV
+│   ├── session/             # capture lifecycle and periodic recording
+│   ├── storage/             # SQLite history and retention
 │   ├── spoofer/             # ARP poisoning, forwarding, target resolution
 │   ├── supervisor/          # MITM target liveness and pause/resume
 │   ├── tshark/              # TShark process and TSV parser
-│   └── tui/                 # setup screen and interactive dashboard
+│   └── tui/                 # tabbed launcher, recording, review and live dashboard
 ├── docs/screenshots/        # dashboard screenshots used by this README
 ├── legacy/                  # early prototypes
 └── project idea/            # design notes
@@ -354,18 +489,19 @@ capture-time buckets by design.
   IP-forwarding setting and requires root.
 - **No kernel capture-loss accounting.** The dashboard reports parse errors and
   analysis drops, not frames dropped by the kernel or TShark.
-- **HTML reports only.**
+- **Bounded live detail.** Host and domain tables are capped at 16,384 keys.
+  Additional identities may be omitted from rankings and per-source analysis.
+  Aggregate traffic counters keep running.
 - Settings are per-user. A `sudo` run reads root's config, not the invoking
   user's config.
 
 ## Roadmap
 
-- Historical metrics storage and session comparison
-- Headless capture with JSON/CSV/Prometheus export
-- More configurable alert thresholds and severity levels
+- Compare saved sessions
+- Prometheus metrics
 - Optional pcap replay for offline analysis
 
 ## License
 
-No license has been specified for this repository. Add a license before
-redistributing or reusing the code.
+GoNetWatch is licensed under the [GNU General Public License, version 2 only](LICENSE)
+(`GPL-2.0-only`).

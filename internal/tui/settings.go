@@ -4,20 +4,21 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"gonetwatch/internal/config"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
-
-	tea "github.com/charmbracelet/bubbletea"
 )
 
 type Settings struct {
+	config.Options
 	Interface string `json:"interface"`
 	MITM      bool   `json:"mitm"`
 	Target    string `json:"mitm_target,omitempty"`
 	Gateway   string `json:"mitm_gateway,omitempty"`
 	RefreshMS int    `json:"refresh_ms"`
+	RawGraph  bool   `json:"raw_graph,omitempty"`
 	Report    string `json:"report_on_exit"`
 }
 
@@ -25,7 +26,7 @@ var refreshOptions = []int{250, 500, 1000, 2000}
 var reportOptions = []string{"Ask", "Always", "Never"}
 
 func DefaultSettings() Settings {
-	return Settings{RefreshMS: 250, Report: "Ask"}
+	return Settings{Options: config.Default(), RefreshMS: 250, Report: "Ask"}
 }
 
 // validate checks the settings that can break a capture before we leave setup.
@@ -60,11 +61,7 @@ func (s Settings) validate() error {
 }
 
 func settingsPath() (string, error) {
-	dir, err := os.UserConfigDir()
-	if err != nil {
-		return "", err
-	}
-	return filepath.Join(dir, "gonetwatch", "config.json"), nil
+	return config.Path()
 }
 
 func ResetSettings() error {
@@ -87,11 +84,11 @@ func loadSettings(path string) (Settings, error) {
 	if err != nil {
 		return s, err
 	}
-	if json.Unmarshal(data, &s) != nil || s.Interface == "" ||
+	if json.Unmarshal(data, &s) != nil ||
 		!slices.Contains(refreshOptions, s.RefreshMS) || !slices.Contains(reportOptions, s.Report) {
 		return DefaultSettings(), fmt.Errorf("invalid settings in %s; use -reset to clear them", path)
 	}
-	if err := s.validate(); err != nil {
+	if err := s.validate(); err != nil && (s.Interface != "" || s.MITM) {
 		return DefaultSettings(), fmt.Errorf("invalid settings in %s: %v; use -setup to fix them", path, err)
 	}
 	return s, nil
@@ -116,43 +113,4 @@ func saveSettings(path string, s Settings) error {
 		return closeErr
 	}
 	return os.Rename(f.Name(), path)
-}
-
-// Configure returns an empty interface when setup was cancelled.
-func Configure(force bool) (Settings, error) {
-	path, err := settingsPath()
-	if err != nil {
-		return Settings{}, err
-	}
-	saved, err := loadSettings(path)
-	notice := ""
-	if err != nil {
-		// Recover in setup rather than refusing to start: the user can see
-		// and correct the fields that are wrong.
-		saved, notice = DefaultSettings(), "Saved settings were invalid: "+err.Error()
-	}
-	devices, err := localDevices()
-	if err != nil {
-		return Settings{}, err
-	}
-	m := newSetup(devices, saved)
-	m.notice = notice
-	m.editing = force
-	if !force && notice == "" && saved.Interface != "" && m.missing == "" {
-		return saved, nil
-	}
-	final, err := tea.NewProgram(m, tea.WithAltScreen()).Run()
-	if err != nil {
-		return Settings{}, fmt.Errorf("open setup (use -i for direct capture): %w", err)
-	}
-	result := final.(setupModel)
-	if !result.start {
-		return Settings{}, nil
-	}
-	if result.remember || force {
-		if err := saveSettings(path, result.settings); err != nil {
-			return Settings{}, fmt.Errorf("save settings: %w", err)
-		}
-	}
-	return result.settings, nil
 }

@@ -47,6 +47,7 @@ type AnalysisModel struct {
 	width      int
 	height     int
 	quitting   bool
+	recording  bool
 	SaveReport bool
 }
 
@@ -69,6 +70,11 @@ func NewAnalysisModel(stats *analysis.TrafficStats, iface string, mitmTarget str
 // passing the model to tea.NewProgram. Nil is allowed (passive display).
 func (m *AnalysisModel) SetPauseChecker(fn func() bool) {
 	m.isPaused = fn
+}
+
+func (m *AnalysisModel) ApplySettings(s Settings) {
+	m.Settings = s
+	m.smooth = !s.RawGraph
 }
 
 func (m AnalysisModel) Init() tea.Cmd {

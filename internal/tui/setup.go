@@ -17,6 +17,7 @@ import (
 )
 
 type device struct {
+	mac          string
 	name, detail string
 	rank         int
 }
@@ -28,7 +29,7 @@ func localDevices() ([]device, error) {
 	}
 	var devices []device
 	for _, iface := range ifaces {
-		d := device{iface.Name, "Interface appears down", 3}
+		d := device{name: iface.Name, detail: "Interface appears down", rank: 3, mac: iface.HardwareAddr.String()}
 		if iface.Flags&net.FlagUp != 0 {
 			d.detail, d.rank = "Up", 2
 			addrs, _ := iface.Addrs()
@@ -49,7 +50,7 @@ func localDevices() ([]device, error) {
 		devices = append(devices, d)
 	}
 	if runtime.GOOS == "linux" {
-		devices = append(devices, device{"any", "All interfaces", 1})
+		devices = append(devices, device{name: "any", detail: "All interfaces", rank: 1})
 	}
 	if len(devices) == 0 {
 		return nil, fmt.Errorf("no network interfaces found")
@@ -69,6 +70,7 @@ const (
 	fRefresh
 	fReport
 	fRemember
+	fHistory
 )
 
 // fields returns the visible rows. Target, gateway and scanning only make
@@ -78,7 +80,11 @@ func (m setupModel) fields() []field {
 	if m.settings.MITM {
 		visible = append(visible, fTarget, fGateway, fScan)
 	}
-	visible = append(visible, fRefresh, fReport)
+	visible = append(visible, fRefresh)
+	if m.tabbed && !m.settings.MITM {
+		visible = append(visible, fHistory)
+	}
+	visible = append(visible, fReport)
 	// Editing with -setup always saves, so "Remember settings" is irrelevant.
 	if !m.editing {
 		visible = append(visible, fRemember)
@@ -102,6 +108,7 @@ type scanDoneMsg struct {
 }
 
 type setupModel struct {
+	tabbed                 bool
 	devices                []device
 	settings               Settings
 	selected               field
@@ -146,6 +153,7 @@ var setupLabels = map[field]string{
 	fRefresh:   "Dashboard refresh",
 	fReport:    "Report on exit",
 	fRemember:  "Remember settings",
+	fHistory:   "Save session history",
 }
 
 func (m setupModel) tooSmall() bool { return m.width < 38 || m.height < 11 }
@@ -186,6 +194,8 @@ func (m *setupModel) change(step int) {
 		m.settings.Report = reportOptions[(i+step+len(reportOptions))%len(reportOptions)]
 	case fRemember:
 		m.remember = !m.remember
+	case fHistory:
+		m.settings.Storage.Enabled = !m.settings.Storage.Enabled
 	}
 	m.err = ""
 }
@@ -397,7 +407,7 @@ func (m setupModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "right":
 			m.change(1)
 		case " ":
-			if m.selected == fMode || m.selected == fRemember {
+			if m.selected == fMode || m.selected == fRemember || m.selected == fHistory {
 				m.change(1)
 			}
 		case "backspace":
@@ -463,6 +473,8 @@ func (m setupModel) value(f field) string {
 		return fmt.Sprintf("%d ms", m.settings.RefreshMS)
 	case fReport:
 		return m.settings.Report
+	case fHistory:
+		return yesNo(m.settings.Storage.Enabled)
 	default:
 		if m.remember {
 			return "Yes"
@@ -489,9 +501,11 @@ func (m setupModel) description() string {
 	case fRefresh:
 		return "Display only. Rate windows stay fixed."
 	case fReport:
-		return "Save an HTML report on exit."
+		return "Save a session report on exit."
+	case fHistory:
+		return "Store one-second aggregates and incidents in SQLite."
 	default:
-		return "Yes skips setup next time. No applies once."
+		return "Remember preferences for the next launch."
 	}
 }
 

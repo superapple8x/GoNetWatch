@@ -142,6 +142,7 @@ func TestReportEscapesHTML(t *testing.T) {
 
 func TestReportEmptyState(t *testing.T) {
 	stats := analysis.NewTrafficStats()
+	stats.Close()
 	filename, err := GenerateSessionReport(stats, "html")
 	if err != nil {
 		t.Fatalf("generate: %v", err)
@@ -149,7 +150,11 @@ func TestReportEmptyState(t *testing.T) {
 	defer os.Remove(filename)
 	raw, _ := os.ReadFile(filename)
 	html := string(raw)
-	for _, want := range []string{"No traffic captured", "No protocol data.", "No port data.", "No domains captured.", "System normal"} {
+	// An empty capture cannot establish that the network was healthy.
+	if strings.Contains(html, "System normal") {
+		t.Error("asserted network health without measurements")
+	}
+	for _, want := range []string{"No traffic captured", "No protocol data.", "No port data.", "No domains captured.", "No alerts recorded."} {
 		if !strings.Contains(html, want) {
 			t.Errorf("empty report missing %q", want)
 		}

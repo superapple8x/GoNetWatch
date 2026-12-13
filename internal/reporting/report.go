@@ -4,10 +4,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"gonetwatch/internal/analysis"
+	"gonetwatch/internal/storage"
 	"html"
 	"html/template"
-	"os"
-	"path/filepath"
+	"io"
 	"strings"
 	"time"
 )
@@ -73,6 +73,9 @@ type alertRow struct {
 
 // reportData is the template model. SVG fields are pre-escaped template.HTML.
 type reportData struct {
+	Session                    storage.Summary
+	Trends                     []trend
+	Archived                   bool
 	Title                      string
 	GeneratedAt                string
 	FileStamp                  string
@@ -110,18 +113,13 @@ type reportData struct {
 }
 
 // GenerateSessionReport generates a report of the session's activity.
-// Currently supports "html" format. Kept for backward compatibility;
-// it derives session timing from stats and the current time.
+// It derives session timing from stats and the current time.
 func GenerateSessionReport(stats *analysis.TrafficStats, format string) (string, error) {
 	return GenerateSessionReportWithMeta(stats, SessionMeta{}, format)
 }
 
 // GenerateSessionReportWithMeta generates the report with explicit session context.
 func GenerateSessionReportWithMeta(stats *analysis.TrafficStats, meta SessionMeta, format string) (string, error) {
-	if format != "html" {
-		return "", fmt.Errorf("unsupported format: %s", format)
-	}
-
 	now := time.Now()
 	end := meta.EndTime
 	if end.IsZero() {
@@ -137,46 +135,27 @@ func GenerateSessionReportWithMeta(stats *analysis.TrafficStats, meta SessionMet
 	if end.Before(start) {
 		end, start = start, end
 	}
-	durationSecs := end.Sub(start).Seconds()
-	if durationSecs <= 0 {
-		durationSecs = 1
+	m := storage.Summary{Interface: meta.Interface, Start: start, End: end, Status: "complete", Bytes: stats.GetTotalDataTransferred(), Packets: stats.GetTotalPackets(), Protocols: stats.GetProtocolStats()}
+	m.ParseErrors, m.AnalysisDrops = stats.LossCounts()
+	return Save(storage.Snapshot{Summary: m, Target: meta.MitmTarget, Domains: stats.GetAllDomains(), Talkers: stats.GetTopTalkers(10), Ports: stats.GetTopPorts(10), Alerts: stats.GetAllAlerts()}, format, "reports", "")
+}
+
+func renderHTML(w io.Writer, s storage.Snapshot) error {
+	meta := SessionMeta{Interface: s.Interface, MitmTarget: s.Target, StartTime: s.Start, EndTime: s.End}
+	duration := s.End.Sub(s.Start).Seconds()
+	if duration <= 0 {
+		duration = 1
 	}
-
-	if err := os.MkdirAll("reports", 0755); err != nil {
-		return "", fmt.Errorf("failed to create report directory: %v", err)
-	}
-	fileStamp := end.Format("20060102_150405")
-	filename := filepath.Join("reports", fmt.Sprintf("report_%s.html", fileStamp))
-
-	totalBytes := stats.GetTotalDataTransferred()
-	totalPackets := stats.GetTotalPackets()
-	domains := stats.GetAllDomains()
-	alerts := stats.GetAllAlerts()
-	talkers := stats.GetTopTalkers(10)
-	protocols := stats.GetProtocolStats()
-	ports := stats.GetTopPorts(10)
-
-	data := buildReportData(meta, start, end, now, fileStamp, durationSecs, totalBytes, totalPackets, domains, alerts, talkers, protocols, ports)
-	data.ParseErrors, data.AnalysisDrops = stats.LossCounts()
-
+	data := buildReportData(meta, s.Start, s.End, time.Now(), s.End.Format("20060102_150405"), duration, s.Bytes, s.Packets, s.Domains, s.Alerts, s.Talkers, s.Protocols, s.Ports)
+	data.ParseErrors, data.AnalysisDrops = s.ParseErrors, s.AnalysisDrops
+	data.Session = s.Summary
+	data.Archived = s.Domains == nil && s.Ports == nil && s.Talkers == nil
+	data.Trends = trends(s)
 	tmpl, err := template.New("report").Parse(reportTemplate)
 	if err != nil {
-		return "", fmt.Errorf("failed to parse report template: %v", err)
+		return fmt.Errorf("failed to parse report template: %v", err)
 	}
-
-	file, err := os.Create(filename)
-	if err != nil {
-		return "", err
-	}
-	if err := tmpl.Execute(file, data); err != nil {
-		_ = file.Close()
-		return "", fmt.Errorf("failed to render report: %v", err)
-	}
-	if err := file.Close(); err != nil {
-		return "", fmt.Errorf("close report: %w", err)
-	}
-
-	return filename, nil
+	return tmpl.Execute(w, data)
 }
 
 func buildReportData(meta SessionMeta, start, end, now time.Time, fileStamp string, durationSecs float64, totalBytes, totalPackets int64, domains []analysis.DomainEntry, alerts []analysis.Alert, talkers []analysis.IPStat, protocols []analysis.ProtocolStat, ports []analysis.PortStat) reportData {
@@ -281,8 +260,16 @@ func buildReportData(meta SessionMeta, start, end, now time.Time, fileStamp stri
 	for i := len(alerts) - 1; i >= 0; i-- {
 		a := alerts[i]
 		class, label := severityForAlert(string(a.Type))
+		if a.Severity != "" {
+			label = a.Severity
+		}
+		if a.Recovered != nil {
+			a.Message += fmt.Sprintf(" · Recovered %s after %s", a.Recovered.Format(time.RFC3339), a.Recovered.Sub(a.Timestamp).Round(time.Millisecond))
+		} else if a.Threshold > 0 || a.Type == analysis.AnomalyTargetOffline {
+			a.Message += " · No recovery recorded"
+		}
 		aRows = append(aRows, alertRow{
-			Time:          a.Timestamp.Format("15:04:05"),
+			Time:          a.Timestamp.Format(time.RFC3339),
 			Ago:           formatAgo(now.Sub(a.Timestamp)) + " ago",
 			Type:          string(a.Type),
 			SeverityClass: class,
@@ -312,12 +299,12 @@ func buildReportData(meta SessionMeta, start, end, now time.Time, fileStamp stri
 
 	return reportData{
 		Title:         "GoNetWatch Session Report",
-		GeneratedAt:   end.Format(time.RFC1123),
+		GeneratedAt:   now.Format(time.RFC1123),
 		FileStamp:     fileStamp,
 		Interface:     meta.Interface,
 		MitmTarget:    meta.MitmTarget,
-		StartStr:      start.Format("2006-01-02 15:04:05"),
-		EndStr:        end.Format("2006-01-02 15:04:05"),
+		StartStr:      start.Format("2006-01-02 15:04:05 MST"),
+		EndStr:        end.Format("2006-01-02 15:04:05 MST"),
 		DurationStr:   formatDurationHMS(end.Sub(start)),
 		TotalBytes:    totalBytes,
 		TotalHuman:    formatBytes(totalBytes),
@@ -589,15 +576,26 @@ a{color:var(--blue)}
   <p class="sub">Generated <span class="mono">{{.GeneratedAt}}</span> &middot; Session <span class="mono">{{.StartStr}} &rarr; {{.EndStr}}</span> ({{.DurationStr}})</p>
   <p class="sub">Interface <span class="mono">{{if .Interface}}{{.Interface}}{{else}}unknown{{end}}</span>{{if .MitmTarget}} &middot; MITM target <span class="mono">{{.MitmTarget}}</span>{{end}}</p>
   <p class="sub">Parse errors: {{.ParseErrors}} &middot; Analysis drops: {{.AnalysisDrops}} (included in packet totals)</p>
+  <p class="sub">{{if .Session.ID}}Session #{{.Session.ID}} · {{end}}{{.Session.Status}} · Kernel loss unknown · Missing intervals: {{.Session.MissingIntervals}} · Unplaced packets: {{.Session.UnplacedPackets}} {{if .Session.Incomplete}}· <strong>Incomplete history</strong>{{end}}</p>
+  {{if .Archived}}<p class="sub">Talker, port and domain detail is unavailable in aggregate history.</p>{{end}}
+  {{if .Session.Options.Alerts.Source}}<p class="sub">Alert limits: {{.Session.Options.Alerts.Source}} pps per source · {{.Session.Options.Alerts.Broadcast}} broadcasts/s · Adaptive: {{.Session.Options.Alerts.Adaptive}}</p>{{end}}
   <div class="kpis">
     <div class="kpi"><div class="k">Total data</div><div class="v">{{.TotalHuman}}</div><div class="s">{{.TotalBytes}} bytes</div></div>
     <div class="kpi"><div class="k">Packets</div><div class="v">{{.TotalPackets}}</div><div class="s">{{.AvgPps | printf "%.1f"}} pps avg</div></div>
     <div class="kpi"><div class="k">Avg rate</div><div class="v">{{.AvgBpsHuman}}</div><div class="s">over {{.DurationStr}}</div></div>
-    <div class="kpi"><div class="k">Domains</div><div class="v">{{.UniqueDomains}}</div><div class="s">SNI {{.SNICount}} &middot; DNS {{.DNSCount}} &middot; HTTP {{.HTTPCount}}</div></div>
+    {{if not .Archived}}<div class="kpi"><div class="k">Domains</div><div class="v">{{.UniqueDomains}}</div><div class="s">SNI {{.SNICount}} &middot; DNS {{.DNSCount}} &middot; HTTP {{.HTTPCount}}</div></div>{{end}}
     <div class="kpi"><div class="k">Alerts</div><div class="v">{{.AlertCount}}</div><div class="s">{{if .HasAlerts}}review below{{else}}none recorded{{end}}</div></div>
   </div>
 </header>
+{{if .Trends}}
+<section class="card">
+<h2>Traffic timeline</h2>
+<p class="desc">{{.StartStr}} → {{.EndStr}} · Peaks per time slice. Each row has its own scale. Averages cover recorded intervals.</p>
+{{range .Trends}}<p>{{.Name}} · peak {{.Peak}} · average {{.Average}}</p>{{.SVG}}{{end}}
+</section>
+{{end}}
 
+{{if not .Archived}}
 <section class="card">
   <h2>Top Talkers <span class="mode-badge">share of {{.TotalHuman}}</span></h2>
   <p class="desc">Ranked by bytes sent (source IP). Bar shows share of the busiest talker.</p>
@@ -616,8 +614,9 @@ a{color:var(--blue)}
       <div class="chart-js" hidden><canvas id="talkerChart"></canvas></div>
     </div>
   </div>
-  {{else}}<div class="empty">No traffic captured in this session.</div>{{end}}
+  {{else}}<div class="empty">{{if .TotalPackets}}No source IPs recorded.{{else}}No traffic captured in this session.{{end}}</div>{{end}}
 </section>
+{{end}}
 
 <section class="card">
   <h2>Traffic composition <span class="mode-badge" id="chart-mode">static charts (offline)</span></h2>
@@ -641,11 +640,12 @@ a{color:var(--blue)}
         <thead><tr><th>#</th><th>Port</th><th class="num">Bytes</th><th class="num">Share</th><th style="width:24%">Trend</th></tr></thead>
         <tbody>{{range .Ports}}<tr><td class="muted">{{.Rank}}</td><td class="mono">{{.Label}}</td><td class="num mono">{{.Human}}</td><td class="num">{{printf "%.1f" .Pct}}%</td><td><div class="bar"><span style="width:{{printf "%.1f" .Bar}}%"></span></div></td></tr>{{end}}</tbody>
       </table>
-      {{else}}<div class="empty">No port data.</div>{{end}}
+      {{else}}<div class="empty">{{if .Archived}}Port detail unavailable.{{else}}No port data.{{end}}</div>{{end}}
     </div>
   </div>
 </section>
 
+{{if not .Archived}}
 <section class="card">
   <h2>Domain history ({{.UniqueDomains}} unique)</h2>
   <p class="desc">First-seen time per hostname. SNI = HTTPS destination, DNS = query, HTTP = plaintext host header.</p>
@@ -662,6 +662,7 @@ a{color:var(--blue)}
   </table>
   {{else}}<div class="empty">No domains captured.</div>{{end}}
 </section>
+{{end}}
 
 <section class="card">
   <h2>Security alerts ({{.AlertCount}})</h2>
@@ -671,7 +672,7 @@ a{color:var(--blue)}
     <thead><tr><th>Time</th><th>Severity</th><th>Type</th><th>Source</th><th>Message</th></tr></thead>
     <tbody>{{range .Alerts}}<tr><td class="mono muted">{{.Time}}<div class="faint" style="font-size:11px">{{.Ago}}</div></td><td><span class="sev {{.SeverityClass}}">{{.SeverityLabel}}</span></td><td class="mono">{{.Type}}</td><td class="mono">{{.Source}}</td><td>{{.Message}}</td></tr>{{end}}</tbody>
   </table>
-  {{else}}<div class="empty">No alerts triggered during this session. System normal.</div>{{end}}
+  {{else}}<div class="empty">No alerts recorded.</div>{{end}}
 </section>
 
 <footer>GoNetWatch session report &middot; {{.GeneratedAt}} &middot; static SVG charts always available; interactive charts require network access for the Chart.js CDN.</footer>

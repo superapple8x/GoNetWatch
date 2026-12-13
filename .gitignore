@@ -4,3 +4,6 @@
 *.pcap
 *.pcapng
 /reports
+*.db
+*.db-*
+*.sqlite*

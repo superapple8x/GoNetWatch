@@ -3,11 +3,11 @@ module gonetwatch
 go 1.25.4
 
 require (
-	github.com/charmbracelet/bubbles v0.21.0
 	github.com/charmbracelet/bubbletea v1.3.10
 	github.com/charmbracelet/lipgloss v1.1.0
 	github.com/charmbracelet/x/ansi v0.10.1
 	github.com/google/gopacket v1.1.19
+	github.com/mattn/go-sqlite3 v1.14.54
 )
 
 require (

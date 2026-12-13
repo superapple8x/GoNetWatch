@@ -1,0 +1,346 @@
+// Package storage owns the durable session format. One writer per local database,
+// with read-only clients using SQLite snapshots while capture continues.
+package storage
+
+import (
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
+	"syscall"
+	"time"
+
+	_ "github.com/mattn/go-sqlite3"
+	"gonetwatch/internal/analysis"
+	"gonetwatch/internal/config"
+)
+
+type Summary struct {
+	ID                                int64
+	Interface, Status                 string
+	Start, End                        time.Time
+	Bytes, Packets                    int64
+	ParseErrors, AnalysisDrops        uint64
+	UnplacedPackets, MissingIntervals int64
+	Incomplete                        bool
+	AlertCount                        int64 `json:"-"`
+	Protocols                         []analysis.ProtocolStat
+	Options                           config.Options
+}
+
+type Snapshot struct {
+	Summary
+	Intervals []analysis.Interval
+	Alerts    []analysis.Alert
+	Talkers   []analysis.IPStat      `json:",omitempty"`
+	Ports     []analysis.PortStat    `json:",omitempty"`
+	Domains   []analysis.DomainEntry `json:",omitempty"`
+	Target    string                 `json:",omitempty"`
+}
+
+type Store struct {
+	db     *sql.DB
+	lock   *os.File
+	writer bool
+}
+
+const schema = `
+CREATE TABLE sessions(
+ id INTEGER PRIMARY KEY AUTOINCREMENT, interface TEXT NOT NULL,
+ start_ns INTEGER NOT NULL, end_ns INTEGER NOT NULL, status TEXT NOT NULL,
+ bytes INTEGER NOT NULL DEFAULT 0, packets INTEGER NOT NULL DEFAULT 0,
+ parse_errors INTEGER NOT NULL DEFAULT 0, analysis_drops INTEGER NOT NULL DEFAULT 0,
+ unplaced INTEGER NOT NULL DEFAULT 0, missing INTEGER NOT NULL DEFAULT 0,
+ incomplete INTEGER NOT NULL DEFAULT 0, protocols TEXT NOT NULL DEFAULT '[]', options TEXT NOT NULL
+);
+CREATE TABLE traffic_samples(
+ session_id INTEGER REFERENCES sessions ON DELETE CASCADE,
+ start_ns INTEGER, duration_ns INTEGER NOT NULL, bytes INTEGER NOT NULL,
+ download INTEGER NOT NULL, upload INTEGER NOT NULL, packets INTEGER NOT NULL,
+ parse_errors INTEGER NOT NULL, analysis_drops INTEGER NOT NULL,
+ PRIMARY KEY(session_id,start_ns)
+) WITHOUT ROWID;
+CREATE TABLE incidents(
+ session_id INTEGER REFERENCES sessions ON DELETE CASCADE,
+ sequence INTEGER, event TEXT NOT NULL, PRIMARY KEY(session_id,sequence)
+) WITHOUT ROWID;
+PRAGMA application_id=0x474e5731;
+PRAGMA user_version=1;`
+
+func Open(path string, write bool) (*Store, error) {
+	p, err := filepath.Abs(path)
+	if err != nil {
+		return nil, err
+	}
+	mode, flags := "ro", os.O_RDONLY
+	if write {
+		if err = os.MkdirAll(filepath.Dir(p), 0700); err != nil {
+			return nil, err
+		}
+		mode, flags = "rw", os.O_CREATE|os.O_RDWR
+	}
+	f, err := os.OpenFile(p, flags, 0600)
+	if err != nil {
+		return nil, err
+	}
+	s := &Store{lock: f, writer: write}
+	ok := false
+	defer func() {
+		if !ok {
+			s.Close()
+		}
+	}()
+	if write {
+		if err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+			return nil, fmt.Errorf("lock history (one monitor per database): %w", err)
+		}
+	}
+	u := url.URL{Scheme: "file", Path: p, RawQuery: "mode=" + mode + "&_busy_timeout=1500&_foreign_keys=on"}
+	s.db, err = sql.Open("sqlite3", u.String())
+	if err != nil {
+		return nil, err
+	}
+	s.db.SetMaxOpenConns(1)
+	var version int
+	if err = s.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
+		return nil, err
+	}
+	if write && version == 0 {
+		var tables int
+		if err = s.db.QueryRow("SELECT count(*) FROM sqlite_master").Scan(&tables); err != nil {
+			return nil, err
+		}
+		if tables != 0 {
+			return nil, errors.New("refusing to initialize a nonempty database")
+		}
+		if _, err = s.db.Exec("BEGIN;" + schema + "COMMIT;"); err != nil {
+			return nil, err
+		}
+		version = 1
+	}
+	if version != 1 {
+		return nil, fmt.Errorf("unsupported history schema %d", version)
+	}
+	var appID int
+	if err = s.db.QueryRow("PRAGMA application_id").Scan(&appID); err != nil {
+		return nil, err
+	}
+	if appID != 0x474e5731 {
+		return nil, errors.New("not a GoNetWatch history database")
+	}
+	if write {
+		_, err = s.db.Exec(`PRAGMA journal_mode=WAL;
+			UPDATE sessions SET status='interrupted',incomplete=1 WHERE status='running'`)
+		if err != nil {
+			return nil, err
+		}
+	}
+	ok = true
+	return s, nil
+}
+
+func (s *Store) Close() error {
+	var err error
+	if s.db != nil {
+		err = s.db.Close()
+	}
+	return errors.Join(err, s.lock.Close())
+}
+
+func (s *Store) Prune(before time.Time) error {
+	_, err := s.db.Exec("DELETE FROM sessions WHERE status!='running' AND end_ns<?", before.UnixNano())
+	return err
+}
+
+// Delete removes one closed session. The foreign keys cascade to samples and incidents.
+func (s *Store) Delete(id int64) error {
+	result, err := s.db.Exec("DELETE FROM sessions WHERE id=? AND status!='running'", id)
+	if err != nil {
+		return err
+	}
+	n, err := result.RowsAffected()
+	if err == nil && n == 0 {
+		return fmt.Errorf("session %d is running or unavailable", id)
+	}
+	return err
+}
+
+func (s *Store) Start(m *Summary) error {
+	opts, err := json.Marshal(m.Options)
+	if err != nil {
+		return err
+	}
+	m.Status = "running"
+	m.End = m.Start
+	r, err := s.db.Exec(`INSERT INTO sessions(interface,start_ns,end_ns,status,options) VALUES(?,?,?,?,?)`, m.Interface, m.Start.UnixNano(), m.End.UnixNano(), m.Status, string(opts))
+	if err != nil {
+		return err
+	}
+	m.ID, err = r.LastInsertId()
+	return err
+}
+
+func (s *Store) Save(m Summary, b analysis.Batch) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	stmt, err := tx.Prepare("INSERT INTO traffic_samples VALUES(?,?,?,?,?,?,?,?,?)")
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	for _, r := range b.Rows {
+		if _, err = stmt.Exec(m.ID, r.Start.UnixNano(), r.DurationNS, r.Bytes, r.Download, r.Upload, r.Packets, r.ParseErrors, r.AnalysisDrops); err != nil {
+			return err
+		}
+	}
+	for _, a := range b.Changes {
+		data, err := json.Marshal(a)
+		if err != nil {
+			return err
+		}
+		if _, err = tx.Exec("INSERT OR REPLACE INTO incidents VALUES(?,?,?)", m.ID, a.ID, string(data)); err != nil {
+			return err
+		}
+	}
+	protocols, err := json.Marshal(m.Protocols)
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(`UPDATE sessions SET end_ns=?,status=?,bytes=?,packets=?,parse_errors=?,analysis_drops=?,
+		unplaced=?,missing=?,incomplete=?,protocols=? WHERE id=?`, m.End.UnixNano(), m.Status, m.Bytes, m.Packets, m.ParseErrors, m.AnalysisDrops, m.UnplacedPackets, m.MissingIntervals, m.Incomplete, string(protocols), m.ID)
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) summaries(tx *sql.Tx, id int64, since time.Time) ([]Summary, error) {
+	active := s.writer
+	if !active {
+		err := syscall.Flock(int(s.lock.Fd()), syscall.LOCK_SH|syscall.LOCK_NB)
+		if err == nil {
+			defer syscall.Flock(int(s.lock.Fd()), syscall.LOCK_UN)
+		} else if errors.Is(err, syscall.EWOULDBLOCK) {
+			active = true
+		} else {
+			return nil, err
+		}
+	}
+	rows, err := tx.Query(`SELECT id,interface,start_ns,end_ns,status,bytes,packets,parse_errors,analysis_drops,
+		unplaced,missing,incomplete,protocols,options,
+		(SELECT count(*) FROM incidents WHERE session_id=sessions.id)
+		FROM sessions WHERE (?=0 OR id=?) AND end_ns>=? ORDER BY id DESC`, id, id, since.UnixNano())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var list []Summary
+	for rows.Next() {
+		var m Summary
+		var start, end int64
+		var protocols, opts string
+		if err = rows.Scan(&m.ID, &m.Interface, &start, &end, &m.Status, &m.Bytes, &m.Packets, &m.ParseErrors, &m.AnalysisDrops, &m.UnplacedPackets, &m.MissingIntervals, &m.Incomplete, &protocols, &opts, &m.AlertCount); err != nil {
+			return nil, err
+		}
+		m.Start, m.End = time.Unix(0, start).UTC(), time.Unix(0, end).UTC()
+		if m.Status == "running" && !active {
+			m.Status = "interrupted"
+			m.Incomplete = true
+		}
+		if err = json.Unmarshal([]byte(protocols), &m.Protocols); err != nil {
+			return nil, err
+		}
+		if err = json.Unmarshal([]byte(opts), &m.Options); err != nil {
+			return nil, err
+		}
+		list = append(list, m)
+	}
+	return list, rows.Err()
+}
+
+func (s *Store) List(since time.Time) ([]Summary, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	return s.summaries(tx, 0, since)
+}
+
+func (s *Store) Load(id int64) (Snapshot, error) {
+	var snap Snapshot
+	tx, err := s.db.Begin()
+	if err != nil {
+		return snap, err
+	}
+	defer tx.Rollback()
+	list, err := s.summaries(tx, id, time.Unix(0, 0))
+	if err != nil {
+		return snap, err
+	}
+	if len(list) != 1 || id <= 0 {
+		return snap, fmt.Errorf("session %d not found", id)
+	}
+	snap.Summary = list[0]
+	err = readSamples(tx, id, time.Unix(0, 0), func(r analysis.Interval) error { snap.Intervals = append(snap.Intervals, r); return nil })
+	if err != nil {
+		return snap, err
+	}
+	if snap.Status == "interrupted" {
+		expected := int64((snap.End.Sub(snap.Start) + time.Second - 1) / time.Second)
+		snap.MissingIntervals = max(0, expected-int64(len(snap.Intervals)))
+	}
+	rows, err := tx.Query("SELECT event FROM incidents WHERE session_id=? ORDER BY sequence", id)
+	if err != nil {
+		return snap, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var raw []byte
+		var a analysis.Alert
+		if err = rows.Scan(&raw); err != nil {
+			return snap, err
+		}
+		if err = json.Unmarshal(raw, &a); err != nil {
+			return snap, err
+		}
+		snap.Alerts = append(snap.Alerts, a)
+	}
+	return snap, rows.Err()
+}
+
+func (s *Store) History(id int64, since time.Time, visit func(analysis.Interval) error) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	return readSamples(tx, id, since, visit)
+}
+
+func readSamples(tx *sql.Tx, id int64, since time.Time, visit func(analysis.Interval) error) error {
+	rows, err := tx.Query(`SELECT start_ns,duration_ns,bytes,download,upload,packets,parse_errors,analysis_drops
+		FROM traffic_samples WHERE session_id=? AND start_ns>=? ORDER BY start_ns`, id, since.UnixNano())
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var r analysis.Interval
+		var ns int64
+		if err = rows.Scan(&ns, &r.DurationNS, &r.Bytes, &r.Download, &r.Upload, &r.Packets, &r.ParseErrors, &r.AnalysisDrops); err != nil {
+			return err
+		}
+		r.Start = time.Unix(0, ns).UTC()
+		if err = visit(r); err != nil {
+			return err
+		}
+	}
+	return rows.Err()
+}
