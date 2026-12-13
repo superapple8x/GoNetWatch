@@ -55,6 +55,13 @@ type Alert struct {
 	Timestamp           time.Time
 }
 
+type unsecureKey struct {
+	srcIP string
+	port  int
+}
+
+const maxAllAlerts = 4096
+
 // AnomalyDetector monitors network traffic for suspicious patterns.
 type AnomalyDetector struct {
 	sequence int64
@@ -70,17 +77,19 @@ type AnomalyDetector struct {
 	broadcastWindow time.Time
 
 	// Unsecure Protocol Detection (throttling)
-	unsecureAlerts map[string]time.Time // key: "IP:port" -> last alert time
+	unsecureAlerts map[unsecureKey]time.Time
 
 	// DoS Detection (per-IP packet rate)
 	rates map[string]*sourceRate
 
 	// Alert History (circular buffer for UI)
-	alerts    []Alert
-	maxAlerts int
+	alerts     []Alert
+	alertsHead int
+	maxAlerts  int
 
-	// Full Alert History for Report
-	allAlerts []Alert
+	// Full Alert History for Report (circular buffer, cap maxAllAlerts)
+	allAlerts     []Alert
+	allAlertsHead int
 
 	// Target liveness alerts (set once per offline episode, no spam).
 	targetOffline map[string]bool
@@ -93,14 +102,15 @@ func NewAnomalyDetector(cfg Config) *AnomalyDetector {
 	if cfg.Baseline < 2 {
 		cfg.Baseline = 30
 	}
+	const uiAlerts = 20
 	return &AnomalyDetector{
 		open:           make(map[string]Alert),
 		config:         cfg,
-		unsecureAlerts: make(map[string]time.Time),
+		unsecureAlerts: make(map[unsecureKey]time.Time),
 		rates:          make(map[string]*sourceRate),
-		alerts:         make([]Alert, 0),
-		maxAlerts:      20, // Keep last 20 alerts
-		allAlerts:      make([]Alert, 0),
+		alerts:         make([]Alert, 0, uiAlerts),
+		maxAlerts:      uiAlerts, // Keep last 20 alerts
+		allAlerts:      make([]Alert, 0, 64),
 		targetOffline:  make(map[string]bool),
 	}
 }
@@ -108,8 +118,23 @@ func NewAnomalyDetector(cfg Config) *AnomalyDetector {
 // ProcessPacket analyzes a packet for anomalies.
 func (ad *AnomalyDetector) ProcessPacket(pkt models.PacketData) {
 	ad.mu.Lock()
-	defer ad.mu.Unlock()
+	ad.processLocked(pkt)
+	ad.mu.Unlock()
+}
 
+// ProcessBatch analyzes a batch of packets under a single lock acquisition.
+func (ad *AnomalyDetector) ProcessBatch(batch []models.PacketData) {
+	if len(batch) == 0 {
+		return
+	}
+	ad.mu.Lock()
+	for i := range batch {
+		ad.processLocked(batch[i])
+	}
+	ad.mu.Unlock()
+}
+
+func (ad *AnomalyDetector) processLocked(pkt models.PacketData) {
 	now := pkt.Timestamp
 	if now.IsZero() {
 		now = time.Now()
@@ -180,30 +205,34 @@ func (ad *AnomalyDetector) detectBroadcastStorm(pkt models.PacketData, now time.
 
 // detectUnsecureProtocol checks for plaintext protocol usage.
 func (ad *AnomalyDetector) detectUnsecureProtocol(pkt models.PacketData, now time.Time) {
-	unsecurePorts := map[int]string{
-		80: "HTTP",
-		21: "FTP",
-		23: "Telnet",
+	var protocolName string
+	switch pkt.DstPort {
+	case 80:
+		protocolName = "HTTP"
+	case 21:
+		protocolName = "FTP"
+	case 23:
+		protocolName = "Telnet"
+	default:
+		return
 	}
 
-	if protocolName, isUnsecure := unsecurePorts[pkt.DstPort]; isUnsecure {
-		// Throttle alerts: max 1 per IP/port combination per cooldown period
-		key := fmt.Sprintf("%s:%d", pkt.SrcIP, pkt.DstPort)
-		lastAlert, exists := ad.unsecureAlerts[key]
-		if !exists && len(ad.unsecureAlerts) >= maxKeys {
-			return
-		}
+	// Throttle alerts: max 1 per IP/port combination per cooldown period
+	key := unsecureKey{srcIP: pkt.SrcIP, port: pkt.DstPort}
+	lastAlert, exists := ad.unsecureAlerts[key]
+	if !exists && len(ad.unsecureAlerts) >= maxKeys {
+		return
+	}
 
-		if !exists || now.Sub(lastAlert) > ad.config.UnsecureCooldown {
-			alert := Alert{
-				Type:      AnomalyUnsecure,
-				Source:    pkt.SrcIP,
-				Message:   fmt.Sprintf("Plaintext %s traffic on port %d from %s", protocolName, pkt.DstPort, pkt.SrcIP),
-				Timestamp: now,
-			}
-			ad.addAlert(alert)
-			ad.unsecureAlerts[key] = now
+	if !exists || now.Sub(lastAlert) > ad.config.UnsecureCooldown {
+		alert := Alert{
+			Type:      AnomalyUnsecure,
+			Source:    pkt.SrcIP,
+			Message:   fmt.Sprintf("Plaintext %s traffic on port %d from %s", protocolName, pkt.DstPort, pkt.SrcIP),
+			Timestamp: now,
 		}
+		ad.addAlert(alert)
+		ad.unsecureAlerts[key] = now
 	}
 }
 
@@ -333,15 +362,19 @@ func (ad *AnomalyDetector) addAlert(alert Alert) {
 	}
 	ad.changed(alert)
 	// Add to circular buffer for UI
-	ad.alerts = append(ad.alerts, alert)
-	if len(ad.alerts) > ad.maxAlerts {
-		ad.alerts = ad.alerts[len(ad.alerts)-ad.maxAlerts:]
+	if len(ad.alerts) < ad.maxAlerts {
+		ad.alerts = append(ad.alerts, alert)
+	} else if ad.maxAlerts > 0 {
+		ad.alerts[ad.alertsHead] = alert
+		ad.alertsHead = (ad.alertsHead + 1) % ad.maxAlerts
 	}
 
-	// Add to full history for report
-	ad.allAlerts = append(ad.allAlerts, alert)
-	if len(ad.allAlerts) > 4096 {
-		ad.allAlerts = ad.allAlerts[1:]
+	// Add to bounded circular history for report
+	if len(ad.allAlerts) < maxAllAlerts {
+		ad.allAlerts = append(ad.allAlerts, alert)
+	} else {
+		ad.allAlerts[ad.allAlertsHead] = alert
+		ad.allAlertsHead = (ad.allAlertsHead + 1) % maxAllAlerts
 	}
 }
 
@@ -370,6 +403,18 @@ func (ad *AnomalyDetector) changed(a Alert) {
 	ad.changes[a.ID] = a
 }
 
+func updateRingAlert(buf []Alert, head int, sequence int64, a Alert) {
+	n := len(buf)
+	age := int(sequence - a.ID)
+	if age < 0 || age >= n {
+		return
+	}
+	idx := (head + n - 1 - age) % n
+	if buf[idx].ID == a.ID {
+		buf[idx] = a
+	}
+}
+
 func (ad *AnomalyDetector) recover(key string, at time.Time) {
 	a, ok := ad.open[key]
 	if !ok {
@@ -378,11 +423,8 @@ func (ad *AnomalyDetector) recover(key string, at time.Time) {
 	delete(ad.open, key)
 	a.Recovered = &at
 	ad.changed(a)
-	for _, list := range [][]Alert{ad.alerts, ad.allAlerts} {
-		if i := len(list) - 1 - int(ad.sequence-a.ID); i >= 0 && list[i].ID == a.ID {
-			list[i] = a
-		}
-	}
+	updateRingAlert(ad.alerts, ad.alertsHead, ad.sequence, a)
+	updateRingAlert(ad.allAlerts, ad.allAlertsHead, ad.sequence, a)
 }
 
 // A complete quiet window ends an episode even if no more packets arrive.
@@ -411,7 +453,7 @@ func (ad *AnomalyDetector) GetRecentAlerts(limit int) []Alert {
 	ad.mu.Lock()
 	defer ad.mu.Unlock()
 
-	return ad.recentAlertsLocked(limit, nil)
+	return ad.recentAlertsLocked(limit, false)
 }
 
 // GetRecentSecurityAlerts returns recent alerts excluding target-liveness
@@ -421,22 +463,24 @@ func (ad *AnomalyDetector) GetRecentSecurityAlerts(limit int) []Alert {
 	ad.mu.Lock()
 	defer ad.mu.Unlock()
 
-	exclude := map[AnomalyType]bool{AnomalyTargetOffline: true, AnomalyTargetBack: true}
-	return ad.recentAlertsLocked(limit, exclude)
+	return ad.recentAlertsLocked(limit, true)
 }
 
-func (ad *AnomalyDetector) recentAlertsLocked(limit int, exclude map[AnomalyType]bool) []Alert {
-	if len(ad.alerts) == 0 {
+func (ad *AnomalyDetector) recentAlertsLocked(limit int, excludeLiveness bool) []Alert {
+	n := len(ad.alerts)
+	if n == 0 || limit <= 0 {
 		return []Alert{}
 	}
 
-	// Walk newest-first, collecting non-excluded alerts.
-	collected := make([]Alert, 0, limit)
-	for i := len(ad.alerts) - 1; i >= 0 && len(collected) < limit; i-- {
-		if exclude[ad.alerts[i].Type] {
+	// Walk newest-first across the ring buffer, collecting non-excluded alerts.
+	collected := make([]Alert, 0, min(limit, n))
+	for offset := 0; offset < n && len(collected) < limit; offset++ {
+		idx := (ad.alertsHead + n - 1 - offset) % n
+		a := ad.alerts[idx]
+		if excludeLiveness && (a.Type == AnomalyTargetOffline || a.Type == AnomalyTargetBack) {
 			continue
 		}
-		collected = append(collected, ad.alerts[i])
+		collected = append(collected, a)
 	}
 
 	// Restore chronological order (newest last, as before).
@@ -452,7 +496,16 @@ func (ad *AnomalyDetector) GetAllAlerts() []Alert {
 	ad.mu.Lock()
 	defer ad.mu.Unlock()
 
-	result := make([]Alert, len(ad.allAlerts))
-	copy(result, ad.allAlerts)
+	n := len(ad.allAlerts)
+	result := make([]Alert, n)
+	if n == 0 {
+		return result
+	}
+	if ad.allAlertsHead == 0 {
+		copy(result, ad.allAlerts)
+	} else {
+		k := copy(result, ad.allAlerts[ad.allAlertsHead:])
+		copy(result[k:], ad.allAlerts[:ad.allAlertsHead])
+	}
 	return result
 }

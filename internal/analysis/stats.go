@@ -38,9 +38,10 @@ type TrafficStats struct {
 	recorder          *intervalBuffer
 	HistoryIncomplete atomic.Bool
 	mu                sync.Mutex // Protects basic stats
-	totalBytes        int64
-	totalPackets      int64
+	totalBytes        atomic.Int64
+	totalPackets      atomic.Int64
 	startTime         time.Time
+	lastPrune         time.Time
 	windows           [5]rateWindow // four completed quarters plus the open quarter
 	history           [HistorySize + 1]historyBucket
 	localIPs          map[string]bool
@@ -48,8 +49,12 @@ type TrafficStats struct {
 	analysisDrops     atomic.Uint64
 	workerDone        chan struct{}
 	ipBytes           map[string]int
-	protocolCounts    map[string]int64
-	portBytes         map[int]int
+	tcpCount          int64
+	udpCount          int64
+	otherCount        int64
+	unknownCount      int64
+	extraProtocols    map[string]int64
+	portBytes         [65536]int
 
 	// Target liveness: last time each IP sourced traffic.
 	// Guarded by mu. Used for passive offline detection. Deliberately
@@ -60,6 +65,7 @@ type TrafficStats struct {
 	analysisChan    chan models.PacketData
 	domainMu        sync.Mutex // Protects domain logging
 	domainLog       []DomainEntry
+	domainHead      int
 	maxDomainLog    int
 	allDomains      map[string]DomainEntry // Full history for session report
 	anomalyDetector *AnomalyDetector
@@ -82,16 +88,15 @@ func NewTrafficStats() *TrafficStats {
 
 func NewWithConfig(cfg Config) *TrafficStats {
 	now := time.Now()
+	const maxDomains = 50
 	s := &TrafficStats{
 		startTime:       now,
-		ipBytes:         make(map[string]int),
-		protocolCounts:  make(map[string]int64),
-		portBytes:       make(map[int]int),
-		lastSeen:        make(map[string]time.Time),
+		ipBytes:         make(map[string]int, 128),
+		lastSeen:        make(map[string]time.Time, 128),
 		workerDone:      make(chan struct{}),
 		analysisChan:    make(chan models.PacketData, 2048), // Buffer for analysis
-		domainLog:       make([]DomainEntry, 0),
-		maxDomainLog:    50, // Keep last 50 domain entries for UI
+		domainLog:       make([]DomainEntry, 0, maxDomains),
+		maxDomainLog:    maxDomains, // Keep last 50 domain entries for UI
 		allDomains:      make(map[string]DomainEntry),
 		anomalyDetector: NewAnomalyDetector(cfg),
 	}
@@ -108,14 +113,15 @@ func (s *TrafficStats) ProcessPacket(pkt models.PacketData) {
 	s.mu.Lock()
 
 	now := time.Now()
-	s.totalBytes += int64(pkt.Length)
-	s.totalPackets++
+	s.totalBytes.Add(int64(pkt.Length))
+	s.totalPackets.Add(1)
 	if pkt.Timestamp.IsZero() {
 		pkt.Timestamp = now
 	}
-	s.recordRate(pkt)
+	dir := s.directionLocked(pkt.SrcIP, pkt.DstIP)
+	s.recordRate(pkt, dir)
 	if s.recorder != nil {
-		s.recordInterval(pkt)
+		s.recordInterval(pkt, dir)
 	}
 
 	// Update target-liveness tracking.
@@ -134,19 +140,28 @@ func (s *TrafficStats) ProcessPacket(pkt models.PacketData) {
 		s.ipBytes[pkt.SrcIP] += pkt.Length
 	}
 
-	// Update Protocol Distribution
-	// Use a default if protocol is empty (though tshark usually provides it)
-	proto := pkt.Protocol
-	if proto == "" {
-		proto = "Unknown"
+	// Update Protocol Distribution without map hashing on standard protocols.
+	switch pkt.Protocol {
+	case "TCP":
+		s.tcpCount++
+	case "UDP":
+		s.udpCount++
+	case "OTHER":
+		s.otherCount++
+	case "":
+		s.unknownCount++
+	default:
+		if s.extraProtocols == nil {
+			s.extraProtocols = make(map[string]int64, 4)
+		}
+		s.extraProtocols[pkt.Protocol]++
 	}
-	s.protocolCounts[proto]++
 
-	// Update Port Stats
-	if pkt.SrcPort > 0 {
+	// Update Port Stats (direct array index, zero hashing).
+	if pkt.SrcPort > 0 && pkt.SrcPort < len(s.portBytes) {
 		s.portBytes[pkt.SrcPort] += pkt.Length
 	}
-	if pkt.DstPort > 0 {
+	if pkt.DstPort > 0 && pkt.DstPort < len(s.portBytes) {
 		s.portBytes[pkt.DstPort] += pkt.Length
 	}
 	s.mu.Unlock()
@@ -172,43 +187,63 @@ func (s *TrafficStats) LossCounts() (parseErrors, analysisDrops uint64) {
 	return s.parseErrors.Load(), s.analysisDrops.Load()
 }
 
+func (s *TrafficStats) recordDomain(pkt models.PacketData) {
+	s.domainMu.Lock()
+	source := "HTTP"
+	if pkt.DstPort == 443 || pkt.DstPort == 853 {
+		source = "SNI" // HTTPS or DNS over TLS
+	} else if pkt.DstPort == 53 || pkt.Protocol == "UDP" {
+		source = "DNS" // DNS query
+	}
+
+	entry := DomainEntry{
+		Hostname:  pkt.Hostname,
+		Timestamp: pkt.Timestamp,
+		Source:    source,
+	}
+	if len(s.domainLog) < s.maxDomainLog {
+		s.domainLog = append(s.domainLog, entry)
+	} else if s.maxDomainLog > 0 {
+		s.domainLog[s.domainHead] = entry
+		s.domainHead = (s.domainHead + 1) % s.maxDomainLog
+	}
+
+	// Keep first observations within the live report budget.
+	if _, exists := s.allDomains[pkt.Hostname]; !exists && len(s.allDomains) < maxKeys {
+		s.allDomains[pkt.Hostname] = entry
+	}
+	s.domainMu.Unlock()
+}
+
 // analysisWorker processes packets for Deep Inspection and Anomaly Detection.
+// Under load it drains up to 64 queued packets per AnomalyDetector lock acquisition.
 func (s *TrafficStats) analysisWorker() {
 	defer close(s.workerDone)
+	var batch [64]models.PacketData
 	for pkt := range s.analysisChan {
-		// 1. Domain Logging
 		if pkt.Hostname != "" {
-			s.domainMu.Lock()
-			// Determine source type based on which field was populated
-			source := "HTTP"
-			if pkt.DstPort == 443 || pkt.DstPort == 853 {
-				source = "SNI" // HTTPS or DNS over TLS
-			} else if pkt.DstPort == 53 || pkt.Protocol == "UDP" {
-				source = "DNS" // DNS query
-			}
-
-			entry := DomainEntry{
-				Hostname:  pkt.Hostname,
-				Timestamp: pkt.Timestamp,
-				Source:    source,
-			}
-			s.domainLog = append(s.domainLog, entry)
-
-			// Keep circular buffer (last N entries) for UI
-			if len(s.domainLog) > s.maxDomainLog {
-				s.domainLog = s.domainLog[len(s.domainLog)-s.maxDomainLog:]
-			}
-
-			// Keep first observations within the live report budget.
-			if _, exists := s.allDomains[pkt.Hostname]; !exists && len(s.allDomains) < maxKeys {
-				s.allDomains[pkt.Hostname] = entry
-			}
-			s.domainMu.Unlock()
+			s.recordDomain(pkt)
 		}
-
-		// 2. Anomaly Detection
-		// AnomalyDetector has its own internal locking, so this is safe.
-		s.anomalyDetector.ProcessPacket(pkt)
+		batch[0] = pkt
+		n := 1
+		for n < len(batch) {
+			select {
+			case next, ok := <-s.analysisChan:
+				if !ok {
+					s.anomalyDetector.ProcessBatch(batch[:n])
+					return
+				}
+				if next.Hostname != "" {
+					s.recordDomain(next)
+				}
+				batch[n] = next
+				n++
+			default:
+				goto flush
+			}
+		}
+	flush:
+		s.anomalyDetector.ProcessBatch(batch[:n])
 	}
 }
 
@@ -221,19 +256,26 @@ type rateWindow struct {
 }
 
 // Caller holds mu. A late frame can fill a recent bucket but never evict a newer one.
-func (s *TrafficStats) recordRate(pkt models.PacketData) {
+func (s *TrafficStats) recordRate(pkt models.PacketData, dir trafficDir) {
 	elapsed := pkt.Timestamp.Sub(s.startTime)
 	if elapsed < 0 {
 		return
 	}
 	index := int64(elapsed / rateInterval)
-	s.recordHistory(index, pkt)
+	s.recordHistory(index, pkt, dir)
 	w := &s.windows[index%int64(len(s.windows))]
 	if w.index > index {
 		return
 	}
 	if w.index != index || w.ipBytes == nil {
-		*w = rateWindow{index: index, ipBytes: make(map[string]int64)}
+		if w.ipBytes == nil {
+			w.ipBytes = make(map[string]int64, 64)
+		} else {
+			clear(w.ipBytes)
+		}
+		w.index = index
+		w.bytes = 0
+		w.packets = 0
 	}
 	w.bytes += int64(pkt.Length)
 	w.packets++
@@ -256,19 +298,29 @@ func (s *TrafficStats) metricsAt(now time.Time) TrafficMetrics {
 	defer s.mu.Unlock()
 
 	end := int64(now.Sub(s.startTime) / rateInterval)
-	metrics := TrafficMetrics{IPBps: make(map[string]float64)}
 	if end <= 0 {
-		return metrics
+		return TrafficMetrics{IPBps: make(map[string]float64)}
 	}
 	count := min(end, int64(len(s.windows)-1))
 	duration := (time.Duration(count) * rateInterval).Seconds()
-	metrics.DurationSec = duration
-	metrics.History = s.historyAt(end)
+	var ipHint int
+	for i := range s.windows {
+		w := &s.windows[i]
+		if w.index >= end-count && w.index < end {
+			ipHint += len(w.ipBytes)
+		}
+	}
+	metrics := TrafficMetrics{
+		IPBps:       make(map[string]float64, min(ipHint, maxKeys)),
+		DurationSec: duration,
+		History:     s.historyAt(end),
+	}
 	for _, sample := range metrics.History[len(metrics.History)-int(count):] {
 		metrics.DownloadBps += sample.Download / float64(count)
 		metrics.UploadBps += sample.Upload / float64(count)
 	}
-	for _, w := range s.windows {
+	for i := range s.windows {
+		w := &s.windows[i]
 		if w.index < end-count || w.index >= end {
 			continue
 		}
@@ -279,13 +331,15 @@ func (s *TrafficStats) metricsAt(now time.Time) TrafficMetrics {
 		}
 	}
 
-	// Prune liveness entries unseen for over an hour so the map stays
-	// bounded by the active address space. (Only affects ~idle-since-start
-	// reporting for hosts quiet longer than the cutoff.)
-	for ip, t := range s.lastSeen {
-		if now.Sub(t) > time.Hour {
-			delete(s.lastSeen, ip)
+	// Prune liveness entries unseen for over an hour on a 1-minute cooldown so
+	// frequent UI refreshes don't scan the full address table under mu.
+	if s.lastPrune.IsZero() || now.Sub(s.lastPrune) >= time.Minute {
+		for ip, t := range s.lastSeen {
+			if now.Sub(t) > time.Hour {
+				delete(s.lastSeen, ip)
+			}
 		}
+		s.lastPrune = now
 	}
 
 	return metrics
@@ -305,44 +359,105 @@ func (s *TrafficStats) GetBandwidth() float64 {
 	return m.GlobalBps
 }
 
+func ipBetter(a, b IPStat) bool {
+	if a.Bytes == b.Bytes {
+		return a.IP < b.IP
+	}
+	return a.Bytes > b.Bytes
+}
+
+func portBetter(a, b PortStat) bool {
+	if a.Bytes == b.Bytes {
+		return a.Port < b.Port
+	}
+	return a.Bytes > b.Bytes
+}
+
+// topKPush maintains a min-heap (worst of the top K at index 0) under better.
+func topKPush[T any](h []T, limit int, item T, better func(a, b T) bool) []T {
+	if len(h) < limit {
+		h = append(h, item)
+		// Sift up: keep worst element at root (better(child, parent) => parent stays above).
+		i := len(h) - 1
+		for i > 0 {
+			p := (i - 1) / 2
+			if !better(h[p], h[i]) {
+				break
+			}
+			h[p], h[i] = h[i], h[p]
+			i = p
+		}
+		return h
+	}
+	if !better(item, h[0]) {
+		return h
+	}
+	h[0] = item
+	// Sift down: swap with the worse child.
+	i, n := 0, len(h)
+	for {
+		l := 2*i + 1
+		if l >= n {
+			break
+		}
+		worst := l
+		if r := l + 1; r < n && better(h[worst], h[r]) {
+			worst = r
+		}
+		if !better(h[i], h[worst]) {
+			break
+		}
+		h[i], h[worst] = h[worst], h[i]
+		i = worst
+	}
+	return h
+}
+
 // GetTopTalkers returns the top N IPs by volume.
 func (s *TrafficStats) GetTopTalkers(limit int) []IPStat {
+	if limit <= 0 {
+		return nil
+	}
 	s.mu.Lock()
-
-	// Convert map to slice
-	stats := make([]IPStat, 0, len(s.ipBytes))
+	capHint := min(limit, len(s.ipBytes))
+	top := make([]IPStat, 0, capHint)
 	for ip, bytes := range s.ipBytes {
-		stats = append(stats, IPStat{IP: ip, Bytes: bytes})
+		top = topKPush(top, limit, IPStat{IP: ip, Bytes: bytes}, ipBetter)
 	}
 	s.mu.Unlock()
 
-	// Sort descending by bytes
-	sort.Slice(stats, func(i, j int) bool {
-		if stats[i].Bytes == stats[j].Bytes {
-			return stats[i].IP < stats[j].IP
-		}
-		return stats[i].Bytes > stats[j].Bytes
+	sort.Slice(top, func(i, j int) bool {
+		return ipBetter(top[i], top[j])
 	})
-
-	// Limit results
-	if len(stats) > limit {
-		return stats[:limit]
-	}
-	return stats
+	return top
 }
 
 // GetProtocolStats returns the protocol distribution.
 func (s *TrafficStats) GetProtocolStats() []ProtocolStat {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	stats := make([]ProtocolStat, 0, len(s.protocolCounts))
-	for proto, count := range s.protocolCounts {
+	stats := make([]ProtocolStat, 0, 4+len(s.extraProtocols))
+	if s.tcpCount > 0 {
+		stats = append(stats, ProtocolStat{Protocol: "TCP", Count: s.tcpCount})
+	}
+	if s.udpCount > 0 {
+		stats = append(stats, ProtocolStat{Protocol: "UDP", Count: s.udpCount})
+	}
+	if s.otherCount > 0 {
+		stats = append(stats, ProtocolStat{Protocol: "OTHER", Count: s.otherCount})
+	}
+	if s.unknownCount > 0 {
+		stats = append(stats, ProtocolStat{Protocol: "Unknown", Count: s.unknownCount})
+	}
+	for proto, count := range s.extraProtocols {
 		stats = append(stats, ProtocolStat{Protocol: proto, Count: count})
 	}
+	s.mu.Unlock()
 
 	// Sort descending by count
 	sort.Slice(stats, func(i, j int) bool {
+		if stats[i].Count == stats[j].Count {
+			return stats[i].Protocol < stats[j].Protocol
+		}
 		return stats[i].Count > stats[j].Count
 	})
 
@@ -351,27 +466,22 @@ func (s *TrafficStats) GetProtocolStats() []ProtocolStat {
 
 // GetTopPorts returns the top N ports by volume.
 func (s *TrafficStats) GetTopPorts(limit int) []PortStat {
+	if limit <= 0 {
+		return nil
+	}
+	top := make([]PortStat, 0, limit)
 	s.mu.Lock()
-
-	stats := make([]PortStat, 0, len(s.portBytes))
-	for port, bytes := range s.portBytes {
-		stats = append(stats, PortStat{Port: port, Bytes: bytes})
+	for port := 1; port < len(s.portBytes); port++ {
+		if bytes := s.portBytes[port]; bytes > 0 {
+			top = topKPush(top, limit, PortStat{Port: port, Bytes: bytes}, portBetter)
+		}
 	}
 	s.mu.Unlock()
 
-	// Sort descending by bytes
-	sort.Slice(stats, func(i, j int) bool {
-		if stats[i].Bytes == stats[j].Bytes {
-			return stats[i].Port < stats[j].Port
-		}
-		return stats[i].Bytes > stats[j].Bytes
+	sort.Slice(top, func(i, j int) bool {
+		return portBetter(top[i], top[j])
 	})
-
-	// Limit results
-	if len(stats) > limit {
-		return stats[:limit]
-	}
-	return stats
+	return top
 }
 
 // GetDomainLog returns the recent domain log entries (Phase 5).
@@ -379,9 +489,17 @@ func (s *TrafficStats) GetDomainLog() []DomainEntry {
 	s.domainMu.Lock()
 	defer s.domainMu.Unlock()
 
-	// Return a copy to avoid race conditions
-	result := make([]DomainEntry, len(s.domainLog))
-	copy(result, s.domainLog)
+	n := len(s.domainLog)
+	result := make([]DomainEntry, n)
+	if n == 0 {
+		return result
+	}
+	if s.domainHead == 0 {
+		copy(result, s.domainLog)
+	} else {
+		k := copy(result, s.domainLog[s.domainHead:])
+		copy(result[k:], s.domainLog[:s.domainHead])
+	}
 	return result
 }
 
@@ -406,12 +524,12 @@ func (s *TrafficStats) ReportTargetBack(ip string) {
 // GetAllDomains returns all unique domains visited during the session.
 func (s *TrafficStats) GetAllDomains() []DomainEntry {
 	s.domainMu.Lock()
-	defer s.domainMu.Unlock()
-
 	domains := make([]DomainEntry, 0, len(s.allDomains))
 	for _, entry := range s.allDomains {
 		domains = append(domains, entry)
 	}
+	s.domainMu.Unlock()
+
 	// Sort by timestamp
 	sort.Slice(domains, func(i, j int) bool {
 		return domains[i].Timestamp.Before(domains[j].Timestamp)
@@ -421,22 +539,16 @@ func (s *TrafficStats) GetAllDomains() []DomainEntry {
 
 // GetTotalDataTransferred returns the total bytes processed.
 func (s *TrafficStats) GetTotalDataTransferred() int64 {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.totalBytes
+	return s.totalBytes.Load()
 }
 
 // GetTotalPackets returns the total packets processed.
 func (s *TrafficStats) GetTotalPackets() int64 {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.totalPackets
+	return s.totalPackets.Load()
 }
 
 // GetStartTime returns when the stats engine was created.
 func (s *TrafficStats) GetStartTime() time.Time {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	return s.startTime
 }
 

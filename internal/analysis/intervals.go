@@ -17,16 +17,25 @@ type Interval struct {
 	ParseErrors, AnalysisDrops       int64
 }
 
+type intervalSlot struct {
+	index int64
+	row   Interval
+}
+
 type intervalBuffer struct {
 	download, upload int64
 	next             int64
-	rows             map[int64]Interval
+	slots            [bufferSeconds]intervalSlot
 	unplaced         int64
 }
 
 // EnableHistory must run before capture starts.
 func (s *TrafficStats) EnableHistory() {
-	s.recorder = &intervalBuffer{rows: make(map[int64]Interval)}
+	rec := &intervalBuffer{}
+	for k := range rec.slots {
+		rec.slots[k].index = -1
+	}
+	s.recorder = rec
 	s.anomalyDetector.changes = make(map[int64]Alert)
 }
 
@@ -40,13 +49,11 @@ func (s *TrafficStats) bucket(t time.Time) (int64, bool) {
 	return i, true
 }
 
-func (s *TrafficStats) recordInterval(p models.PacketData) {
+func (s *TrafficStats) recordInterval(p models.PacketData, dir trafficDir) {
 	n := int64(p.Length)
-	src, dst := s.localIPs[p.SrcIP], s.localIPs[p.DstIP]
-	if src && !dst {
+	if dir == dirUpload {
 		s.recorder.upload += n
-	}
-	if dst && !src {
+	} else if dir == dirDownload {
 		s.recorder.download += n
 	}
 	i, ok := s.bucket(p.Timestamp)
@@ -54,16 +61,18 @@ func (s *TrafficStats) recordInterval(p models.PacketData) {
 		s.recorder.unplaced++
 		return
 	}
-	r := s.recorder.rows[i]
-	r.Bytes += n
-	r.Packets++
-	if src && !dst {
-		r.Upload += n
+	slot := &s.recorder.slots[i%bufferSeconds]
+	if slot.index != i {
+		slot.index = i
+		slot.row = Interval{}
 	}
-	if dst && !src {
-		r.Download += n
+	slot.row.Bytes += n
+	slot.row.Packets++
+	if dir == dirUpload {
+		slot.row.Upload += n
+	} else if dir == dirDownload {
+		slot.row.Download += n
 	}
-	s.recorder.rows[i] = r
 }
 
 func (s *TrafficStats) DirectionTotals() (int64, int64) {
@@ -85,13 +94,16 @@ func (s *TrafficStats) recordLoss(parse bool) {
 	if !ok {
 		return
 	}
-	r := s.recorder.rows[i]
-	if parse {
-		r.ParseErrors++
-	} else {
-		r.AnalysisDrops++
+	slot := &s.recorder.slots[i%bufferSeconds]
+	if slot.index != i {
+		slot.index = i
+		slot.row = Interval{}
 	}
-	s.recorder.rows[i] = r
+	if parse {
+		slot.row.ParseErrors++
+	} else {
+		slot.row.AnalysisDrops++
+	}
 }
 
 type Batch struct {
@@ -111,21 +123,32 @@ func (s *TrafficStats) Drain(end time.Time, final bool) Batch {
 	if final {
 		limit = int64((elapsed + time.Second - 1) / time.Second)
 	}
-	for i := rec.next; i < limit && i < rec.next+bufferSeconds; i++ {
-		r := rec.rows[i]
+	drainEnd := min(limit, rec.next+bufferSeconds)
+	if count := drainEnd - rec.next; count > 0 {
+		b.Rows = make([]Interval, 0, count)
+	}
+	for i := rec.next; i < drainEnd; i++ {
+		slot := &rec.slots[i%bufferSeconds]
+		var r Interval
+		if slot.index == i {
+			r = slot.row
+			slot.index = -1
+		}
 		r.Start = s.startTime.Add(time.Duration(i) * time.Second).UTC()
 		r.DurationNS = int64(min(time.Second, end.Sub(r.Start)))
 		b.Rows = append(b.Rows, r)
-		delete(rec.rows, i)
 	}
 	if limit > rec.next+bufferSeconds {
 		s.HistoryIncomplete.Store(true)
 	}
 	rec.next = max(rec.next, limit)
 	if final {
-		for _, r := range rec.rows {
-			rec.unplaced += r.Packets
-			s.HistoryIncomplete.Store(true)
+		for k := range rec.slots {
+			if rec.slots[k].index >= 0 {
+				rec.unplaced += rec.slots[k].row.Packets
+				rec.slots[k].index = -1
+				s.HistoryIncomplete.Store(true)
+			}
 		}
 	}
 	b.Unplaced = rec.unplaced

@@ -18,6 +18,14 @@ type historyBucket struct {
 	Sample
 }
 
+type trafficDir uint8
+
+const (
+	dirNone trafficDir = iota
+	dirUpload
+	dirDownload
+)
+
 // SetLocalIPs defines the host boundary before processing the first frame.
 func (s *TrafficStats) SetLocalIPs(ips []string) {
 	s.mu.Lock()
@@ -30,7 +38,23 @@ func (s *TrafficStats) SetLocalIPs(ips []string) {
 	}
 }
 
-func (s *TrafficStats) recordHistory(index int64, pkt models.PacketData) {
+func (s *TrafficStats) directionLocked(srcIP, dstIP string) trafficDir {
+	if len(s.localIPs) == 0 {
+		return dirNone
+	}
+	src := srcIP != "" && s.localIPs[srcIP]
+	dst := dstIP != "" && s.localIPs[dstIP]
+	// Loopback, transit and unattributed traffic count only in the total.
+	if src && !dst {
+		return dirUpload
+	}
+	if dst && !src {
+		return dirDownload
+	}
+	return dirNone
+}
+
+func (s *TrafficStats) recordHistory(index int64, pkt models.PacketData, dir trafficDir) {
 	b := &s.history[index%int64(len(s.history))]
 	if b.index > index {
 		return
@@ -41,11 +65,9 @@ func (s *TrafficStats) recordHistory(index int64, pkt models.PacketData) {
 	rate := float64(pkt.Length) * 8 * float64(SamplesPerSecond)
 	b.Total += rate
 	b.PPS += float64(SamplesPerSecond)
-	// Loopback, transit and unattributed traffic count only in the total.
-	src, dst := s.localIPs[pkt.SrcIP], s.localIPs[pkt.DstIP]
-	if src && !dst {
+	if dir == dirUpload {
 		b.Upload += rate
-	} else if dst && !src {
+	} else if dir == dirDownload {
 		b.Download += rate
 	}
 }

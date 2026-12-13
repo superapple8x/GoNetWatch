@@ -160,3 +160,103 @@ func TestAnalysisOverflowPreservesTotals(t *testing.T) {
 		t.Fatalf("drops=%d packets=%d bytes=%d", dropped, s.GetTotalPackets(), s.GetTotalDataTransferred())
 	}
 }
+
+func TestTopKOrderAndTieBreaking(t *testing.T) {
+	s := NewTrafficStats()
+	defer s.Close()
+	// Equal byte counts must tie-break lexicographically by IP / numerically by Port.
+	for _, tc := range []struct {
+		ip   string
+		port int
+		n    int
+	}{
+		{"10.0.0.5", 500, 100},
+		{"10.0.0.2", 200, 100},
+		{"10.0.0.9", 900, 300},
+		{"10.0.0.1", 100, 100},
+		{"10.0.0.4", 400, 200},
+		{"10.0.0.3", 300, 300},
+	} {
+		s.ProcessPacket(models.PacketData{SrcIP: tc.ip, DstPort: tc.port, Length: tc.n, Protocol: "TCP"})
+	}
+	gotIPs := s.GetTopTalkers(4)
+	wantIPs := []IPStat{
+		{IP: "10.0.0.3", Bytes: 300},
+		{IP: "10.0.0.9", Bytes: 300},
+		{IP: "10.0.0.4", Bytes: 200},
+		{IP: "10.0.0.1", Bytes: 100},
+	}
+	if len(gotIPs) != len(wantIPs) {
+		t.Fatalf("talkers len: got %d want %d", len(gotIPs), len(wantIPs))
+	}
+	for i := range wantIPs {
+		if gotIPs[i] != wantIPs[i] {
+			t.Fatalf("talker[%d]: got %+v want %+v", i, gotIPs[i], wantIPs[i])
+		}
+	}
+	gotPorts := s.GetTopPorts(4)
+	wantPorts := []PortStat{
+		{Port: 300, Bytes: 300},
+		{Port: 900, Bytes: 300},
+		{Port: 400, Bytes: 200},
+		{Port: 100, Bytes: 100},
+	}
+	if len(gotPorts) != len(wantPorts) {
+		t.Fatalf("ports len: got %d want %d", len(gotPorts), len(wantPorts))
+	}
+	for i := range wantPorts {
+		if gotPorts[i] != wantPorts[i] {
+			t.Fatalf("port[%d]: got %+v want %+v", i, gotPorts[i], wantPorts[i])
+		}
+	}
+}
+
+func TestRingBuffersWrapAndRecover(t *testing.T) {
+	// Domain ring buffer preserves last maxDomainLog entries in chronological order.
+	s := NewTrafficStats()
+	start := s.GetStartTime()
+	for i := range 75 {
+		s.ProcessPacket(models.PacketData{
+			Timestamp: start.Add(time.Duration(i) * time.Millisecond),
+			Length:    64,
+			DstPort:   443,
+			Protocol:  "TCP",
+			Hostname:  (time.Duration(i) * time.Millisecond).String() + ".example.test",
+		})
+	}
+	s.Close()
+	log := s.GetDomainLog()
+	if len(log) != s.maxDomainLog {
+		t.Fatalf("domainLog len=%d want %d", len(log), s.maxDomainLog)
+	}
+	if log[0].Hostname != (25*time.Millisecond).String()+".example.test" || log[len(log)-1].Hostname != (74*time.Millisecond).String()+".example.test" {
+		t.Fatalf("domainLog wrap order wrong: first=%q last=%q", log[0].Hostname, log[len(log)-1].Hostname)
+	}
+
+	// Alert ring buffer wraparound + recovery update on wrapped open alert.
+	cfg := DefaultConfig()
+	cfg.DoSThreshold = 1
+	ad := NewAnomalyDetector(cfg)
+	t0 := time.Unix(1700000000, 0)
+	// Open a DoS alert for 10.0.0.1 at t0.
+	ad.ProcessPacket(models.PacketData{Timestamp: t0, SrcIP: "10.0.0.1"})
+	ad.ProcessPacket(models.PacketData{Timestamp: t0, SrcIP: "10.0.0.1"})
+	// Push 25 unsecure alerts to wrap the 20-element UI ring buffer while leaving the DoS alert in allAlerts.
+	for i := range 25 {
+		ad.ProcessPacket(models.PacketData{
+			Timestamp: t0.Add(time.Duration(i) * time.Millisecond),
+			SrcIP:     "10.0.1." + time.Duration(i).String(),
+			DstPort:   80,
+		})
+	}
+	// Recover the DoS episode after 2 quiet seconds.
+	ad.expire(t0.Add(3 * time.Second))
+	all := ad.GetAllAlerts()
+	if len(all) != 26 || all[0].Type != AnomalyDoS || all[0].Recovered == nil {
+		t.Fatalf("allAlerts recovery after UI ring wrap failed: len=%d first=%+v", len(all), all[0])
+	}
+	recent := ad.GetRecentSecurityAlerts(20)
+	if len(recent) != 20 || recent[0].ID != 7 || recent[19].ID != 26 {
+		t.Fatalf("recent ring wrap order wrong: len=%d firstID=%d lastID=%d", len(recent), recent[0].ID, recent[len(recent)-1].ID)
+	}
+}
