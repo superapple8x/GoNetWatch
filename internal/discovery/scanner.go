@@ -18,11 +18,14 @@ import (
 )
 
 const (
-	defaultRateLimit = 1 * time.Millisecond
-	defaultIdleWait  = 1 * time.Second
+	// ~250 broadcast ARP/s stays below typical Wi-Fi AP DTIM broadcast queue
+	// limits where 1,000+ pps bursts get silently tail-dropped.
+	defaultRateLimit = 4 * time.Millisecond
+	defaultIdleWait  = 1500 * time.Millisecond
 	defaultMaxHosts  = 4096
-	defaultPasses    = 3
-	defaultRetryWait = 300 * time.Millisecond
+	defaultPasses    = 5
+	defaultRetryWait = 500 * time.Millisecond
+	maxRetryWait     = 1500 * time.Millisecond
 	pcapPollTimeout  = 50 * time.Millisecond
 	// ARP frames are 42-60 bytes (64 with 802.1Q VLAN); 128 B avoids 64 KiB kernel copies.
 	arpSnapLen    = 128
@@ -31,21 +34,28 @@ const (
 
 // ScanConfig controls the scanning behavior.
 type ScanConfig struct {
-	// RateLimit introduces a delay between ARP requests to avoid overrunning buffers.
-	// Defaults to 1ms if unset or <= 0.
+	// RateLimit introduces a delay between ARP requests to avoid overrunning
+	// Wi-Fi AP broadcast queues and NIC buffers. Defaults to 4ms if unset or <= 0.
 	RateLimit time.Duration
 	// IdleWait is how long to wait for late replies after the final probe pass.
-	// Defaults to 1s if unset or <= 0.
+	// Defaults to 1.5s if unset or <= 0.
 	IdleWait time.Duration
 	// MaxHosts caps how many hosts we will probe in large subnets to avoid long scans.
 	// Defaults to 4096 if unset. Set to 0 or a negative number to disable the cap.
 	MaxHosts int
 	// Passes is how many ARP probe passes to run (retrying only unanswered hosts).
-	// Defaults to 3 if unset or <= 0.
+	// Defaults to 5 if unset or <= 0.
 	Passes int
+	// RetryWait is the base pause between probe passes (scales progressively
+	// across later passes to catch sleeping Wi-Fi devices across DTIM cycles).
+	// Defaults to 500ms if unset or <= 0.
+	RetryWait time.Duration
 	// Promisc controls whether we open the interface in promiscuous mode.
 	// Defaults to true if unset.
 	Promisc *bool
+	// KnownHosts seeds unicast ARP verification for previously seen or cached
+	// hosts (bypassing Wi-Fi broadcast queues) before broadcast sweeps.
+	KnownHosts []Host
 }
 
 func applyDefaults(cfg *ScanConfig) ScanConfig {
@@ -55,6 +65,7 @@ func applyDefaults(cfg *ScanConfig) ScanConfig {
 			IdleWait:  defaultIdleWait,
 			MaxHosts:  defaultMaxHosts,
 			Passes:    defaultPasses,
+			RetryWait: defaultRetryWait,
 			Promisc:   ptrBool(true),
 		}
 	}
@@ -75,6 +86,9 @@ func applyDefaults(cfg *ScanConfig) ScanConfig {
 	}
 	if out.Passes <= 0 {
 		out.Passes = defaultPasses
+	}
+	if out.RetryWait <= 0 {
+		out.RetryWait = defaultRetryWait
 	}
 	if out.Promisc == nil {
 		out.Promisc = ptrBool(true)
@@ -159,6 +173,13 @@ func Scan(ctx context.Context, interfaceName string, cfg *ScanConfig) ([]Host, e
 		return nil, errors.New("no IPv4 address found on interface")
 	}
 
+	if cached := readARPCache(interfaceName); len(cached) > 0 {
+		known := make([]Host, 0, len(config.KnownHosts)+len(cached))
+		known = append(known, config.KnownHosts...)
+		known = append(known, cached...)
+		config.KnownHosts = known
+	}
+
 	handle, err := openARPHandle(interfaceName, *config.Promisc)
 	if err != nil {
 		return nil, err
@@ -215,7 +236,7 @@ func scanWithTransport(
 				return
 			}
 
-			srcIPBytes, srcMACBytes, ok := parseARPReply(data, linkType)
+			srcIPBytes, srcMACBytes, ok := parseARPHost(data, linkType)
 			if !ok {
 				continue
 			}
@@ -257,30 +278,51 @@ func scanWithTransport(
 	}
 	rateLimit := config.RateLimit
 	totalHosts := uint64(end) - uint64(start) + 1
-	// Keep large-subnet scans within typical 10-20s scan timeouts.
-	if totalHosts > 1024 {
+	// Keep large-subnet scans within typical 20-25s scan timeouts while
+	// avoiding the 2,000+ pps floods that overflow AP broadcast queues.
+	if totalHosts > 2048 {
 		if passes > 2 {
 			passes = 2
 		}
-		if rateLimit > 500*time.Microsecond {
-			rateLimit = 500 * time.Microsecond
+		if rateLimit > 1500*time.Microsecond {
+			rateLimit = 1500 * time.Microsecond
+		}
+	} else if totalHosts > 1024 {
+		if passes > 3 {
+			passes = 3
+		}
+		if rateLimit > 2*time.Millisecond {
+			rateLimit = 2 * time.Millisecond
 		}
 	}
 
-	retryWait := defaultRetryWait
-	if config.IdleWait < retryWait {
-		retryWait = config.IdleWait
+	baseRetryWait := config.RetryWait
+	if baseRetryWait <= 0 {
+		baseRetryWait = defaultRetryWait
+	}
+	if config.IdleWait < baseRetryWait {
+		baseRetryWait = config.IdleWait
+	}
+	maxGap := maxRetryWait
+	if config.IdleWait < maxGap {
+		maxGap = config.IdleWait
+	}
+	if maxGap < baseRetryWait {
+		maxGap = baseRetryWait
 	}
 
 	ticker := time.NewTicker(rateLimit)
 	defer ticker.Stop()
 
-	// Pre-build a single 60-byte Ethernet+ARP request template and mutate only
-	// the 4-byte target IPv4 address (bytes 38..41) for each probe.
+	// Pre-build 60-byte Ethernet+ARP request templates for broadcast sweeps and
+	// unicast verification of cached/known neighbors.
 	var frame [60]byte
 	if err := initARPRequestTemplate(&frame, localMAC, localIP4); err != nil {
 		return nil, err
 	}
+	unicastFrame := frame
+
+	knownHosts := filterKnownHosts(config.KnownHosts, localIPU32, localNet)
 
 	var (
 		sent        int
@@ -293,22 +335,82 @@ func scanWithTransport(
 		mu.Unlock()
 		return exists
 	}
+	discoveredCount := func() int {
+		mu.Lock()
+		n := len(discoveredHosts)
+		mu.Unlock()
+		return n
+	}
 
-	for pass := 0; pass < passes; pass++ {
+	probeUnicastKnown := func() (timedOut bool, err error) {
+		for _, kh := range knownHosts {
+			ipKey := binary.BigEndian.Uint32(kh.IP)
+			if isDiscovered(ipKey) {
+				continue
+			}
+			select {
+			case <-ctx.Done():
+				if errors.Is(ctx.Err(), context.DeadlineExceeded) && discoveredCount() > 0 {
+					return true, nil
+				}
+				return false, ctx.Err()
+			case <-ticker.C:
+			}
+			copy(unicastFrame[0:6], kh.MAC)
+			copy(unicastFrame[32:38], kh.MAC)
+			binary.BigEndian.PutUint32(unicastFrame[38:42], ipKey)
+			if werr := transport.WritePacketData(unicastFrame[:]); werr != nil {
+				lastSendErr = werr
+				continue
+			}
+			sent++
+		}
+		return false, nil
+	}
+
+	timedOut := false
+	for pass := 0; pass < passes && !timedOut; pass++ {
+		// Unicast-probe cached/known MACs at startup and halfway through; on
+		// Wi-Fi, unicast frames get hardware ACKs/retries and bypass DTIM
+		// broadcast queues.
+		if len(knownHosts) > 0 && (pass == 0 || pass == 2) {
+			to, err := probeUnicastKnown()
+			if err != nil {
+				return nil, err
+			}
+			if to {
+				timedOut = true
+				break
+			}
+		}
+
 		passProbed := 0
-		for cur := uint64(start); cur <= uint64(end); cur++ {
-			ipKey := uint32(cur)
+		stride, offset := passStrideAndOffset(pass, totalHosts)
+		pos := offset % totalHosts
+		for i := uint64(0); i < totalHosts; i++ {
+			ipKey := uint32(uint64(start) + pos)
+			pos += stride
+			if pos >= totalHosts {
+				pos -= totalHosts
+			}
 			if ipKey == localIPU32 {
 				continue
 			}
-			if pass > 0 && isDiscovered(ipKey) {
+			if isDiscovered(ipKey) {
 				continue
 			}
 
 			select {
 			case <-ctx.Done():
+				if errors.Is(ctx.Err(), context.DeadlineExceeded) && discoveredCount() > 0 {
+					timedOut = true
+					break
+				}
 				return nil, ctx.Err()
 			case <-ticker.C:
+			}
+			if timedOut {
+				break
 			}
 
 			passProbed++
@@ -323,27 +425,37 @@ func scanWithTransport(
 		if sent == 0 && lastSendErr != nil {
 			return nil, fmt.Errorf("failed to send ARP requests: %w", lastSendErr)
 		}
-		if passProbed == 0 {
+		if timedOut || passProbed == 0 {
 			break
 		}
 
-		if pass < passes-1 && retryWait > 0 {
-			gap := time.NewTimer(retryWait)
+		if pass < passes-1 && baseRetryWait > 0 {
+			wait := baseRetryWait + time.Duration(pass)*(baseRetryWait/2)
+			if wait > maxGap {
+				wait = maxGap
+			}
+			gap := time.NewTimer(wait)
 			select {
 			case <-ctx.Done():
 				gap.Stop()
-				return nil, ctx.Err()
+				if errors.Is(ctx.Err(), context.DeadlineExceeded) && discoveredCount() > 0 {
+					timedOut = true
+				} else {
+					return nil, ctx.Err()
+				}
 			case <-gap.C:
 			}
 		}
 	}
 
-	waitTimer := time.NewTimer(config.IdleWait)
-	defer waitTimer.Stop()
+	if !timedOut {
+		waitTimer := time.NewTimer(config.IdleWait)
+		defer waitTimer.Stop()
 
-	select {
-	case <-ctx.Done():
-	case <-waitTimer.C:
+		select {
+		case <-ctx.Done():
+		case <-waitTimer.C:
+		}
 	}
 
 	stopReader()
@@ -434,9 +546,11 @@ func initARPRequestTemplate(frame *[60]byte, srcMAC net.HardwareAddr, srcIP4 net
 	return nil
 }
 
-// parseARPReply extracts source IPv4 and MAC slices from an ARP reply without
-// allocating a gopacket.Packet on the common Ethernet path (including 802.1Q).
-func parseARPReply(data []byte, linkType layers.LinkType) (srcIP, srcMAC []byte, ok bool) {
+// parseARPHost extracts source IPv4 and MAC slices from an ARP reply or
+// non-probe ARP request/announcement without allocating a gopacket.Packet on
+// the common Ethernet path (including 802.1Q). RFC 5227 ARP probes (0.0.0.0)
+// and invalid/multicast sender MACs are ignored.
+func parseARPHost(data []byte, linkType layers.LinkType) (srcIP, srcMAC []byte, ok bool) {
 	if linkType == layers.LinkTypeEthernet {
 		off := 14
 		if len(data) < 42 {
@@ -454,13 +568,19 @@ func parseARPReply(data []byte, linkType layers.LinkType) (srcIP, srcMAC []byte,
 			return nil, nil, false
 		}
 		arp := data[off:]
+		op := binary.BigEndian.Uint16(arp[6:8])
 		if binary.BigEndian.Uint16(arp[0:2]) != 1 ||
 			binary.BigEndian.Uint16(arp[2:4]) != 0x0800 ||
 			arp[4] != 6 || arp[5] != 4 ||
-			binary.BigEndian.Uint16(arp[6:8]) != 2 {
+			(op != 1 && op != 2) {
 			return nil, nil, false
 		}
-		return arp[14:18], arp[8:14], true
+		spa := arp[14:18]
+		sha := arp[8:14]
+		if (spa[0]|spa[1]|spa[2]|spa[3]) == 0 || !isValidUnicastMAC(sha) {
+			return nil, nil, false
+		}
+		return spa, sha, true
 	}
 
 	packet := gopacket.NewPacket(data, linkType, gopacket.NoCopy)
@@ -469,8 +589,76 @@ func parseARPReply(data []byte, linkType layers.LinkType) (srcIP, srcMAC []byte,
 		return nil, nil, false
 	}
 	arp := arpLayer.(*layers.ARP)
-	if arp.Operation != layers.ARPReply || len(arp.SourceProtAddress) != 4 || len(arp.SourceHwAddress) != 6 {
+	if (arp.Operation != layers.ARPRequest && arp.Operation != layers.ARPReply) ||
+		len(arp.SourceProtAddress) != 4 || len(arp.SourceHwAddress) != 6 {
 		return nil, nil, false
 	}
-	return arp.SourceProtAddress, arp.SourceHwAddress, true
+	spa := arp.SourceProtAddress
+	if (spa[0]|spa[1]|spa[2]|spa[3]) == 0 || !isValidUnicastMAC(arp.SourceHwAddress) {
+		return nil, nil, false
+	}
+	return spa, arp.SourceHwAddress, true
+}
+
+func filterKnownHosts(hosts []Host, localIPU32 uint32, localNet *net.IPNet) []Host {
+	if len(hosts) == 0 {
+		return nil
+	}
+	seen := make(map[uint32]struct{}, len(hosts))
+	out := make([]Host, 0, len(hosts))
+	for _, h := range hosts {
+		ip4 := h.IP.To4()
+		if ip4 == nil || !isValidUnicastMAC(h.MAC) || !localNet.Contains(ip4) {
+			continue
+		}
+		key := binary.BigEndian.Uint32(ip4)
+		if key == localIPU32 {
+			continue
+		}
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		ipCopy := make(net.IP, 4)
+		copy(ipCopy, ip4)
+		macCopy := make(net.HardwareAddr, 6)
+		copy(macCopy, h.MAC)
+		out = append(out, Host{IP: ipCopy, MAC: macCopy})
+	}
+	return out
+}
+
+// passStrideAndOffset returns a (stride, offset) pair with gcd(stride, n) == 1
+// so each pass visits every host in [0, n) exactly once in a different order.
+// Pass 0 sweeps ascending, pass 1 sweeps descending (putting high IPs first),
+// and later passes use coprime strides to avoid systematic AP queue tail drops.
+func passStrideAndOffset(pass int, n uint64) (stride, offset uint64) {
+	if n <= 1 {
+		return 1, 0
+	}
+	switch pass {
+	case 0:
+		return 1, 0
+	case 1:
+		return n - 1, n - 1
+	}
+	candidates := [...]uint64{37, 97, 157, 211}
+	s := candidates[(pass-2)%len(candidates)] % n
+	if s == 0 {
+		s = 1
+	}
+	for gcdUint64(s, n) != 1 {
+		s++
+		if s >= n {
+			s = 1
+		}
+	}
+	return s, (uint64(pass-1) * n) / 5
+}
+
+func gcdUint64(a, b uint64) uint64 {
+	for b != 0 {
+		a, b = b, a%b
+	}
+	return a
 }

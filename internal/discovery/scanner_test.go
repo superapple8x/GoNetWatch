@@ -1,10 +1,12 @@
 package discovery
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
 	"net"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -19,6 +21,7 @@ type fakeTransport struct {
 	replies     map[string]net.HardwareAddr // target IP -> replying MAC
 	dropFirst   map[string]int              // target IP -> number of initial probes to drop
 	probeCounts map[string]int              // target IP -> probes seen so far
+	unicastTo   map[string][]string         // target IP -> Ethernet dst MACs seen on probes
 	extra       [][]byte                    // extra packets injected on first read
 	extraOut    bool
 	inbox       chan []byte
@@ -32,6 +35,7 @@ func newFakeTransport(replies map[string]net.HardwareAddr, extra ...[]byte) *fak
 		replies:     replies,
 		dropFirst:   make(map[string]int),
 		probeCounts: make(map[string]int),
+		unicastTo:   make(map[string][]string),
 		extra:       extra,
 		inbox:       make(chan []byte, 512),
 	}
@@ -77,6 +81,7 @@ func (f *fakeTransport) WritePacketData(data []byte) error {
 	}
 
 	pkt := gopacket.NewPacket(data, layers.LinkTypeEthernet, gopacket.Default)
+	ethLayer := pkt.Layer(layers.LayerTypeEthernet)
 	arpLayer := pkt.Layer(layers.LayerTypeARP)
 	if arpLayer == nil {
 		return nil
@@ -87,6 +92,12 @@ func (f *fakeTransport) WritePacketData(data []byte) error {
 	f.mu.Lock()
 	f.sentIPs = append(f.sentIPs, dstIP)
 	f.probeCounts[dstIP]++
+	if ethLayer != nil {
+		eth := ethLayer.(*layers.Ethernet)
+		if !bytes.Equal(eth.DstMAC, net.HardwareAddr{0xff, 0xff, 0xff, 0xff, 0xff, 0xff}) {
+			f.unicastTo[dstIP] = append(f.unicastTo[dstIP], eth.DstMAC.String())
+		}
+	}
 	attempt := f.probeCounts[dstIP]
 	drop := f.dropFirst[dstIP]
 	mac, ok := f.replies[dstIP]
@@ -130,17 +141,22 @@ func TestScanWithTransportDiscoversAndFiltersHosts(t *testing.T) {
 
 	mac1 := net.HardwareAddr{0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01}
 	mac2 := net.HardwareAddr{0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x02}
+	mac3 := net.HardwareAddr{0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x03}
 	otherMAC := net.HardwareAddr{0xde, 0xad, 0xbe, 0xef, 0x00, 0x01}
+	mcastMAC := net.HardwareAddr{0x01, 0x00, 0x5e, 0x00, 0x00, 0x01}
 
-	// Inject noise: an ARP request, an out-of-subnet reply, and a reply from our own IP.
-	noiseRequest := buildARPPacket(layers.ARPRequest, otherMAC, net.IPv4(192, 168, 1, 13), net.HardwareAddr{0xff, 0xff, 0xff, 0xff, 0xff, 0xff}, localIP)
+	// Inject valid passive ARP request/announcement (.13) plus noise:
+	// an RFC 5227 ARP probe (0.0.0.0), multicast sender MAC, out-of-subnet reply, and self reply.
+	validRequest := buildARPPacket(layers.ARPRequest, mac3, net.IPv4(192, 168, 1, 13), net.HardwareAddr{0xff, 0xff, 0xff, 0xff, 0xff, 0xff}, localIP)
+	noiseProbe := buildARPPacket(layers.ARPRequest, otherMAC, net.IPv4(0, 0, 0, 0), net.HardwareAddr{0xff, 0xff, 0xff, 0xff, 0xff, 0xff}, net.IPv4(192, 168, 1, 12))
+	noiseMulticastMAC := buildARPPacket(layers.ARPReply, mcastMAC, net.IPv4(192, 168, 1, 11), localMAC, localIP)
 	noiseOutOfSubnet := buildARPPacket(layers.ARPReply, otherMAC, net.IPv4(10, 0, 0, 5), localMAC, localIP)
 	noiseSelf := buildARPPacket(layers.ARPReply, localMAC, localIP, localMAC, localIP)
 
 	tr := newFakeTransport(map[string]net.HardwareAddr{
 		"192.168.1.14": mac2,
 		"192.168.1.9":  mac1,
-	}, noiseRequest, noiseOutOfSubnet, noiseSelf)
+	}, validRequest, noiseProbe, noiseMulticastMAC, noiseOutOfSubnet, noiseSelf)
 
 	cfg := ScanConfig{
 		RateLimit: time.Millisecond,
@@ -153,14 +169,17 @@ func TestScanWithTransportDiscoversAndFiltersHosts(t *testing.T) {
 	if err != nil {
 		t.Fatalf("scanWithTransport returned error: %v", err)
 	}
-	if len(hosts) != 2 {
-		t.Fatalf("got %d hosts, want 2: %+v", len(hosts), hosts)
+	if len(hosts) != 3 {
+		t.Fatalf("got %d hosts, want 3: %+v", len(hosts), hosts)
 	}
 	if hosts[0].IP.String() != "192.168.1.9" || hosts[0].MAC.String() != mac1.String() {
 		t.Fatalf("hosts[0] = %+v, want 192.168.1.9 / %s", hosts[0], mac1)
 	}
-	if hosts[1].IP.String() != "192.168.1.14" || hosts[1].MAC.String() != mac2.String() {
-		t.Fatalf("hosts[1] = %+v, want 192.168.1.14 / %s", hosts[1], mac2)
+	if hosts[1].IP.String() != "192.168.1.13" || hosts[1].MAC.String() != mac3.String() {
+		t.Fatalf("hosts[1] = %+v, want 192.168.1.13 / %s", hosts[1], mac3)
+	}
+	if hosts[2].IP.String() != "192.168.1.14" || hosts[2].MAC.String() != mac2.String() {
+		t.Fatalf("hosts[2] = %+v, want 192.168.1.14 / %s", hosts[2], mac2)
 	}
 }
 
@@ -340,9 +359,119 @@ func TestParseARPReplyVLAN(t *testing.T) {
 	vlan = append(vlan, 0x81, 0x00, 0x00, 0x0a)
 	vlan = append(vlan, base[12:]...)
 
-	gotIP, gotMAC, ok := parseARPReply(vlan, layers.LinkTypeEthernet)
+	gotIP, gotMAC, ok := parseARPHost(vlan, layers.LinkTypeEthernet)
 	if !ok || net.IP(gotIP).String() != "192.168.1.9" || net.HardwareAddr(gotMAC).String() != srcMAC.String() {
 		t.Fatalf("VLAN parse failed: ok=%v ip=%v mac=%v", ok, net.IP(gotIP), net.HardwareAddr(gotMAC))
+	}
+}
+
+func TestParseARPCache(t *testing.T) {
+	fixture := strings.Join([]string{
+		"IP address       HW type     Flags       HW address            Mask     Device",
+		"192.168.100.1    0x1         0x2         aa:bb:cc:dd:ee:01     *        wlp147s0",
+		"192.168.100.240  0x1         0x2         aa:bb:cc:dd:ee:f0     *        wlp147s0",
+		"192.168.100.55   0x1         0x0         00:00:00:00:00:00     *        wlp147s0",
+		"192.168.100.99   0x1         0x2         01:00:5e:00:00:01     *        wlp147s0",
+		"10.0.0.1         0x1         0x2         aa:bb:cc:dd:ee:99     *        eth0",
+	}, "\n")
+
+	hosts := parseARPCache(strings.NewReader(fixture), "wlp147s0")
+	if len(hosts) != 2 {
+		t.Fatalf("got %d cached hosts, want 2: %+v", len(hosts), hosts)
+	}
+	if hosts[0].IP.String() != "192.168.100.1" || hosts[1].IP.String() != "192.168.100.240" {
+		t.Fatalf("unexpected cached hosts: %+v", hosts)
+	}
+}
+
+func TestPassStrideAndOffsetCoversAllHosts(t *testing.T) {
+	for _, n := range []uint64{1, 6, 14, 254, 1022, 4096} {
+		for pass := 0; pass < 6; pass++ {
+			stride, offset := passStrideAndOffset(pass, n)
+			seen := make([]bool, n)
+			pos := offset % n
+			var first, last uint64
+			for i := uint64(0); i < n; i++ {
+				if i == 0 {
+					first = pos
+				}
+				if i == n-1 {
+					last = pos
+				}
+				if seen[pos] {
+					t.Fatalf("n=%d pass=%d revisited index %d", n, pass, pos)
+				}
+				seen[pos] = true
+				pos += stride
+				if pos >= n {
+					pos -= n
+				}
+			}
+			if n > 1 && pass == 0 && (first != 0 || last != n-1) {
+				t.Fatalf("pass 0 should be ascending: first=%d last=%d", first, last)
+			}
+			if n > 1 && pass == 1 && (first != n-1 || last != 0) {
+				t.Fatalf("pass 1 should be descending: first=%d last=%d", first, last)
+			}
+		}
+	}
+}
+
+func TestScanWithTransportUnicastProbesKnownHosts(t *testing.T) {
+	localMAC := net.HardwareAddr{0x00, 0x11, 0x22, 0x33, 0x44, 0x55}
+	localIP := net.IPv4(192, 168, 1, 10).To4()
+	_, localNet, _ := net.ParseCIDR("192.168.1.10/29")
+	knownMAC := net.HardwareAddr{0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x09}
+
+	tr := newFakeTransport(map[string]net.HardwareAddr{
+		"192.168.1.14": knownMAC,
+	})
+	cfg := ScanConfig{
+		RateLimit: time.Millisecond,
+		IdleWait:  30 * time.Millisecond,
+		Passes:    2,
+		KnownHosts: []Host{
+			{IP: net.IPv4(192, 168, 1, 14).To4(), MAC: knownMAC},
+		},
+		Promisc: ptrBool(true),
+	}
+
+	hosts, err := scanWithTransport(context.Background(), tr, localMAC, localIP, localNet, cfg)
+	if err != nil {
+		t.Fatalf("scanWithTransport error: %v", err)
+	}
+	if len(hosts) != 1 || hosts[0].IP.String() != "192.168.1.14" {
+		t.Fatalf("unexpected hosts: %+v", hosts)
+	}
+	if dsts := tr.unicastTo["192.168.1.14"]; len(dsts) == 0 || dsts[0] != knownMAC.String() {
+		t.Fatalf("expected unicast probe to %s, got %v", knownMAC, dsts)
+	}
+}
+
+func TestScanWithTransportReturnsPartialResultsOnDeadline(t *testing.T) {
+	localMAC := net.HardwareAddr{0x00, 0x11, 0x22, 0x33, 0x44, 0x55}
+	localIP := net.IPv4(192, 168, 1, 10).To4()
+	_, localNet, _ := net.ParseCIDR("192.168.1.10/24")
+	mac1 := net.HardwareAddr{0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01}
+
+	tr := newFakeTransport(map[string]net.HardwareAddr{
+		"192.168.1.1": mac1,
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+	defer cancel()
+
+	cfg := ScanConfig{
+		RateLimit: 2 * time.Millisecond,
+		IdleWait:  100 * time.Millisecond,
+		Passes:    5,
+		Promisc:   ptrBool(true),
+	}
+	hosts, err := scanWithTransport(ctx, tr, localMAC, localIP, localNet, cfg)
+	if err != nil {
+		t.Fatalf("expected partial results without error on deadline, got err=%v", err)
+	}
+	if len(hosts) != 1 || hosts[0].IP.String() != "192.168.1.1" {
+		t.Fatalf("got hosts=%+v, want [192.168.1.1]", hosts)
 	}
 }
 
@@ -359,7 +488,7 @@ func BenchmarkARPProbeTemplateAndParse(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		binary.BigEndian.PutUint32(frame[38:42], uint32(0xc0a80101+i%254))
-		ip, mac, ok := parseARPReply(reply, layers.LinkTypeEthernet)
+		ip, mac, ok := parseARPHost(reply, layers.LinkTypeEthernet)
 		if !ok || len(ip) != 4 || len(mac) != 6 {
 			b.Fatal("parse failed")
 		}

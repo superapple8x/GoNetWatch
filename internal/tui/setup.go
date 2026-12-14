@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -92,7 +93,7 @@ func (m setupModel) fields() []field {
 	return visible
 }
 
-const scanTimeout = 20 * time.Second
+const scanTimeout = 25 * time.Second
 
 // Hooks kept as variables so setup tests never touch a real network.
 var (
@@ -257,13 +258,17 @@ func (m *setupModel) startScan() tea.Cmd {
 	m.picker = false
 	m.err = ""
 	iface := m.settings.Interface
+	var cfg *discovery.ScanConfig
+	if len(m.hosts) > 0 {
+		cfg = &discovery.ScanConfig{KnownHosts: slices.Clone(m.hosts)}
+	}
 	return func() tea.Msg {
 		defer cancel()
 		var gateway string
 		if gw, err := findGateway(iface); err == nil && gw.IsValid() {
 			gateway = gw.String()
 		}
-		hosts, err := scanNetwork(ctx, iface, nil)
+		hosts, err := scanNetwork(ctx, iface, cfg)
 		return scanDoneMsg{id: id, hosts: hosts, gateway: gateway, err: err}
 	}
 }
@@ -348,15 +353,25 @@ func (m setupModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case msg.err != nil:
 			m.err = "Scan failed: " + msg.err.Error()
 			return m, nil
-		case len(msg.hosts) == 0:
+		}
+		prevSelected := ""
+		if m.pickerIndex >= 0 && m.pickerIndex < len(m.hosts) {
+			prevSelected = m.hosts[m.pickerIndex].IP.String()
+		}
+		merged := mergeHosts(m.hosts, msg.hosts)
+		if len(merged) == 0 {
 			m.err = "No devices answered. Try again, or type the target."
 			return m, nil
 		}
-		m.hosts = msg.hosts
+		m.hosts = merged
 		m.picker = true
 		m.pickerIndex, m.pickerOff = 0, 0
+		preferred := m.settings.Target
+		if preferred == "" {
+			preferred = prevSelected
+		}
 		for i, host := range m.hosts {
-			if host.IP.String() == m.settings.Target {
+			if host.IP.String() == preferred {
 				m.pickerIndex = i
 			}
 		}
@@ -640,4 +655,31 @@ func (m setupModel) pickerView(width int) string {
 	}
 	lines = append(lines, setupMuted.Render(fitLine(width).Render(hints)))
 	return lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center, setupPanel(lines, width))
+}
+
+// mergeHosts combines existing and newly discovered hosts by IP so rescanning
+// accumulates devices instead of dropping hosts that slept through one sweep.
+// Newer MAC entries win when a host reappears with an updated NIC.
+func mergeHosts(existing, fresh []discovery.Host) []discovery.Host {
+	if len(existing) == 0 {
+		return fresh
+	}
+	if len(fresh) == 0 {
+		return existing
+	}
+	byIP := make(map[string]discovery.Host, len(existing)+len(fresh))
+	for _, h := range existing {
+		byIP[h.IP.String()] = h
+	}
+	for _, h := range fresh {
+		byIP[h.IP.String()] = h
+	}
+	out := make([]discovery.Host, 0, len(byIP))
+	for _, h := range byIP {
+		out = append(out, h)
+	}
+	slices.SortFunc(out, func(a, b discovery.Host) int {
+		return bytes.Compare(a.IP.To4(), b.IP.To4())
+	})
+	return out
 }

@@ -417,9 +417,10 @@ context before acting.
 | `-gateway <ip>` | MITM gateway; requires `-target` |
 | `-setup` | Edit saved settings and exit |
 | `-reset` | Delete saved settings and exit |
-| `-scan-timeout <duration>` | Discovery scan timeout (default 10 s) |
-| `-scan-idle-wait <duration>` | Wait for late ARP replies (default 500 ms) |
-| `-scan-rate <duration>` | Delay between ARP probes (default 50 µs) |
+| `-scan-timeout <duration>` | Discovery scan timeout (default 20 s) |
+| `-scan-idle-wait <duration>` | Wait for late ARP replies after probing (default 1.5 s) |
+| `-scan-rate <duration>` | Delay between ARP probes (default 4 ms) |
+| `-scan-passes <n>` | Number of ARP probe passes (default 5) |
 | `-scan-max-hosts <n>` | Cap probes on large subnets (default 4096; `0`/negative disables cap) |
 | `-scan-promisc` | Capture in promiscuous mode during discovery (default true) |
 | `-target-timeout <duration>` | Silence before liveness probing (default 15 s) |

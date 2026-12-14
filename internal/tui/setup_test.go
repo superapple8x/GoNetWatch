@@ -275,6 +275,63 @@ func TestSetupPickerLayout(t *testing.T) {
 	}
 }
 
+func TestSetupRescanMergesHostsAndSeedsKnown(t *testing.T) {
+	oldScan, oldGateway := scanNetwork, findGateway
+	t.Cleanup(func() { scanNetwork, findGateway = oldScan, oldGateway })
+	findGateway = func(string) (netip.Addr, error) { return netip.MustParseAddr("192.168.1.1"), nil }
+
+	var seenKnown []int
+	call := 0
+	scanNetwork = func(_ context.Context, _ string, cfg *discovery.ScanConfig) ([]discovery.Host, error) {
+		call++
+		if cfg != nil {
+			seenKnown = append(seenKnown, len(cfg.KnownHosts))
+		} else {
+			seenKnown = append(seenKnown, 0)
+		}
+		if call == 1 {
+			return []discovery.Host{
+				{IP: net.ParseIP("192.168.1.1").To4(), MAC: net.HardwareAddr{0xaa, 0, 0, 0, 0, 1}},
+				{IP: net.ParseIP("192.168.1.20").To4(), MAC: net.HardwareAddr{0xaa, 0, 0, 0, 0, 2}},
+			}, nil
+		}
+		// Second scan misses .20, updates .1 MAC, and finds .240.
+		return []discovery.Host{
+			{IP: net.ParseIP("192.168.1.1").To4(), MAC: net.HardwareAddr{0xbb, 0, 0, 0, 0, 1}},
+			{IP: net.ParseIP("192.168.1.240").To4(), MAC: net.HardwareAddr{0xaa, 0, 0, 0, 0, 9}},
+		}, nil
+	}
+
+	m := newSetup([]device{{name: "eth0"}}, DefaultSettings())
+	m.width, m.height = 80, 24
+	m.settings.MITM = true
+	m.selected = fScan
+
+	m = runScan(t, m)
+	if len(m.hosts) != 2 {
+		t.Fatalf("initial scan hosts = %d, want 2", len(m.hosts))
+	}
+
+	// Trigger rescan ('r') from picker.
+	next, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("r")})
+	m = next.(setupModel)
+	if cmd == nil {
+		t.Fatal("rescan did not start")
+	}
+	next, _ = m.Update(cmd())
+	m = next.(setupModel)
+
+	if len(m.hosts) != 3 {
+		t.Fatalf("merged hosts = %d, want 3: %+v", len(m.hosts), m.hosts)
+	}
+	if m.hosts[0].MAC.String() != "bb:00:00:00:00:01" || m.hosts[1].IP.String() != "192.168.1.20" || m.hosts[2].IP.String() != "192.168.1.240" {
+		t.Fatalf("unexpected merged host list: %+v", m.hosts)
+	}
+	if len(seenKnown) != 2 || seenKnown[0] != 0 || seenKnown[1] != 2 {
+		t.Fatalf("KnownHosts passed to scans = %v, want [0 2]", seenKnown)
+	}
+}
+
 func TestSavedSettings(t *testing.T) {
 	// Use an isolated path even where UserConfigDir ignores XDG_CONFIG_HOME.
 	path := t.TempDir() + "/gonetwatch/config.json"

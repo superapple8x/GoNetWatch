@@ -56,9 +56,10 @@ func run() error {
 	discover := flag.Bool("discover", false, "Open the interactive discovery prompt")
 	targetIP := flag.String("target", "", "Target IP for MITM (requires -gateway)")
 	gatewayIP := flag.String("gateway", "", "Gateway IP for MITM (requires -target)")
-	scanTimeout := flag.Duration("scan-timeout", 10*time.Second, "Timeout for network discovery scan")
-	scanIdleWait := flag.Duration("scan-idle-wait", 1*time.Second, "Time to wait for late ARP replies after probing")
-	scanRate := flag.Duration("scan-rate", 1*time.Millisecond, "Delay between ARP probe sends during discovery")
+	scanTimeout := flag.Duration("scan-timeout", 20*time.Second, "Timeout for network discovery scan")
+	scanIdleWait := flag.Duration("scan-idle-wait", 1500*time.Millisecond, "Time to wait for late ARP replies after probing")
+	scanRate := flag.Duration("scan-rate", 4*time.Millisecond, "Delay between ARP probe sends during discovery")
+	scanPasses := flag.Int("scan-passes", 5, "Number of ARP probe passes during discovery")
 	scanMaxHosts := flag.Int("scan-max-hosts", 4096, "Maximum hosts to probe during discovery (caps large subnets). Set 0 or negative to scan the full subnet.")
 	scanPromisc := flag.Bool("scan-promisc", true, "Open capture in promiscuous mode during discovery")
 	targetTimeout := flag.Duration("target-timeout", supervisor.DefaultTargetTimeout, "Silence duration before the MITM target is probed for liveness")
@@ -146,6 +147,7 @@ func run() error {
 			hosts, err := discovery.Scan(scanCtx, *interfaceName, &discovery.ScanConfig{
 				RateLimit: *scanRate,
 				IdleWait:  *scanIdleWait,
+				Passes:    *scanPasses,
 				MaxHosts:  *scanMaxHosts,
 				Promisc:   scanPromisc,
 			})
