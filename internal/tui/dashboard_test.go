@@ -182,6 +182,17 @@ func TestMITMTargetChartTitle(t *testing.T) {
 	if !strings.Contains(mitm.View(), "quiet") {
 		t.Fatalf("MITM header missing quiet state:\n%s", mitm.View())
 	}
+	mitm.targetSuspect = false
+	mitm.targetAsymmetric = true
+	if !strings.Contains(mitm.View(), "1-way (0 B down)") {
+		t.Fatalf("MITM header missing 1-way asymmetric state:\n%s", mitm.View())
+	}
+	mitm.overlay = "Session"
+	if !strings.Contains(mitm.View(), "0 B downlink") {
+		t.Fatalf("Session modal missing asymmetric warning:\n%s", mitm.View())
+	}
+	mitm.overlay = ""
+	mitm.targetAsymmetric = false
 	mitm.targetOnline = false
 	if !strings.Contains(mitm.View(), "OFFLINE") {
 		t.Fatalf("MITM header missing OFFLINE state:\n%s", mitm.View())

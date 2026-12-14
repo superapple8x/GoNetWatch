@@ -161,9 +161,9 @@ func TestMITMTargetDirection(t *testing.T) {
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	script := `#!/bin/sh
 ts=$(date +%s.%N)
+printf '%s\t250\t198.51.100.20\t198.51.100.30\t80\t50000\t\t\t\t\t\taa:bb:cc:dd:ee:ff\t\t\t\t\tcc:cc:cc:cc:cc:cc\n' "$ts"
 printf '%s\t1000\t198.51.100.10\t192.168.100.240\t443\t54321\t\t\t\t\t\taa:bb:cc:dd:ee:ff\t\t\t\t\tbb:bb:bb:bb:bb:bb\n' "$ts"
 printf '%s\t400\t192.168.100.240\t198.51.100.10\t54321\t443\t\t\t\t\t\taa:bb:cc:dd:ee:ff\t\t\t\t\taa:bb:cc:dd:ee:ff\n' "$ts"
-printf '%s\t250\t198.51.100.20\t198.51.100.30\t80\t50000\t\t\t\t\t\taa:bb:cc:dd:ee:ff\t\t\t\t\tcc:cc:cc:cc:cc:cc\n' "$ts"
 exec /bin/sleep 30
 `
 	if err := os.WriteFile(filepath.Join(dir, "tshark"), []byte(script), 0700); err != nil {
@@ -182,7 +182,7 @@ exec /bin/sleep 30
 		Display: func(ctx context.Context, stats *analysis.TrafficStats) (bool, error) {
 			deadline := time.Now().Add(3 * time.Second)
 			for time.Now().Before(deadline) {
-				if stats.GetTotalPackets() >= 3 {
+				if stats.GetTotalPackets() >= 2 {
 					downTotal, upTotal = stats.DirectionTotals()
 					liveMetrics = stats.GetMetrics()
 					if liveMetrics.DownloadBps > 0 && liveMetrics.UploadBps > 0 {
@@ -196,6 +196,14 @@ exec /bin/sleep 30
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if snap.Packets != 2 || snap.Bytes != 1400 {
+		t.Fatalf("unrelated packet leaked into MITM totals: pkts=%d bytes=%d", snap.Packets, snap.Bytes)
+	}
+	for _, tk := range snap.Talkers {
+		if tk.IP == "198.51.100.20" {
+			t.Fatalf("unrelated peer leaked into MITM talkers: %+v", snap.Talkers)
+		}
 	}
 	if downTotal != 1000 || upTotal != 400 {
 		t.Fatalf("DirectionTotals = (%d, %d), want (1000, 400)", downTotal, upTotal)
@@ -214,8 +222,8 @@ exec /bin/sleep 30
 }
 
 // Frames sourced by the target's MAC from rotating IPv6 addresses must be
-// attributed to the target and count as liveness, while a downlink-only frame
-// must not.
+// attributed to the target and count as liveness, while an unknown/host IPv6
+// downlink frame must be ignored and never mark the target alive.
 func TestMITMTargetIPv6Learning(t *testing.T) {
 	const (
 		targetMAC  = "aa:bb:cc:dd:ee:01"
@@ -229,6 +237,7 @@ ts=$(date +%s.%N)
 printf '%s\t500\t\t\t443\t54321\t\t\t\t\t\taa:bb:cc:dd:ee:01\t\t\t2606:4700::1\t2001:db8::abcd\t11:22:33:44:55:66\n' "$ts"
 sleep 0.4
 printf '%s\t900\t\t\t54321\t443\t\t\t\t\t\t11:22:33:44:55:66\t\t\t2001:db8::abcd\t2606:4700::1\taa:bb:cc:dd:ee:01\n' "$ts"
+printf '%s\t777\t\t\t443\t54321\t\t\t\t\t\t22:22:22:22:22:22\t\t\t2606:4700::2\t2001:db8::9999\t11:22:33:44:55:66\n' "$ts"
 printf '%s\t1200\t\t\t443\t54321\t\t\t\t\t\taa:bb:cc:dd:ee:01\t\t\t2606:4700::1\t2001:db8::abcd\t11:22:33:44:55:66\n' "$ts"
 printf '%s\t100\t\t\t\t\t5353\t5353\t\t\t\t33:33:00:00:00:fb\t\t\tfe80::1234\tff02::fb\taa:bb:cc:dd:ee:01\n' "$ts"
 exec /bin/sleep 30
@@ -239,7 +248,7 @@ exec /bin/sleep 30
 
 	var mu sync.Mutex
 	var observed []string
-	downlinkOnly := false
+	checkedEarly := false
 	opts := config.Default()
 	opts.Storage.Enabled = false
 	var down, up int64
@@ -258,13 +267,13 @@ exec /bin/sleep 30
 			deadline := time.Now().Add(3 * time.Second)
 			for time.Now().Before(deadline) {
 				total := stats.GetTotalPackets()
-				if total >= 1 && !downlinkOnly {
+				if total == 0 && !checkedEarly {
 					if _, ok := stats.GetLastSeen(target); ok {
 						return false, fmt.Errorf("downlink-only IPv6 frame marked target alive")
 					}
-					downlinkOnly = true
+					checkedEarly = true
 				}
-				if total >= 4 {
+				if total >= 3 {
 					down, up = stats.DirectionTotals()
 					if idle := stats.GetIdleDuration(target); idle > 5*time.Second {
 						return false, fmt.Errorf("IPv6 traffic did not refresh target liveness: idle=%v", idle)
@@ -284,6 +293,9 @@ exec /bin/sleep 30
 	if err != nil {
 		t.Fatal(err)
 	}
+	if snap.Packets != 3 || snap.Bytes != 2200 {
+		t.Fatalf("host/unknown IPv6 downlink leaked into MITM totals: pkts=%d bytes=%d", snap.Packets, snap.Bytes)
+	}
 	if down != 1200 || up != 1000 {
 		t.Fatalf("DirectionTotals = (%d, %d), want (1200, 1000)", down, up)
 	}
@@ -299,6 +311,21 @@ exec /bin/sleep 30
 	}
 	if snapDown != 1200 || snapUp != 1000 {
 		t.Fatalf("snapshot interval totals = (%d, %d), want (1200, 1000)", snapDown, snapUp)
+	}
+}
+
+func TestMITMCaptureFilter(t *testing.T) {
+	if got, want := mitmCaptureFilter("ee:ac:9c:6f:74:2b", "10.9.58.57", "aa:bb:cc:dd:ee:01", false),
+		"not ether src ee:ac:9c:6f:74:2b and (host 10.9.58.57 or ether host aa:bb:cc:dd:ee:01)"; got != want {
+		t.Fatalf("IPv4 filter = %q, want %q", got, want)
+	}
+	if got, want := mitmCaptureFilter("ee:ac:9c:6f:74:2b", "192.168.100.240", "aa:bb:cc:dd:ee:01", true),
+		"not ether src ee:ac:9c:6f:74:2b and (host 192.168.100.240 or ether host aa:bb:cc:dd:ee:01 or (ip6 and ether dst ee:ac:9c:6f:74:2b))"; got != want {
+		t.Fatalf("IPv6 filter = %q, want %q", got, want)
+	}
+	if got, want := mitmCaptureFilter("ee:ac:9c:6f:74:2b", "10.9.58.57", "", false),
+		"not ether src ee:ac:9c:6f:74:2b and host 10.9.58.57"; got != want {
+		t.Fatalf("IP-only filter = %q, want %q", got, want)
 	}
 }
 

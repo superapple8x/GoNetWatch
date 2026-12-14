@@ -152,7 +152,8 @@ func Run(parent context.Context, m Monitor) (*storage.Snapshot, error) {
 		}
 	}()
 	accept := stats.ProcessPacket
-	if targetMAC := strings.ToLower(strings.TrimSpace(m.TargetMAC)); targetMAC != "" {
+	if strings.TrimSpace(m.Target) != "" {
+		targetMAC := strings.ToLower(strings.TrimSpace(m.TargetMAC))
 		accept = func(pkt models.PacketData) {
 			// MAC, not IP, identifies the target: Android cycles privacy
 			// addresses and may source DNS/QUIC from a different IPv6 than the
@@ -160,11 +161,17 @@ func Run(parent context.Context, m Monitor) (*storage.Snapshot, error) {
 			// classifies this packet as target upload. Only first sightings are
 			// reported to the engine; known addresses are refreshed by its
 			// periodic NDP loop, keeping the per-packet path allocation-free.
-			if pkt.SrcMAC == targetMAC && strings.Contains(pkt.SrcIP, ":") &&
-				stats.AddLocalIP(pkt.SrcIP) && m.ObserveTargetIPv6 != nil {
-				m.ObserveTargetIPv6(pkt.SrcIP)
+			if targetMAC != "" && pkt.SrcMAC == targetMAC {
+				if strings.Contains(pkt.SrcIP, ":") &&
+					stats.AddLocalIP(pkt.SrcIP) && m.ObserveTargetIPv6 != nil {
+					m.ObserveTargetIPv6(pkt.SrcIP)
+				}
+				stats.ProcessPacket(pkt)
+				return
 			}
-			stats.ProcessPacket(pkt)
+			// Drop unrelated LAN peers and the monitoring host's own traffic
+			// (e.g., host IPv6 downlink passing the BPF filter).
+			stats.ProcessIfLocal(pkt)
 		}
 	}
 	done := make(chan error, 1)

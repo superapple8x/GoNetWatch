@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
 	"gonetwatch/internal/analysis"
@@ -53,7 +54,7 @@ func StartMITM(iface, target, gateway string, cfg supervisor.Config, quiet bool)
 		fw.Restore()
 		return nil, fmt.Errorf("failed to start spoofer: %w", err)
 	}
-	captureFilter := fmt.Sprintf("not ether src %s", engine.HostMAC.String())
+	captureFilter := mitmCaptureFilter(engine.HostMAC.String(), target, engine.GetTargetMAC().String(), engine.IPv6Active())
 	if quiet {
 		slog.Info("mitm active", "interface", iface, "target", target, "gateway", gateway, "filter", captureFilter)
 	} else {
@@ -69,16 +70,48 @@ func StartMITM(iface, target, gateway string, cfg supervisor.Config, quiet bool)
 	}, nil
 }
 
+// mitmCaptureFilter builds a BPF filter that drops host-sourced frames (to
+// avoid double-counting forwarded packets) and scopes capture to the target so
+// unrelated LAN multicast/broadcast chatter and the monitoring host's own
+// traffic do not pollute MITM sessions on busy public networks.
+//
+// When IPv6 NDP spoofing is active, unicast IPv6 frames delivered to HostMAC
+// are also admitted because target IPv6 downlink carries the gateway's source
+// MAC and a rotating target IPv6 address; session.Run then filters those by the
+// target's learned IPv6 set.
+func mitmCaptureFilter(hostMAC, targetIP, targetMAC string, ipv6 bool) string {
+	hostMAC = strings.TrimSpace(hostMAC)
+	targetIP = strings.TrimSpace(targetIP)
+	targetMAC = strings.TrimSpace(targetMAC)
+	base := fmt.Sprintf("not ether src %s", hostMAC)
+	var scope []string
+	if targetIP != "" {
+		scope = append(scope, "host "+targetIP)
+	}
+	if targetMAC != "" {
+		scope = append(scope, "ether host "+targetMAC)
+	}
+	if ipv6 && hostMAC != "" {
+		scope = append(scope, fmt.Sprintf("(ip6 and ether dst %s)", hostMAC))
+	}
+	if len(scope) == 0 {
+		return base
+	}
+	if len(scope) == 1 {
+		return base + " and " + scope[0]
+	}
+	return base + " and (" + strings.Join(scope, " or ") + ")"
+}
+
 // Apply configures m to capture and supervise the MITM target.
 func (s *MITM) Apply(m *Monitor) {
 	if s == nil || s.Engine == nil {
 		return
 	}
-	// Keep the original filter: drop host-sourced frames to avoid
-	// double-counting forwarded packets.
-	m.Filter = fmt.Sprintf("not ether src %s", s.Engine.HostMAC.String())
+	targetMAC := s.Engine.GetTargetMAC().String()
+	m.Filter = mitmCaptureFilter(s.Engine.HostMAC.String(), s.Target, targetMAC, s.Engine.IPv6Active())
 	m.Target = s.Target
-	m.TargetMAC = s.Engine.GetTargetMAC().String()
+	m.TargetMAC = targetMAC
 	m.ObserveTargetIPv6 = func(ip string) { s.Engine.ObserveTargetIPv6(ip) }
 	m.OnStart = func(ctx context.Context, stats *analysis.TrafficStats) {
 		go supervisor.Run(ctx, m.Interface, s.Target, s.Engine, stats, s.cfg)

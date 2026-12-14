@@ -261,8 +261,11 @@ MITM is an active network operation and requires root. GoNetWatch:
 4. Sets `accept_ra=2` before enabling IPv6 forwarding and drops locally
    generated ICMPv6 Redirects on the interface, so forwarding does not undo
    the NDP poison. Without an IPv6 default route, the run stays IPv4-only.
-5. Captures everything except frames sourced by this host to avoid
-   double-counting forwarded packets.
+5. Scopes capture to the target (`not ether src <hostMAC>` combined with the
+   target's IP/MAC, plus target IPv6 downlink when IPv6 NDP is active) and
+   filters non-target frames before accounting, avoiding both double-counting
+   forwarded packets and pollution from unrelated LAN chatter or the host's own
+   traffic.
 6. Restores the original ARP/NDP mappings, firewall rule, and kernel
    forwarding settings when it exits.
 
@@ -280,7 +283,45 @@ failures** it:
 
 Spoofing resumes when target traffic reappears or a probe succeeds, and the
 cached MAC is refreshed in case the device reconnected with a new address. The
-dashboard shows `online`, `quiet` or `OFFLINE` next to the MITM target.
+dashboard shows `online`, `quiet`, `1-way (0 B down)` or `OFFLINE` next to the
+MITM target.
+
+### Busy, public, and enterprise networks
+
+GoNetWatch makes a best-effort attempt to keep MITM measurements usable and
+transparent on busy shared networks:
+
+- **Target-scoped capture & filtering** keeps unrelated `/22`–`/16` broadcast
+  and multicast noise (mDNS, SSDP, NetBIOS) and the monitoring host's own
+  downlink out of MITM metrics, talkers, and domain logs.
+- **One-way MITM detection** flags `1-way (0 B down)` in the live header,
+  `Session` (`i`) overlay, recording screen, and exported HTML reports once
+  target upload reaches 8 KiB with `0 B` of download.
+
+However, **ARP-based MITM cannot reliably measure traffic on hardened public,
+campus, or enterprise Wi-Fi networks** because of standard L2/L3 network
+defenses that GoNetWatch intentionally does not attempt to bypass:
+
+- **Dynamic ARP Inspection (DAI) / DHCP snooping / strict router ARP:**
+  Managed switches and enterprise L3 gateways validate `(IP, MAC)` pairs
+  against the DHCP snooping table or ignore unsolicited ARP replies, rejecting
+  gateway-side poisoning so downlink traffic bypasses this host (`0 B` down).
+- **IP Source Guard / AP source-IP enforcement (e.g., Aruba *Enforce DHCP*):**
+  When this host forwards the target's packets under its own MAC while keeping
+  the target's source IP, the AP or switch detects a mismatch against this
+  host's DHCP binding and drops the forwarded frames. The target stalls
+  completely and loads nothing until MITM is stopped (even while retry traffic
+  appears as upload).
+- **AP client isolation:** Blocks direct client-to-client L2 frames, preventing
+  discovery and target-side ARP redirection altogether.
+- **Asymmetric TCP drops in stateful firewalls:** Even without IP Source Guard,
+  if gateway downlink bypasses this host, Linux `conntrack`/`firewalld` can
+  mark client TCP `ACK` frames as `INVALID` and drop them in `FORWARD`.
+
+For accurate, reproducible bidirectional measurement of a test device on a
+public or campus network, route the device through a hop you control (such as a
+laptop Wi-Fi hotspot, USB tether, or a dedicated travel router/lab AP) and run
+GoNetWatch in **passive mode** on that interface.
 
 Use MITM only on networks and devices you own or are explicitly authorized to
 test. ARP spoofing is disruptive and can break connectivity for other hosts.
@@ -498,6 +539,12 @@ capture-time buckets by design.
 - **ARP is link-local.** Device discovery and MITM only work on the selected
   interface's L2 segment. Hosts behind WireGuard, VPNs, routed VLANs or an
   overlapping subnet cannot be discovered with ARP and cannot be spoofed.
+- **Enterprise and public Wi-Fi defenses break MITM.** Networks enforcing
+  Dynamic ARP Inspection (DAI), DHCP snooping, IP Source Guard / AP source-IP
+  binding, or AP client isolation will reject gateway poisoning (`0 B`
+  downlink) and/or drop forwarded frames (stalling the target). See
+  [Busy, public, and enterprise networks](#busy-public-and-enterprise-networks)
+  for details and passive-hop alternatives.
 - **Discovery can return no devices on some Wi-Fi/driver setups** even when the
   local router answers ARP. Typed target entry remains available. This is a
   known unresolved issue.

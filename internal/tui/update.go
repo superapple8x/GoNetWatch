@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"gonetwatch/internal/analysis"
 	"gonetwatch/internal/supervisor"
 	"strings"
 	"time"
@@ -25,6 +26,8 @@ func (m *AnalysisModel) refreshCommon() {
 		}
 		m.targetOnline = m.isPaused == nil || !m.isPaused()
 		m.targetSuspect = m.targetOnline && m.targetIdle >= timeout
+		downBytes, upBytes := m.stats.DirectionTotals()
+		m.targetAsymmetric = m.targetOnline && !m.targetSuspect && analysis.IsAsymmetricMITM(upBytes, downBytes)
 		if m.ipv6Status != nil {
 			m.ipv6Active, m.ipv6Count = m.ipv6Status()
 		}

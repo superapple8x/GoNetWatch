@@ -260,3 +260,44 @@ func TestRingBuffersWrapAndRecover(t *testing.T) {
 		t.Fatalf("recent ring wrap order wrong: len=%d firstID=%d lastID=%d", len(recent), recent[0].ID, recent[len(recent)-1].ID)
 	}
 }
+
+func TestProcessIfLocalAndAsymmetricMITM(t *testing.T) {
+	s := NewTrafficStats()
+	s.SetLocalIPs([]string{"10.9.58.57"})
+	s.EnableHistory()
+	start := s.GetStartTime()
+
+	if s.ProcessIfLocal(models.PacketData{Timestamp: start, Length: 500, SrcIP: "10.9.57.122", DstIP: "224.0.0.251", Protocol: "UDP", DstPort: 5353, Hostname: "noise.local"}) {
+		t.Fatal("unrelated multicast frame should be ignored")
+	}
+	if !s.ProcessIfLocal(models.PacketData{Timestamp: start, Length: 9000, SrcIP: "10.9.58.57", DstIP: "142.250.1.1", Protocol: "UDP", DstPort: 443, Hostname: "www.youtube.com"}) {
+		t.Fatal("target upload frame should be accepted")
+	}
+	if !s.ProcessIfLocal(models.PacketData{Timestamp: start, Length: 120, SrcIP: "10.9.58.57", DstIP: "239.255.255.250", Protocol: "UDP", DstPort: 1900, Hostname: "239.255.255.250:1900"}) {
+		t.Fatal("target SSDP frame should be accepted")
+	}
+	s.Close()
+
+	if s.GetTotalPackets() != 2 || s.GetTotalDataTransferred() != 9120 {
+		t.Fatalf("totals = (%d pkts, %d B), want (2, 9120)", s.GetTotalPackets(), s.GetTotalDataTransferred())
+	}
+	down, up := s.DirectionTotals()
+	if !IsAsymmetricMITM(up, down) {
+		t.Fatalf("expected asymmetric MITM for up=%d down=%d", up, down)
+	}
+	if IsAsymmetricMITM(AsymmetricMinUploadBytes-1, 0) || IsAsymmetricMITM(up, 1) {
+		t.Fatal("IsAsymmetricMITM threshold check failed")
+	}
+	domains := s.GetAllDomains()
+	if len(domains) != 2 {
+		t.Fatalf("domains = %+v, want 2 entries", domains)
+	}
+	for _, d := range domains {
+		if d.Hostname == "239.255.255.250:1900" && d.Source != "HTTP" {
+			t.Fatalf("SSDP source = %q, want HTTP", d.Source)
+		}
+		if d.Hostname == "noise.local" {
+			t.Fatal("unrelated peer domain leaked into target domain log")
+		}
+	}
+}

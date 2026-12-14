@@ -37,11 +37,12 @@ type AnalysisModel struct {
 	// state (not just raw silence): suspect-quiet shows as online until
 	// the supervisor confirms offline and pauses. Display only — the
 	// supervisor owns pause/resume.
-	targetTimeout time.Duration
-	targetOnline  bool
-	targetSuspect bool
-	targetIdle    time.Duration
-	isPaused      func() bool
+	targetTimeout    time.Duration
+	targetOnline     bool
+	targetSuspect    bool
+	targetAsymmetric bool
+	targetIdle       time.Duration
+	isPaused         func() bool
 
 	// IPv6 MITM status (MITM mode only). Display-only snapshot of the spoof
 	// engine's learned target addresses.

@@ -206,6 +206,7 @@ func (r recording) View() string {
 	download, upload := s.DirectionTotals()
 	parse, drops := s.LossCounts()
 	iface := clean(d.interfaceName)
+	asymmetric := false
 	if d.mitmTarget != "" {
 		timeout := d.targetTimeout
 		if timeout <= 0 {
@@ -216,6 +217,9 @@ func (r recording) View() string {
 			status = critical.Render("OFFLINE")
 		} else if s.GetIdleDuration(d.mitmTarget) >= timeout {
 			status = warning.Render("quiet")
+		} else if analysis.IsAsymmetricMITM(upload, download) {
+			asymmetric = true
+			status = warning.Render("1-way (0 B down)")
 		}
 		iface += " · MITM " + clean(d.mitmTarget) + " (" + status + ")"
 	}
@@ -230,6 +234,8 @@ func (r recording) View() string {
 	health := "Recording history"
 	if s.HistoryIncomplete.Load() {
 		health = critical.Render("History incomplete")
+	} else if asymmetric {
+		health = warning.Render("One-way MITM: 0 B downlink (gateway ARP may be rejected)")
 	}
 	lines = append(lines, fmt.Sprintf("↓ %s   ↑ %s", humanBytes(download), humanBytes(upload)), fmt.Sprintf("%d packets · %s", s.GetTotalPackets(), humanBytes(s.GetTotalDataTransferred())), fmt.Sprintf("Parse errors %d · Drops %d", parse, drops), health)
 	return frame(lines, "d Dashboard    s Stop and save", w, d.width, d.height)

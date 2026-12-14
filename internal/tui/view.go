@@ -158,6 +158,12 @@ func (m AnalysisModel) header(w int) []string {
 			status = critical.Render("OFFLINE")
 		} else if m.targetSuspect {
 			status = warning.Render("quiet")
+		} else if m.targetAsymmetric {
+			if w >= 86 {
+				status = warning.Render("1-way (0 B down)")
+			} else {
+				status = warning.Render("1-way")
+			}
 		}
 		if w >= 72 {
 			name += dim.Render("   MITM ") + text.Render(clean(m.mitmTarget)) + dim.Render(" · ") + status
@@ -265,6 +271,8 @@ func (m AnalysisModel) modal() string {
 				status = "offline"
 			} else if m.targetSuspect {
 				status = "quiet"
+			} else if m.targetAsymmetric {
+				status = "1-way (0 B downlink — gateway ARP may be rejected)"
 			}
 			// Rate must include learned IPv6 addresses, not just IPBps[target],
 			// which is IPv4-only.

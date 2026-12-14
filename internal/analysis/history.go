@@ -32,6 +32,16 @@ const (
 // addresses, so a long MITM session must not grow this map without limit.
 const maxLocalIPs = 64
 
+// AsymmetricMinUploadBytes is the minimum target upload volume with zero target
+// download before flagging one-way MITM (gateway ARP/NDP rejected or bypassed).
+const AsymmetricMinUploadBytes int64 = 8 * 1024
+
+// IsAsymmetricMITM reports whether a MITM session has captured sustained
+// target upload traffic with zero target download traffic.
+func IsAsymmetricMITM(uploadBytes, downloadBytes int64) bool {
+	return uploadBytes >= AsymmetricMinUploadBytes && downloadBytes == 0
+}
+
 // SetLocalIPs defines the host boundary before processing the first frame.
 func (s *TrafficStats) SetLocalIPs(ips []string) {
 	s.mu.Lock()

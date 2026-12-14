@@ -113,7 +113,28 @@ func NewWithConfig(cfg Config) *TrafficStats {
 // This is the "Fast Path" - keep it lightweight!
 func (s *TrafficStats) ProcessPacket(pkt models.PacketData) {
 	s.mu.Lock()
+	s.processPacketLocked(&pkt)
+	s.mu.Unlock()
+	s.enqueueAnalysis(pkt)
+}
 
+// ProcessIfLocal processes pkt only when its source or destination belongs to
+// the configured local/target IP set. Used in MITM mode to keep unrelated LAN
+// traffic and the monitoring host's own traffic out of target stats without an
+// extra lock acquisition.
+func (s *TrafficStats) ProcessIfLocal(pkt models.PacketData) bool {
+	s.mu.Lock()
+	if (pkt.SrcIP == "" || !s.localIPs[pkt.SrcIP]) && (pkt.DstIP == "" || !s.localIPs[pkt.DstIP]) {
+		s.mu.Unlock()
+		return false
+	}
+	s.processPacketLocked(&pkt)
+	s.mu.Unlock()
+	s.enqueueAnalysis(pkt)
+	return true
+}
+
+func (s *TrafficStats) processPacketLocked(pkt *models.PacketData) {
 	now := time.Now()
 	s.totalBytes.Add(int64(pkt.Length))
 	s.totalPackets.Add(1)
@@ -121,9 +142,9 @@ func (s *TrafficStats) ProcessPacket(pkt models.PacketData) {
 		pkt.Timestamp = now
 	}
 	dir := s.directionLocked(pkt.SrcIP, pkt.DstIP)
-	s.recordRate(pkt, dir)
+	s.recordRate(*pkt, dir)
 	if s.recorder != nil {
-		s.recordInterval(pkt, dir)
+		s.recordInterval(*pkt, dir)
 	}
 
 	// Update target-liveness tracking.
@@ -175,8 +196,9 @@ func (s *TrafficStats) ProcessPacket(pkt models.PacketData) {
 	if pkt.DstPort > 0 && pkt.DstPort < len(s.portBytes) {
 		s.portBytes[pkt.DstPort] += pkt.Length
 	}
-	s.mu.Unlock()
+}
 
+func (s *TrafficStats) enqueueAnalysis(pkt models.PacketData) {
 	// Send to analysis worker (Non-blocking drop if full)
 	select {
 	case s.analysisChan <- pkt:
@@ -203,8 +225,8 @@ func (s *TrafficStats) recordDomain(pkt models.PacketData) {
 	source := "HTTP"
 	if pkt.DstPort == 443 || pkt.DstPort == 853 {
 		source = "SNI" // HTTPS or DNS over TLS
-	} else if pkt.DstPort == 53 || pkt.Protocol == "UDP" {
-		source = "DNS" // DNS query
+	} else if pkt.DstPort == 53 || pkt.DstPort == 5353 || pkt.DstPort == 5355 || (pkt.Protocol == "UDP" && pkt.DstPort != 1900) {
+		source = "DNS" // DNS/mDNS/LLMNR query
 	}
 
 	entry := DomainEntry{

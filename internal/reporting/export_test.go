@@ -48,3 +48,59 @@ func TestHistoricalExports(t *testing.T) {
 		}
 	}
 }
+
+func TestAsymmetricMITMReportAndPermissions(t *testing.T) {
+	start := time.Unix(1700000000, 0).UTC()
+	end := start.Add(10 * time.Second)
+	s := storage.Snapshot{
+		Summary: storage.Summary{
+			ID:        12,
+			Interface: "wlp147s0",
+			Target:    "10.9.58.57",
+			Start:     start,
+			End:       end,
+			Bytes:     16384,
+			Packets:   40,
+			Status:    "complete",
+		},
+		Intervals: []analysis.Interval{
+			{Start: start, DurationNS: int64(time.Second), Bytes: 16384, Upload: 16384, Download: 0, Packets: 40},
+		},
+	}
+	dir := t.TempDir()
+	path, err := Save(s, "html", dir, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mode := info.Mode().Perm(); mode != 0644 {
+		t.Fatalf("report permissions = %o, want 0644", mode)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	html := string(raw)
+	for _, want := range []string{"One-way MITM detected:", "16.0 KB", "10.9.58.57", "0 B of download"} {
+		if !strings.Contains(html, want) {
+			t.Errorf("asymmetric report missing %q", want)
+		}
+	}
+
+	// Bidirectional traffic must not show the asymmetric warning.
+	s.Intervals[0].Download = 1024
+	path2, err := Save(s, "html", dir, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw2, err := os.ReadFile(path2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw2), "One-way MITM detected:") {
+		t.Error("unexpected asymmetric MITM warning on bidirectional report")
+	}
+}

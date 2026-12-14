@@ -23,12 +23,16 @@ func Save(s storage.Snapshot, format, dir, path string) (string, error) {
 	var f *os.File
 	var err error
 	if path == "" {
-		if err = os.MkdirAll(dir, 0700); err != nil {
+		_, statErr := os.Stat(dir)
+		if err = os.MkdirAll(dir, 0755); err != nil {
 			return "", err
+		}
+		if errors.Is(statErr, os.ErrNotExist) {
+			chownPathToSudoUser(dir)
 		}
 		f, err = os.CreateTemp(dir, "report_"+s.End.Format("20060102_150405")+"_*."+format)
 	} else {
-		f, err = os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		f, err = os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0644)
 	}
 	if err != nil {
 		return "", err
@@ -41,11 +45,41 @@ func Save(s storage.Snapshot, format, dir, path string) (string, error) {
 	case "html":
 		err = renderHTML(f, s)
 	}
+	if err == nil {
+		err = f.Chmod(0644)
+	}
+	if err == nil {
+		chownFileToSudoUser(f)
+	}
 	if err = errors.Join(err, f.Close()); err != nil {
 		os.Remove(f.Name())
 		return "", err
 	}
 	return f.Name(), nil
+}
+
+func sudoOwner() (uid, gid int, ok bool) {
+	if os.Geteuid() != 0 {
+		return 0, 0, false
+	}
+	u, err1 := strconv.Atoi(os.Getenv("SUDO_UID"))
+	g, err2 := strconv.Atoi(os.Getenv("SUDO_GID"))
+	if err1 != nil || err2 != nil || u <= 0 || g <= 0 {
+		return 0, 0, false
+	}
+	return u, g, true
+}
+
+func chownFileToSudoUser(f *os.File) {
+	if uid, gid, ok := sudoOwner(); ok {
+		_ = f.Chown(uid, gid)
+	}
+}
+
+func chownPathToSudoUser(path string) {
+	if uid, gid, ok := sudoOwner(); ok {
+		_ = os.Chown(path, uid, gid)
+	}
 }
 
 func writeCSV(w io.Writer, s storage.Snapshot) error {

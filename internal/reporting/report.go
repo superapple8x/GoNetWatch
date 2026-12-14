@@ -105,11 +105,13 @@ type reportData struct {
 	ProtoSVG                   template.HTML
 	TalkerSVG                  template.HTML
 	ChartJSON                  template.JS
-	HasTalkers                 bool
-	HasProtocols               bool
-	HasPorts                   bool
-	HasDomains                 bool
-	HasAlerts                  bool
+	HasTalkers        bool
+	HasProtocols      bool
+	HasPorts          bool
+	HasDomains        bool
+	HasAlerts         bool
+	AsymmetricMITM    bool
+	AsymmetricUpHuman string
 }
 
 // GenerateSessionReport generates a report of the session's activity.
@@ -151,6 +153,17 @@ func renderHTML(w io.Writer, s storage.Snapshot) error {
 	data.Session = s.Summary
 	data.Archived = s.Domains == nil && s.Ports == nil && s.Talkers == nil
 	data.Trends = trends(s)
+	if s.Target != "" && len(s.Intervals) > 0 {
+		var upBytes, downBytes int64
+		for _, iv := range s.Intervals {
+			upBytes += iv.Upload
+			downBytes += iv.Download
+		}
+		if analysis.IsAsymmetricMITM(upBytes, downBytes) {
+			data.AsymmetricMITM = true
+			data.AsymmetricUpHuman = formatBytes(upBytes)
+		}
+	}
 	tmpl, err := template.New("report").Parse(reportTemplate)
 	if err != nil {
 		return fmt.Errorf("failed to parse report template: %v", err)
@@ -542,6 +555,8 @@ td.mono{font-family:var(--mono);font-size:12.8px}
 .sev-info{background:rgba(78,161,255,.14);color:var(--blue);border:1px solid rgba(78,161,255,.4)}
 .muted{color:var(--muted)} .faint{color:var(--faint)}
 .empty{padding:18px;text-align:center;color:var(--muted);border:1px dashed var(--border);border-radius:10px;font-size:14px}
+.notice-warn{margin:12px 0 4px;padding:10px 14px;border-radius:10px;font-size:13.5px;background:rgba(255,176,32,.12);border:1px solid rgba(255,176,32,.4);color:var(--text)}
+.notice-warn strong{color:var(--yellow)}
 .svg-donut{width:190px;height:190px}
 .donut-center{fill:var(--text);font-size:20px;font-weight:800}
 .legend{list-style:none;margin:10px 0 0;padding:0;font-size:13px}
@@ -579,6 +594,7 @@ a{color:var(--blue)}
   <p class="sub">{{if .Session.ID}}Session #{{.Session.ID}} · {{end}}{{.Session.Status}} · Kernel loss unknown · Missing intervals: {{.Session.MissingIntervals}} · Unplaced packets: {{.Session.UnplacedPackets}} {{if .Session.Incomplete}}· <strong>Incomplete history</strong>{{end}}</p>
   {{if .Archived}}<p class="sub">Talker, port and domain detail is unavailable in aggregate history.</p>{{end}}
   {{if .Session.Options.Alerts.Source}}<p class="sub">Alert limits: {{.Session.Options.Alerts.Source}} pps per source · {{.Session.Options.Alerts.Broadcast}} broadcasts/s · Adaptive: {{.Session.Options.Alerts.Adaptive}}</p>{{end}}
+  {{if .AsymmetricMITM}}<p class="notice-warn"><strong>One-way MITM detected:</strong> Captured {{.AsymmetricUpHuman}} of upload from <span class="mono">{{.MitmTarget}}</span> but 0 B of download. Gateway-side ARP/NDP poisoning was likely rejected or bypassed by the network (e.g., Dynamic ARP Inspection, DHCP snooping, or strict router ARP), so downlink traffic did not traverse this host.</p>{{end}}
   <div class="kpis">
     <div class="kpi"><div class="k">Total data</div><div class="v">{{.TotalHuman}}</div><div class="s">{{.TotalBytes}} bytes</div></div>
     <div class="kpi"><div class="k">Packets</div><div class="v">{{.TotalPackets}}</div><div class="s">{{.AvgPps | printf "%.1f"}} pps avg</div></div>
