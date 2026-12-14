@@ -7,6 +7,7 @@ type PacketData struct {
 	Timestamp time.Time
 	SrcIP     string
 	DstIP     string
+	SrcMAC    string // Ethernet source (lowercase), used to learn MITM target IPv6 addresses
 	SrcPort   int
 	DstPort   int
 	Protocol  string

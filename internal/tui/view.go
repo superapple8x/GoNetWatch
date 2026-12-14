@@ -121,6 +121,16 @@ func split(left, right string, w int) string {
 	return pad(left, max(0, w-rw)) + right
 }
 
+func ipv6StatusText(active bool, count int) string {
+	if !active {
+		return "IPv4 only"
+	}
+	if count == 1 {
+		return "active · 1 target address"
+	}
+	return fmt.Sprintf("active · %d target addresses", count)
+}
+
 func rule(w int) string {
 	if w <= 0 {
 		return ""
@@ -246,7 +256,11 @@ func (m AnalysisModel) modal() string {
 			} else if m.targetSuspect {
 				status = "quiet"
 			}
-			body += fmt.Sprintf("\nMITM          %s · %s\nIdle          %s\nRate          %s", m.mitmTarget, status, m.targetIdle.Truncate(time.Second), rate(m.metrics.IPBps[m.mitmTarget]))
+			// Rate must include learned IPv6 addresses, not just IPBps[target],
+			// which is IPv4-only.
+			body += fmt.Sprintf("\nMITM          %s · %s\nIdle          %s\nRate          %s\nIPv6 NDP      %s",
+				m.mitmTarget, status, m.targetIdle.Truncate(time.Second),
+				rate(m.metrics.DownloadBps+m.metrics.UploadBps), ipv6StatusText(m.ipv6Active, m.ipv6Count))
 		}
 	}
 	width := min(m.width-4, 80)

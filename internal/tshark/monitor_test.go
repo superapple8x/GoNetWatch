@@ -13,24 +13,25 @@ import (
 	"time"
 )
 
-const sample = "1700000000.123456789\t512\t192.0.2.1\t192.0.2.2\t\t\t1234\t53\texample.org\t\t\t00:11:22:33:44:55\t\t\t\t"
+const sample = "1700000000.123456789\t512\t192.0.2.1\t192.0.2.2\t\t\t1234\t53\texample.org\t\t\t00:11:22:33:44:55\t\t\t\t\taa:bb:cc:dd:ee:ff"
 
 func TestParsePacket(t *testing.T) {
 	p, err := parsePacket(sample)
-	if err != nil || !p.Timestamp.Equal(time.Unix(1700000000, 123456789)) || p.Length != 512 || p.Protocol != "UDP" || p.SrcPort != 1234 || p.DstPort != 53 || p.Hostname != "example.org" || p.IsBroadcast {
+	if err != nil || !p.Timestamp.Equal(time.Unix(1700000000, 123456789)) || p.Length != 512 || p.Protocol != "UDP" || p.SrcPort != 1234 || p.DstPort != 53 || p.Hostname != "example.org" || p.SrcMAC != "aa:bb:cc:dd:ee:ff" || p.IsBroadcast {
 		t.Fatalf("%+v: %v", p, err)
 	}
-	v6 := strings.Replace(sample, "192.0.2.1\t192.0.2.2", "\t", 1)
-	p, err = parsePacket(strings.TrimSuffix(v6, "\t") + "2001:db8::1\t2001:db8::2")
-	if err != nil || p.SrcIP != "2001:db8::1" || p.DstIP != "2001:db8::2" {
+	// IPv6 addresses are used when the IPv4 fields are empty; uppercase MACs
+	// are normalized because the target comparison is lowercase.
+	p, err = parsePacket("1700000000.123456789\t512\t\t\t\t\t1234\t53\texample.org\t\t\t00:11:22:33:44:55\t\t\t2001:db8::1\t2001:db8::2\tAA:BB:CC:DD:EE:FF")
+	if err != nil || p.SrcIP != "2001:db8::1" || p.DstIP != "2001:db8::2" || p.SrcMAC != "aa:bb:cc:dd:ee:ff" {
 		t.Fatalf("IPv6: %+v: %v", p, err)
 	}
-	p, err = parsePacket("100.5\t64\t\t\t\t\t\t\t\t\t\tff:ff:ff:ff:ff:ff\t192.0.2.1\t192.0.2.2\t\t")
+	p, err = parsePacket("100.5\t64\t\t\t\t\t\t\t\t\t\tff:ff:ff:ff:ff:ff\t192.0.2.1\t192.0.2.2\t\t\t00:11:22:33:44:55")
 	if err != nil || p.SrcIP != "192.0.2.1" || p.DstIP != "192.0.2.2" || p.Protocol != "OTHER" || p.Timestamp.Nanosecond() != 500000000 || !p.IsBroadcast {
 		t.Fatalf("%+v: %v", p, err)
 	}
 	// Whole-second epoch (no decimal) and uppercase broadcast MAC.
-	p, err = parsePacket("100\t64\t192.0.2.1\t192.0.2.2\t80\t443\t\t\tdns.test\tsni.test\thttp.test\tFF:FF:FF:FF:FF:FF\t\t\t\t")
+	p, err = parsePacket("100\t64\t192.0.2.1\t192.0.2.2\t80\t443\t\t\tdns.test\tsni.test\thttp.test\tFF:FF:FF:FF:FF:FF\t\t\t\t\t00:11:22:33:44:55")
 	if err != nil || !p.Timestamp.Equal(time.Unix(100, 0)) || p.Protocol != "TCP" || p.SrcPort != 80 || p.DstPort != 443 || p.Hostname != "sni.test" || !p.IsBroadcast {
 		t.Fatalf("TCP/SNI/broadcast: %+v: %v", p, err)
 	}
@@ -51,9 +52,9 @@ func TestParsePacket(t *testing.T) {
 }
 
 func TestParsePacketBytesDoesNotAliasInputAndCapsInterner(t *testing.T) {
-	var ips, hosts stringInterner
+	var ips, hosts, macs stringInterner
 	buf := []byte(sample)
-	p, err := parsePacketBytes(buf, &ips, &hosts)
+	p, err := parsePacketBytes(buf, &ips, &hosts, &macs)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -61,7 +62,7 @@ func TestParsePacketBytesDoesNotAliasInputAndCapsInterner(t *testing.T) {
 	for i := range buf {
 		buf[i] = 'X'
 	}
-	if p.SrcIP != "192.0.2.1" || p.DstIP != "192.0.2.2" || p.Hostname != "example.org" {
+	if p.SrcIP != "192.0.2.1" || p.DstIP != "192.0.2.2" || p.Hostname != "example.org" || p.SrcMAC != "aa:bb:cc:dd:ee:ff" {
 		t.Fatalf("strings aliased mutable input buffer: %+v", p)
 	}
 	for i := 0; i < maxInternEntries+500; i++ {
@@ -83,6 +84,7 @@ func TestCaptureArgs(t *testing.T) {
 		"-f", "not ether src aa:bb:cc:dd:ee:ff",
 		"tcp.desegment_tcp_streams:FALSE",
 		"tcp.analyze_sequence_numbers:FALSE",
+		"eth.src",
 	} {
 		if !slices.Contains(args, want) {
 			t.Errorf("captureArgs missing %q in %v", want, args)
@@ -145,11 +147,11 @@ func TestStream(t *testing.T) {
 }
 
 var benchSamples = []string{
-	"1700000000.123456789\t1514\t192.168.1.10\t142.250.190.46\t54321\t443\t\t\t\t\t\t00:11:22:33:44:55\t\t\t\t",
-	"1700000000.250000000\t75\t192.168.1.10\t8.8.8.8\t\t\t54322\t53\tdns.example.org\t\t\t00:11:22:33:44:55\t\t\t\t",
-	"1700000000.5\t130\t192.168.1.10\t1.1.1.1\t54323\t443\t\t\t\tsni.example.net\t\t00:11:22:33:44:55\t\t\t\t",
-	"1700000000.750123\t1280\t\t\t54324\t443\t\t\t\t\t\t00:11:22:33:44:55\t\t\t2001:db8::1\t2001:db8::2",
-	"1700000001.000001000\t60\t\t\t\t\t\t\t\t\t\tff:ff:ff:ff:ff:ff\t192.168.1.1\t192.168.1.10\t\t",
+	"1700000000.123456789\t1514\t192.168.1.10\t142.250.190.46\t54321\t443\t\t\t\t\t\t00:11:22:33:44:55\t\t\t\t\taa:bb:cc:dd:ee:01",
+	"1700000000.250000000\t75\t192.168.1.10\t8.8.8.8\t\t\t54322\t53\tdns.example.org\t\t\t00:11:22:33:44:55\t\t\t\t\taa:bb:cc:dd:ee:01",
+	"1700000000.5\t130\t192.168.1.10\t1.1.1.1\t54323\t443\t\t\t\tsni.example.net\t\t00:11:22:33:44:55\t\t\t\t\taa:bb:cc:dd:ee:01",
+	"1700000000.750123\t1280\t\t\t54324\t443\t\t\t\t\t\t00:11:22:33:44:55\t\t\t2001:db8::1\t2001:db8::2\taa:bb:cc:dd:ee:01",
+	"1700000001.000001000\t60\t\t\t\t\t\t\t\t\t\tff:ff:ff:ff:ff:ff\t192.168.1.1\t192.168.1.10\t\t\taa:bb:cc:dd:ee:01",
 }
 
 func BenchmarkParsePacket(b *testing.B) {
@@ -170,10 +172,10 @@ func BenchmarkParsePacketBytes(b *testing.B) {
 	for i, s := range benchSamples {
 		lines[i] = []byte(s)
 	}
-	var ips, hosts stringInterner
+	var ips, hosts, macs stringInterner
 	// Warm the interners as in steady-state capture.
 	for _, line := range lines {
-		if _, err := parsePacketBytes(line, &ips, &hosts); err != nil {
+		if _, err := parsePacketBytes(line, &ips, &hosts, &macs); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -181,7 +183,7 @@ func BenchmarkParsePacketBytes(b *testing.B) {
 	b.ResetTimer()
 	var sink models.PacketData
 	for i := 0; i < b.N; i++ {
-		p, err := parsePacketBytes(lines[i%len(lines)], &ips, &hosts)
+		p, err := parsePacketBytes(lines[i%len(lines)], &ips, &hosts, &macs)
 		if err != nil {
 			b.Fatal(err)
 		}

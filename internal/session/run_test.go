@@ -1,11 +1,16 @@
 package session
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"fmt"
+	"log"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -156,9 +161,9 @@ func TestMITMTargetDirection(t *testing.T) {
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	script := `#!/bin/sh
 ts=$(date +%s.%N)
-printf '%s\t1000\t198.51.100.10\t192.168.100.240\t443\t54321\t\t\t\t\t\taa:bb:cc:dd:ee:ff\t\t\t\t\n' "$ts"
-printf '%s\t400\t192.168.100.240\t198.51.100.10\t54321\t443\t\t\t\t\t\taa:bb:cc:dd:ee:ff\t\t\t\t\n' "$ts"
-printf '%s\t250\t198.51.100.20\t198.51.100.30\t80\t50000\t\t\t\t\t\taa:bb:cc:dd:ee:ff\t\t\t\t\n' "$ts"
+printf '%s\t1000\t198.51.100.10\t192.168.100.240\t443\t54321\t\t\t\t\t\taa:bb:cc:dd:ee:ff\t\t\t\t\tbb:bb:bb:bb:bb:bb\n' "$ts"
+printf '%s\t400\t192.168.100.240\t198.51.100.10\t54321\t443\t\t\t\t\t\taa:bb:cc:dd:ee:ff\t\t\t\t\taa:bb:cc:dd:ee:ff\n' "$ts"
+printf '%s\t250\t198.51.100.20\t198.51.100.30\t80\t50000\t\t\t\t\t\taa:bb:cc:dd:ee:ff\t\t\t\t\tcc:cc:cc:cc:cc:cc\n' "$ts"
 exec /bin/sleep 30
 `
 	if err := os.WriteFile(filepath.Join(dir, "tshark"), []byte(script), 0700); err != nil {
@@ -205,5 +210,145 @@ exec /bin/sleep 30
 	}
 	if snapDown != 1000 || snapUp != 400 {
 		t.Fatalf("snapshot interval totals = (%d, %d), want (1000, 400)", snapDown, snapUp)
+	}
+}
+
+// Frames sourced by the target's MAC from rotating IPv6 addresses must be
+// attributed to the target and count as liveness, while a downlink-only frame
+// must not.
+func TestMITMTargetIPv6Learning(t *testing.T) {
+	const (
+		targetMAC  = "aa:bb:cc:dd:ee:01"
+		gatewayMAC = "11:22:33:44:55:66"
+		target     = "192.168.100.240"
+	)
+	dir := t.TempDir()
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	script := `#!/bin/sh
+ts=$(date +%s.%N)
+printf '%s\t500\t\t\t443\t54321\t\t\t\t\t\taa:bb:cc:dd:ee:01\t\t\t2606:4700::1\t2001:db8::abcd\t11:22:33:44:55:66\n' "$ts"
+sleep 0.4
+printf '%s\t900\t\t\t54321\t443\t\t\t\t\t\t11:22:33:44:55:66\t\t\t2001:db8::abcd\t2606:4700::1\taa:bb:cc:dd:ee:01\n' "$ts"
+printf '%s\t1200\t\t\t443\t54321\t\t\t\t\t\taa:bb:cc:dd:ee:01\t\t\t2606:4700::1\t2001:db8::abcd\t11:22:33:44:55:66\n' "$ts"
+printf '%s\t100\t\t\t\t\t5353\t5353\t\t\t\t33:33:00:00:00:fb\t\t\tfe80::1234\tff02::fb\taa:bb:cc:dd:ee:01\n' "$ts"
+exec /bin/sleep 30
+`
+	if err := os.WriteFile(filepath.Join(dir, "tshark"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	var observed []string
+	downlinkOnly := false
+	opts := config.Default()
+	opts.Storage.Enabled = false
+	var down, up int64
+	snap, err := Run(context.Background(), Monitor{
+		Interface: "fixture",
+		Target:    target,
+		TargetMAC: targetMAC,
+		Options:   opts,
+		ObserveTargetIPv6: func(ip string) {
+			mu.Lock()
+			observed = append(observed, ip)
+			mu.Unlock()
+		},
+		Export: true,
+		Display: func(ctx context.Context, stats *analysis.TrafficStats) (bool, error) {
+			deadline := time.Now().Add(3 * time.Second)
+			for time.Now().Before(deadline) {
+				total := stats.GetTotalPackets()
+				if total >= 1 && !downlinkOnly {
+					if _, ok := stats.GetLastSeen(target); ok {
+						return false, fmt.Errorf("downlink-only IPv6 frame marked target alive")
+					}
+					downlinkOnly = true
+				}
+				if total >= 4 {
+					down, up = stats.DirectionTotals()
+					if idle := stats.GetIdleDuration(target); idle > 5*time.Second {
+						return false, fmt.Errorf("IPv6 traffic did not refresh target liveness: idle=%v", idle)
+					}
+					// Rates use completed 250ms buckets; keep polling until the
+					// bucket holding the attributed frames is closed.
+					m := stats.GetMetrics()
+					if m.DownloadBps > 0 && m.UploadBps > 0 {
+						return false, nil
+					}
+				}
+				time.Sleep(25 * time.Millisecond)
+			}
+			return false, fmt.Errorf("timed out waiting for IPv6 target traffic: %d", stats.GetTotalPackets())
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if down != 1200 || up != 1000 {
+		t.Fatalf("DirectionTotals = (%d, %d), want (1200, 1000)", down, up)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(observed) != 2 || observed[0] != "2001:db8::abcd" || observed[1] != "fe80::1234" {
+		t.Fatalf("ObserveTargetIPv6 = %v", observed)
+	}
+	var snapDown, snapUp int64
+	for _, iv := range snap.Intervals {
+		snapDown += iv.Download
+		snapUp += iv.Upload
+	}
+	if snapDown != 1200 || snapUp != 1000 {
+		t.Fatalf("snapshot interval totals = (%d, %d), want (1200, 1000)", snapDown, snapUp)
+	}
+}
+
+func TestDisplaySuppressesLogs(t *testing.T) {
+	var logBuf, slogBuf bytes.Buffer
+	origSlog := slog.Default()
+	origLog := log.Writer()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&slogBuf, nil)))
+	log.SetOutput(&logBuf)
+	t.Cleanup(func() {
+		slog.SetDefault(origSlog)
+		log.SetOutput(origLog)
+	})
+
+	dir := t.TempDir()
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	script := `#!/bin/sh
+ts=$(date +%s.%N)
+printf '%s\t100\t192.0.2.1\t192.0.2.2\t443\t54321\t\t\t\t\t\taa:bb:cc:dd:ee:ff\t\t\t\t\tbb:bb:cc:dd:ee:ff\n' "$ts"
+exec /bin/sleep 30
+`
+	if err := os.WriteFile(filepath.Join(dir, "tshark"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	opts := config.Default()
+	opts.Storage.Enabled = false
+	_, err := Run(context.Background(), Monitor{
+		Interface: "fixture",
+		Options:   opts,
+		Display: func(ctx context.Context, stats *analysis.TrafficStats) (bool, error) {
+			deadline := time.Now().Add(3 * time.Second)
+			for stats.GetTotalPackets() == 0 && time.Now().Before(deadline) {
+				time.Sleep(10 * time.Millisecond)
+			}
+			log.Println("NDP: should not leak to terminal")
+			slog.Warn("should not leak to terminal")
+			return false, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if logBuf.Len() != 0 || slogBuf.Len() != 0 {
+		t.Fatalf("logs leaked during Display: log=%q slog=%q", logBuf.String(), slogBuf.String())
+	}
+
+	log.Println("after-display")
+	slog.Info("after-display")
+	if !strings.Contains(logBuf.String(), "after-display") || !strings.Contains(slogBuf.String(), "after-display") {
+		t.Fatalf("logs not restored after Run: log=%q slog=%q", logBuf.String(), slogBuf.String())
 	}
 }

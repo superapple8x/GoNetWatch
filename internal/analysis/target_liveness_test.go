@@ -1,6 +1,7 @@
 package analysis
 
 import (
+	"fmt"
 	"gonetwatch/internal/models"
 	"testing"
 	"time"
@@ -32,6 +33,53 @@ func TestTargetIdleDuration(t *testing.T) {
 	}
 	if idle := stats.GetIdleDuration("10.0.0.99"); idle > 5*time.Second {
 		t.Fatalf("expected fresh idle, got %v", idle)
+	}
+}
+
+// Learned target IPv6 addresses must classify traffic and refresh the same
+// liveness timestamp the supervisor polls for the target's IPv4 address.
+func TestLocalIPv6RefreshesTargetLiveness(t *testing.T) {
+	stats := NewTrafficStats()
+	stats.SetLocalIPs([]string{"192.168.100.240"})
+	stats.EnableHistory()
+	if !stats.AddLocalIP("2001:db8::abcd") {
+		t.Fatal("expected newly learned IPv6 address")
+	}
+	if stats.AddLocalIP("2001:db8::abcd") {
+		t.Fatal("duplicate local IP reported as new")
+	}
+
+	// Downlink from the Internet to the learned IPv6 address must count as
+	// download but must not refresh liveness (dead targets keep attracting
+	// downlink trickle).
+	stats.ProcessPacket(models.PacketData{SrcIP: "2606:4700::1", DstIP: "2001:db8::abcd", Length: 1200, Protocol: "UDP"})
+	if _, ok := stats.GetLastSeen("192.168.100.240"); ok {
+		t.Fatal("IPv6 downlink marked target alive")
+	}
+	// Uplink from the learned address refreshes both its own and the target's
+	// canonical liveness entry.
+	stats.ProcessPacket(models.PacketData{SrcIP: "2001:db8::abcd", DstIP: "2606:4700::1", Length: 900, Protocol: "UDP"})
+
+	if idle := stats.GetIdleDuration("192.168.100.240"); idle > 5*time.Second {
+		t.Fatalf("IPv6 target traffic did not refresh liveness, idle=%v", idle)
+	}
+	down, up := stats.DirectionTotals()
+	if down != 1200 || up != 900 {
+		t.Fatalf("DirectionTotals = (%d, %d), want (1200, 900)", down, up)
+	}
+}
+
+func TestAddLocalIPBounded(t *testing.T) {
+	stats := NewTrafficStats()
+	stats.SetLocalIPs([]string{"192.168.100.240"})
+	for i := 0; i < maxLocalIPs+10; i++ {
+		stats.AddLocalIP(fmt.Sprintf("2001:db8::%x", i+1))
+	}
+	if len(stats.localIPs) != maxLocalIPs {
+		t.Fatalf("localIPs = %d, want cap %d", len(stats.localIPs), maxLocalIPs)
+	}
+	if !stats.localIPs["192.168.100.240"] {
+		t.Fatal("canonical liveness target was evicted")
 	}
 }
 

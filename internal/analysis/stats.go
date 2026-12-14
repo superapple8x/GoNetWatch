@@ -45,6 +45,8 @@ type TrafficStats struct {
 	windows           [5]rateWindow // four completed quarters plus the open quarter
 	history           [HistorySize + 1]historyBucket
 	localIPs          map[string]bool
+	localIPOrder      []string // insertion order for bounded eviction
+	localTarget       string   // canonical liveness IP when localIPs describes one host
 	parseErrors       atomic.Uint64
 	analysisDrops     atomic.Uint64
 	workerDone        chan struct{}
@@ -131,8 +133,17 @@ func (s *TrafficStats) ProcessPacket(pkt models.PacketData) {
 	// "who-has-X?" ARP requests arrive as DstIP==X. Counting those would
 	// keep a disconnected target looking alive forever (and reset the
 	// supervisor's consecutive-failure counter via intermittent trickle).
-	if pkt.SrcIP != "" && (len(s.lastSeen) < maxKeys || !s.lastSeen[pkt.SrcIP].IsZero()) {
-		s.lastSeen[pkt.SrcIP] = now
+	if pkt.SrcIP != "" {
+		if len(s.lastSeen) < maxKeys || !s.lastSeen[pkt.SrcIP].IsZero() {
+			s.lastSeen[pkt.SrcIP] = now
+		}
+		// In MITM mode localIPs starts as the target's IPv4 address and grows
+		// with its rotating IPv6 addresses. Any of them sourcing traffic proves
+		// the same host is alive, so refresh the canonical target timestamp the
+		// supervisor polls (otherwise an IPv6-only stream looks idle).
+		if s.localTarget != "" && pkt.SrcIP != s.localTarget && s.localIPs[pkt.SrcIP] {
+			s.lastSeen[s.localTarget] = now
+		}
 	}
 
 	// Update Top Talkers (Source IP)

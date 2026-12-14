@@ -25,6 +25,9 @@ func (m *AnalysisModel) refreshCommon() {
 		}
 		m.targetOnline = m.isPaused == nil || !m.isPaused()
 		m.targetSuspect = m.targetOnline && m.targetIdle >= timeout
+		if m.ipv6Status != nil {
+			m.ipv6Active, m.ipv6Count = m.ipv6Status()
+		}
 	}
 }
 
@@ -41,9 +44,6 @@ func (m *AnalysisModel) refresh() {
 	m.refreshCommon()
 	if m.overlay == "Session" {
 		m.metrics = m.stats.GetOverviewMetrics()
-		if m.mitmTarget != "" {
-			m.metrics.IPBps = map[string]float64{m.mitmTarget: m.stats.GetIPBpsSingle(m.mitmTarget)}
-		}
 		return
 	}
 	switch m.tab {

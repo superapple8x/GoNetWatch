@@ -146,6 +146,22 @@ func TestDashboardFreezeAndFilter(t *testing.T) {
 	}
 }
 
+func TestMITMSessionRateIncludesIPv6(t *testing.T) {
+	m := NewAnalysisModel(nil, "eth0", "192.168.100.240", 0)
+	m.width, m.height = 100, 30
+	m.metrics.DownloadBps = 8000
+	m.metrics.UploadBps = 2000
+	// Only IPv4 is present in the per-IP map; the Session rate must still use
+	// the combined Download+Upload totals.
+	m.metrics.IPBps = map[string]float64{"192.168.100.240": 1000}
+	m.ipv6Active, m.ipv6Count = true, 2
+	m.overlay = "Session"
+	v := m.View()
+	if !strings.Contains(v, "10.0 Kbps") || !strings.Contains(v, "active · 2 target addresses") {
+		t.Fatalf("session modal missing combined rate or IPv6 status:\n%s", v)
+	}
+}
+
 func TestMITMTargetChartTitle(t *testing.T) {
 	passive := NewAnalysisModel(nil, "eth0", "", 0)
 	passive.width, passive.height = 100, 24

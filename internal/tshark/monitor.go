@@ -18,7 +18,7 @@ var fields = [...]string{
 	"tcp.srcport", "tcp.dstport", "udp.srcport", "udp.dstport",
 	"dns.qry.name", "tls.handshake.extensions_server_name", "http.host",
 	"eth.dst", "arp.src.proto_ipv4", "arp.dst.proto_ipv4",
-	"ipv6.src", "ipv6.dst",
+	"ipv6.src", "ipv6.dst", "eth.src",
 }
 
 // Disable stateful reassembly, defragmentation, and TCP sequence analysis
@@ -123,6 +123,17 @@ func (si *stringInterner) get(b []byte) string {
 	return s
 }
 
+// getLower is used for MAC addresses: tshark normally emits lowercase, but
+// normalize so callers can compare against a lowercase target MAC.
+func (si *stringInterner) getLower(b []byte) string {
+	for _, c := range b {
+		if c >= 'A' && c <= 'Z' {
+			return si.get(bytes.ToLower(b))
+		}
+	}
+	return si.get(b)
+}
+
 func stream(ctx context.Context, cmd *exec.Cmd, accept func(models.PacketData), rejected func()) error {
 	var stderr diagnostics
 	cmd.Stderr = &stderr
@@ -135,12 +146,12 @@ func stream(ctx context.Context, cmd *exec.Cmd, accept func(models.PacketData), 
 	}
 	scanner := bufio.NewScanner(out)
 	scanner.Buffer(make([]byte, scannerInitBuf), scannerMaxBuf)
-	var ips, hosts stringInterner
+	var ips, hosts, macs stringInterner
 	for scanner.Scan() {
 		if ctx.Err() != nil {
 			break
 		}
-		pkt, err := parsePacketBytes(scanner.Bytes(), &ips, &hosts)
+		pkt, err := parsePacketBytes(scanner.Bytes(), &ips, &hosts, &macs)
 		if err != nil {
 			rejected()
 			continue
@@ -165,10 +176,10 @@ func stream(ctx context.Context, cmd *exec.Cmd, accept func(models.PacketData), 
 }
 
 func parsePacket(line string) (models.PacketData, error) {
-	return parsePacketBytes([]byte(line), nil, nil)
+	return parsePacketBytes([]byte(line), nil, nil, nil)
 }
 
-func parsePacketBytes(line []byte, ips, hosts *stringInterner) (models.PacketData, error) {
+func parsePacketBytes(line []byte, ips, hosts, macs *stringInterner) (models.PacketData, error) {
 	var p models.PacketData
 	var f [len(fields)][]byte
 	rest := line
@@ -225,6 +236,7 @@ func parsePacketBytes(line []byte, ips, hosts *stringInterner) (models.PacketDat
 	}
 	p.SrcIP = ips.get(srcIP)
 	p.DstIP = ips.get(dstIP)
+	p.SrcMAC = macs.getLower(f[16])
 
 	if len(f[4]) > 0 || len(f[5]) > 0 {
 		s, e1 := parseUintBytes(f[4], math.MaxUint16)

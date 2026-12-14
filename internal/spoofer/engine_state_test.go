@@ -41,3 +41,27 @@ func TestHealGatewayNoHandle(t *testing.T) {
 	e := &Engine{stopChan: make(chan struct{})}
 	e.HealGateway()
 }
+
+func TestEngineUpdateTargetMACResetsIPv6(t *testing.T) {
+	first, _ := net.ParseMAC("aa:bb:cc:dd:ee:01")
+	second, _ := net.ParseMAC("aa:bb:cc:dd:ee:02")
+	e := &Engine{
+		GatewayIPv6:     net.ParseIP("fe80::1"),
+		targetLinkLocal: net.ParseIP("fe80::abcd"),
+		targetIP6:       map[string]struct{}{"2001:db8::abcd": {}},
+		targetIP6Order:  []string{"2001:db8::abcd"},
+		stopChan:        make(chan struct{}),
+	}
+	e.UpdateTargetMAC(first)
+	e.UpdateTargetMAC(first) // unchanged: keep learned state
+	if e.TargetIPv6Count() != 1 || e.targetLinkLocal == nil {
+		t.Fatal("unchanged MAC reset IPv6 state")
+	}
+	e.UpdateTargetMAC(second)
+	if e.TargetIPv6Count() != 0 || len(e.targetIP6Order) != 0 || e.targetLinkLocal != nil {
+		t.Fatalf("MAC change kept stale IPv6 state: count=%d order=%v ll=%v", e.TargetIPv6Count(), e.targetIP6Order, e.targetLinkLocal)
+	}
+	if e.GetTargetMAC().String() != second.String() {
+		t.Fatalf("target MAC = %v, want %v", e.GetTargetMAC(), second)
+	}
+}

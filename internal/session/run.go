@@ -5,6 +5,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"log"
 	"log/slog"
 	"net"
 	"strings"
@@ -12,6 +14,7 @@ import (
 
 	"gonetwatch/internal/analysis"
 	"gonetwatch/internal/config"
+	"gonetwatch/internal/models"
 	"gonetwatch/internal/storage"
 	"gonetwatch/internal/tshark"
 )
@@ -24,6 +27,12 @@ type Monitor struct {
 	Duration                      time.Duration
 	Display                       func(context.Context, *analysis.TrafficStats) (bool, error)
 	Export                        bool
+
+	// TargetMAC (lowercase) enables IPv6 target-address learning in MITM mode.
+	// Every IPv6 source observed from this MAC is added to TrafficStats as a
+	// local IP and reported to ObserveTargetIPv6 so the gateway can be poisoned.
+	TargetMAC         string
+	ObserveTargetIPv6 func(ip string)
 }
 
 func localIPs(target string) []string {
@@ -47,6 +56,21 @@ func localIPs(target string) []string {
 }
 
 func Run(parent context.Context, m Monitor) (*storage.Snapshot, error) {
+	if m.Display != nil {
+		// Suppress standard log/slog output while an interactive alt-screen TUI
+		// owns the terminal; any raw write to stderr scrolls the screen and
+		// breaks Bubble Tea's line-diff renderer.
+		prevSlog := slog.Default()
+		prevLog := log.Writer()
+		slog.SetDefault(slog.New(slog.NewTextHandler(io.Discard, nil)))
+		log.SetOutput(io.Discard)
+		defer func() {
+			// Restore slog before log because slog.SetDefault also updates the
+			// standard log package's default output writer.
+			slog.SetDefault(prevSlog)
+			log.SetOutput(prevLog)
+		}()
+	}
 	var err error
 	if err = m.Options.Validate(); err != nil {
 		return nil, err
@@ -116,9 +140,25 @@ func Run(parent context.Context, m Monitor) (*storage.Snapshot, error) {
 			}
 		}
 	}()
+	accept := stats.ProcessPacket
+	if targetMAC := strings.ToLower(strings.TrimSpace(m.TargetMAC)); targetMAC != "" {
+		accept = func(pkt models.PacketData) {
+			// MAC, not IP, identifies the target: Android cycles privacy
+			// addresses and may source DNS/QUIC from a different IPv6 than the
+			// stream. Add the address before ProcessPacket so directionLocked
+			// classifies this packet as target upload. Only first sightings are
+			// reported to the engine; known addresses are refreshed by its
+			// periodic NDP loop, keeping the per-packet path allocation-free.
+			if pkt.SrcMAC == targetMAC && strings.Contains(pkt.SrcIP, ":") &&
+				stats.AddLocalIP(pkt.SrcIP) && m.ObserveTargetIPv6 != nil {
+				m.ObserveTargetIPv6(pkt.SrcIP)
+			}
+			stats.ProcessPacket(pkt)
+		}
+	}
 	done := make(chan error, 1)
 	go func() {
-		err := tshark.Capture(ctx, m.Interface, m.Filter, stats.ProcessPacket, stats.RecordParseError)
+		err := tshark.Capture(ctx, m.Interface, m.Filter, accept, stats.RecordParseError)
 		cancel()
 		done <- err
 	}()

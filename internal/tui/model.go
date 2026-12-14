@@ -43,6 +43,12 @@ type AnalysisModel struct {
 	targetIdle    time.Duration
 	isPaused      func() bool
 
+	// IPv6 MITM status (MITM mode only). Display-only snapshot of the spoof
+	// engine's learned target addresses.
+	ipv6Active bool
+	ipv6Count  int
+	ipv6Status func() (active bool, count int)
+
 	// UI State
 	width      int
 	height     int
@@ -70,6 +76,12 @@ func NewAnalysisModel(stats *analysis.TrafficStats, iface string, mitmTarget str
 // passing the model to tea.NewProgram. Nil is allowed (passive display).
 func (m *AnalysisModel) SetPauseChecker(fn func() bool) {
 	m.isPaused = fn
+}
+
+// SetIPv6Status wires the spoof engine's IPv6 NDP state into the Session
+// overlay. Nil is allowed (passive display or IPv4-only builds).
+func (m *AnalysisModel) SetIPv6Status(fn func() (active bool, count int)) {
+	m.ipv6Status = fn
 }
 
 func (m *AnalysisModel) ApplySettings(s Settings) {

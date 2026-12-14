@@ -247,18 +247,28 @@ second.
 
 MITM is an active network operation and requires root. GoNetWatch:
 
-1. Enables IPv4 forwarding (`net.ipv4.ip_forward=1`).
-2. Resolves target and gateway MAC addresses.
-3. Sends periodic ARP replies to redirect their traffic through this host.
-4. Captures everything except frames sourced by this host to avoid
+1. Saves the original kernel settings and enables IPv4 forwarding
+   (`net.ipv4.ip_forward=1`).
+2. Resolves target and gateway MAC addresses and, when the interface has an
+   IPv6 default route, the router's IPv6 next hop (usually `fe80::1`).
+3. Sends periodic ARP replies plus ICMPv6 Neighbor Advertisements to redirect
+   both stacks through this host. Target IPv6 addresses are learned from
+   frames sourced by the target MAC, so Android's rotating RFC 8981 privacy
+   addresses are handled without extra setup.
+4. Sets `accept_ra=2` before enabling IPv6 forwarding and drops locally
+   generated ICMPv6 Redirects on the interface, so forwarding does not undo
+   the NDP poison. Without an IPv6 default route, the run stays IPv4-only.
+5. Captures everything except frames sourced by this host to avoid
    double-counting forwarded packets.
-5. Restores the original ARP mappings when it exits.
+6. Restores the original ARP/NDP mappings, firewall rule, and kernel
+   forwarding settings when it exits.
 
 ### Target liveness supervisor
 
-A quiet target is not assumed dead. After **15 s** without source traffic, the
-supervisor begins active ARP probes (one every **5 s**, **2 s** timeout). After
-**two consecutive failures** it:
+A quiet target is not assumed dead. After **15 s** without source traffic from
+any of its addresses (IPv4 or learned IPv6), the supervisor begins active ARP
+probes (one every **5 s**, **2 s** timeout). After **two consecutive
+failures** it:
 
 - pauses ARP spoofing,
 - sends a corrective ARP burst so the gateway stops forwarding the dead
@@ -360,9 +370,11 @@ sudo -u gonetwatch /usr/local/bin/gonetwatch sessions --db /var/lib/gonetwatch/h
 - The in-memory graph keeps up to five minutes of 250 ms samples.
 - Late frames outside the rate window still count toward session totals.
 - Local download/upload direction is based on the machine's IPv4/IPv6 addresses
-  captured at startup. Traffic with both or neither endpoint local appears only
-  in the total.
-- IPv4 and IPv6 addresses are both accounted for.
+  captured at startup. In MITM mode the target's IPv4 address is the local
+  boundary and each IPv6 address it sources is added automatically. Traffic
+  with both or neither endpoint local appears only in the total.
+- IPv4 and IPv6 addresses are both accounted for, including MITM target traffic
+  over either stack.
 - **Parse errors** are malformed TShark rows rejected before counting.
 - **Analysis drops** are frames counted in traffic totals but skipped by domain
   and anomaly processing because the worker queue was full.
@@ -433,7 +445,7 @@ reader / parser ──► TrafficStats (fast path)
 MITM runs in parallel:
 
 ```text
-ARP spoofer ◄── liveness supervisor ──► TrafficStats last-seen
+ARP/NDP spoofer ◄── liveness supervisor ──► TrafficStats last-seen
    │                    │
    └── pcap injection   └── active ARP probes / gateway heal
 ```
@@ -452,7 +464,7 @@ GoNetWatch/
 │   ├── reporting/           # HTML, JSON and CSV
 │   ├── session/             # capture lifecycle and periodic recording
 │   ├── storage/             # SQLite history and retention
-│   ├── spoofer/             # ARP poisoning, forwarding, target resolution
+│   ├── spoofer/             # ARP/NDP poisoning, forwarding, target resolution
 │   ├── supervisor/          # MITM target liveness and pause/resume
 │   ├── tshark/              # TShark process and TSV parser
 │   └── tui/                 # tabbed launcher, recording, review and live dashboard

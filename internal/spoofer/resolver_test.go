@@ -161,10 +161,31 @@ func TestBuildARPFrameMatchesGopacket(t *testing.T) {
 	}
 }
 
+func TestBuildARPFrameFromSeparatesEthernetAndSHA(t *testing.T) {
+	hostMAC := net.HardwareAddr{0x02, 0x00, 0x00, 0x00, 0x00, 0x01}
+	targetMAC := net.HardwareAddr{0x02, 0x00, 0x00, 0x00, 0x00, 0x02}
+	targetIP := net.IPv4(192, 168, 100, 240).To4()
+	gatewayIP := net.IPv4(192, 168, 100, 1).To4()
+
+	frame, err := buildARPFrameFrom(layers.ARPReply, hostMAC, targetMAC, targetIP, targetMAC, targetMAC, gatewayIP)
+	if err != nil {
+		t.Fatal(err)
+	}
+	packet := gopacket.NewPacket(frame[:], layers.LinkTypeEthernet, gopacket.Default)
+	eth := packet.Layer(layers.LayerTypeEthernet).(*layers.Ethernet)
+	arp := packet.Layer(layers.LayerTypeARP).(*layers.ARP)
+	if !bytes.Equal(eth.SrcMAC, hostMAC) {
+		t.Fatalf("Ethernet source = %v, want host %v", eth.SrcMAC, hostMAC)
+	}
+	if !bytes.Equal(arp.SourceHwAddress, targetMAC) {
+		t.Fatalf("ARP SHA = %v, want target %v", arp.SourceHwAddress, targetMAC)
+	}
+}
+
 type staleReplyHandle struct {
-	stale    []byte
+	stale     []byte
 	sentStale bool
-	staleAt  time.Time
+	staleAt   time.Time
 }
 
 func (s *staleReplyHandle) LinkType() layers.LinkType      { return layers.LinkTypeEthernet }
