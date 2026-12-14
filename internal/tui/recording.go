@@ -12,6 +12,26 @@ import (
 	"gonetwatch/internal/reporting"
 	"gonetwatch/internal/session"
 	"gonetwatch/internal/storage"
+	"gonetwatch/internal/supervisor"
+)
+
+type mitmSession interface {
+	Apply(*session.Monitor)
+	IsPaused() bool
+	IPv6Status() (bool, int)
+	TargetTimeout() time.Duration
+	Close()
+}
+
+// Hooks kept as variables so recording tests never need root, pcap or a TTY.
+var (
+	startMITMSession = func(iface, target, gateway string, cfg supervisor.Config, quiet bool) (mitmSession, error) {
+		return session.StartMITM(iface, target, gateway, cfg, quiet)
+	}
+	runRecordingProgram = func(ctx context.Context, model recording) error {
+		_, err := tea.NewProgram(model, tea.WithAltScreen(), tea.WithContext(ctx), tea.WithoutSignalHandler()).Run()
+		return err
+	}
 )
 
 func (a *launcher) startRecording() tea.Cmd {
@@ -19,10 +39,14 @@ func (a *launcher) startRecording() tea.Cmd {
 	if err == nil {
 		err = a.live.settings.Options.Validate()
 	}
-	if a.live.devices[a.rec.iface].name == "" {
+	s := a.rec.settings(a.live.devices, a.live.settings)
+	if err == nil && s.Interface == "" {
 		err = errors.New("no capture interface available")
 	}
-	if a.rec.export && a.rec.dir == "" {
+	if err == nil {
+		err = s.validate()
+	}
+	if err == nil && a.rec.export && a.rec.dir == "" {
 		err = errors.New("choose an output directory")
 	}
 	if err != nil {
@@ -44,21 +68,34 @@ func (a *launcher) runRecording(ctx context.Context) {
 		a.message("", err)
 		return
 	}
-	s := a.live.settings
-	s.Interface = a.live.devices[a.rec.iface].name
-	s.MITM = false
-	s.Storage.Enabled = true
-	if a.rec.export {
-		s.Reporting.Format, s.Reporting.Directory = a.rec.format, a.rec.dir
+	s := a.rec.settings(a.live.devices, a.live.settings)
+	if err := s.validate(); err != nil {
+		a.message("", err)
+		return
 	}
 	var id int64
 	m := session.Monitor{Options: s.Options, Interface: s.Interface, DB: path, Duration: duration, Export: a.rec.export}
+	var mitm mitmSession
+	var targetTimeout time.Duration
+	if s.MITM {
+		mitm, err = startMITMSession(s.Interface, s.Target, s.Gateway, supervisor.DefaultConfig(), false)
+		if err != nil {
+			a.message("", err)
+			return
+		}
+		defer mitm.Close()
+		mitm.Apply(&m)
+		targetTimeout = mitm.TargetTimeout()
+	}
 	m.Started = func(sessionID int64) { id = sessionID }
 	m.Display = func(ctx context.Context, stats *analysis.TrafficStats) (bool, error) {
-		d := NewAnalysisModel(stats, s.Interface, "", 0)
+		d := NewAnalysisModel(stats, s.Interface, m.Target, targetTimeout)
 		d.ApplySettings(s)
-		p := tea.NewProgram(recording{dash: d, id: id, duration: duration}, tea.WithAltScreen(), tea.WithContext(ctx), tea.WithoutSignalHandler())
-		_, err := p.Run()
+		if mitm != nil {
+			d.SetPauseChecker(mitm.IsPaused)
+			d.SetIPv6Status(mitm.IPv6Status)
+		}
+		err := runRecordingProgram(ctx, recording{dash: d, id: id, duration: duration})
 		if ctx.Err() != nil {
 			return false, nil
 		}
@@ -168,7 +205,21 @@ func (r recording) View() string {
 	elapsed := time.Since(s.GetStartTime())
 	download, upload := s.DirectionTotals()
 	parse, drops := s.LossCounts()
-	lines := []string{split(accent.Bold(true).Render(fmt.Sprintf("GoNetWatch · #%d", r.id)), good.Render("● RECORDING"), w), rule(w), split(clean(d.interfaceName), clock(elapsed), w)}
+	iface := clean(d.interfaceName)
+	if d.mitmTarget != "" {
+		timeout := d.targetTimeout
+		if timeout <= 0 {
+			timeout = supervisor.DefaultTargetTimeout
+		}
+		status := good.Render("online")
+		if d.isPaused != nil && d.isPaused() {
+			status = critical.Render("OFFLINE")
+		} else if s.GetIdleDuration(d.mitmTarget) >= timeout {
+			status = warning.Render("quiet")
+		}
+		iface += " · MITM " + clean(d.mitmTarget) + " (" + status + ")"
+	}
+	lines := []string{split(accent.Bold(true).Render(fmt.Sprintf("GoNetWatch · #%d", r.id)), good.Render("● RECORDING"), w), rule(w), split(iface, clock(elapsed), w)}
 	if r.duration > 0 {
 		p := min(1.0, float64(elapsed)/float64(r.duration))
 		n := int(float64(w-9) * p)

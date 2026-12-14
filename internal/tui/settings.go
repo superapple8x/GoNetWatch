@@ -29,6 +29,12 @@ func DefaultSettings() Settings {
 	return Settings{Options: config.Default(), RefreshMS: 250, Report: "Ask"}
 }
 
+// Validate checks the settings that can break a capture before starting.
+// MITM implies active ARP spoofing, so a typo must not start the capture.
+func (s Settings) Validate() error {
+	return s.validate()
+}
+
 // validate checks the settings that can break a capture before we leave setup.
 // MITM implies active ARP spoofing, so a typo must not start the dashboard.
 func (s Settings) validate() error {

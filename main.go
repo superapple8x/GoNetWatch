@@ -10,7 +10,6 @@ import (
 	"gonetwatch/internal/discovery"
 	"gonetwatch/internal/reporting"
 	"gonetwatch/internal/session"
-	"gonetwatch/internal/spoofer"
 	"gonetwatch/internal/supervisor"
 	"gonetwatch/internal/tui"
 	"log"
@@ -46,7 +45,7 @@ func run() error {
 	}
 	db := flag.String("db", "", "SQLite history path (enables recording)")
 	noHistory := flag.Bool("no-history", false, "Disable persistent history")
-	headless := flag.Bool("headless", false, "Passive capture without a terminal")
+	headless := flag.Bool("headless", false, "Capture without a terminal (passive, or MITM with -target and -gateway)")
 	duration := flag.Duration("duration", 0, "Headless capture duration (0: until stopped)")
 	output := flag.String("output", "", "Write a report to this path on exit")
 	format := flag.String("format", "", "Report format: html, json, csv")
@@ -80,8 +79,8 @@ func run() error {
 	if *noHistory && *db != "" {
 		return fmt.Errorf("choose --db or --no-history")
 	}
-	if (*headless || monitor) && (*discover || *targetIP != "" || *gatewayIP != "" || *setup || *reset || *interfaceName == "") {
-		return fmt.Errorf("monitor requires passive capture with -i INTERFACE")
+	if (*headless || monitor) && (*discover || *setup || *reset || *interfaceName == "") {
+		return fmt.Errorf("monitor requires -i INTERFACE")
 	}
 
 	if (*setup || *reset) && flag.NFlag() != 1 {
@@ -108,12 +107,6 @@ func run() error {
 				*targetIP, *gatewayIP = settings.Target, settings.Gateway
 			}
 		}
-		if *targetIP != "" || *discover {
-			if *db != "" || *output != "" {
-				return fmt.Errorf("database recording and explicit output require passive capture")
-			}
-			*noHistory = true
-		}
 		if *db != "" {
 			settings.Storage.Enabled = true
 		}
@@ -131,10 +124,6 @@ func run() error {
 		if err := settings.Options.Validate(); err != nil {
 			return err
 		}
-
-		// MITM Setup
-		var captureFilter string
-		var mitmTarget string
 
 		// Interactive Discovery if target is not specified
 		if *targetIP == "" && *discover {
@@ -191,89 +180,48 @@ func run() error {
 			}
 		}
 
-		var engine *spoofer.Engine
-		var targetMAC string
+		var mitm *session.MITM
 
 		if *targetIP != "" && *gatewayIP != "" {
-			fmt.Println("Starting MITM setup...")
-			mitmTarget = *targetIP
-
-			// 1. Initialize the spoofer engine. It resolves both MACs and
-			// discovers the IPv6 default router (nil means IPv4-only).
+			check := settings
+			check.Interface, check.MITM, check.Target, check.Gateway = *interfaceName, true, *targetIP, *gatewayIP
+			if err := check.Validate(); err != nil {
+				return err
+			}
 			var err error
-			engine, err = spoofer.NewEngine(*targetIP, *gatewayIP, *interfaceName)
+			mitm, err = session.StartMITM(*interfaceName, *targetIP, *gatewayIP, supervisor.Config{
+				TargetTimeout:    *targetTimeout,
+				ProbeInterval:    *probeInterval,
+				ProbeTimeout:     *probeTimeout,
+				MinProbeFailures: supervisor.DefaultMinProbeFailures,
+			}, *headless)
 			if err != nil {
-				return fmt.Errorf("failed to initialize spoofer (MITM requires root): %w", err)
+				return err
 			}
-
-			// 2. Enable forwarding, saving the original kernel state so a
-			// crash-free exit restores it exactly. IPv6 is enabled only when a
-			// default route exists.
-			fw, err := spoofer.EnableForwarding(*interfaceName, engine.IPv6Active())
-			if err != nil {
-				return fmt.Errorf("MITM requires root (run with sudo), and IP forwarding must be enabled: %w", err)
-			}
-			defer func() {
-				fmt.Println("Restoring forwarding settings...")
-				fw.Restore()
-			}()
-
-			// 3. Start spoofing (ARP, plus NDP when IPv6 is available).
-			if err := engine.Start(); err != nil {
-				return fmt.Errorf("failed to start spoofer: %w", err)
-			}
-			defer func() {
-				fmt.Println("Stopping Spoofer...")
-				engine.Stop()
-			}()
-			targetMAC = engine.GetTargetMAC().String()
-
-			// 4. Keep the original “working” filter: drop host-sourced frames to avoid
-			// double-counting forwarded packets. The ARP/NDP MITM ensures the target's
-			// traffic passes through us, so capturing everything except our own
-			// transmissions is sufficient and historically accurate.
-			captureFilter = fmt.Sprintf("not ether src %s", engine.HostMAC.String())
-			fmt.Printf("MITM Active. Filter: %s\n", captureFilter)
+			defer mitm.Close()
 		} else if *targetIP != "" || *gatewayIP != "" {
 			return fmt.Errorf("both -target and -gateway must be specified for MITM mode")
 		}
 
 		m := session.Monitor{
 			Interface: *interfaceName,
-			Filter:    captureFilter,
-			Target:    mitmTarget,
-			TargetMAC: targetMAC,
 			Options:   settings.Options,
 			DB:        *db,
 			Duration:  *duration,
 			Export:    *output != "",
 		}
-		if engine != nil {
-			m.ObserveTargetIPv6 = func(ip string) { engine.ObserveTargetIPv6(ip) }
+		if mitm != nil {
+			mitm.Apply(&m)
 		}
 		if !*headless {
 			m.Display = func(ctx context.Context, stats *analysis.TrafficStats) (bool, error) {
-
-				// Supervise MITM target liveness: pause spoofing when the target is
-				// confirmed offline, resume (with refreshed MAC) when it returns.
-				if engine != nil && mitmTarget != "" {
-					go supervisor.Run(ctx, *interfaceName, mitmTarget, engine, stats, supervisor.Config{
-						TargetTimeout:    *targetTimeout,
-						ProbeInterval:    *probeInterval,
-						ProbeTimeout:     *probeTimeout,
-						MinProbeFailures: supervisor.DefaultMinProbeFailures,
-					})
-				}
-
 				// Initialize and run the TUI
-				// We pass the mitmTarget string to update the UI header
-				model := tui.NewAnalysisModel(stats, *interfaceName, mitmTarget, *targetTimeout)
+				// We pass m.Target to update the UI header
+				model := tui.NewAnalysisModel(stats, *interfaceName, m.Target, *targetTimeout)
 				model.ApplySettings(settings)
-				if engine != nil {
-					model.SetPauseChecker(engine.IsPaused)
-					model.SetIPv6Status(func() (bool, int) {
-						return engine.IPv6Active(), engine.TargetIPv6Count()
-					})
+				if mitm != nil {
+					model.SetPauseChecker(mitm.IsPaused)
+					model.SetIPv6Status(mitm.IPv6Status)
 				}
 				p := tea.NewProgram(model, tea.WithAltScreen(), tea.WithContext(ctx), tea.WithoutSignalHandler())
 				final, uiErr := p.Run()
@@ -291,7 +239,6 @@ func run() error {
 			return err
 		}
 		if snap != nil {
-			snap.Target = mitmTarget
 			path, err := reporting.Save(*snap, settings.Reporting.Format, settings.Reporting.Directory, *output)
 			if err != nil {
 				return fmt.Errorf("save report: %w", err)

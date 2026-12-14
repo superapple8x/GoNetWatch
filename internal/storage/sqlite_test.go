@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"database/sql"
 	"path/filepath"
 	"testing"
 	"time"
@@ -56,5 +57,84 @@ func TestActiveInterruptedAndRetention(t *testing.T) {
 		if err := writer.db.QueryRow("SELECT count(*) FROM " + table).Scan(&n); err != nil || n != 0 {
 			t.Fatalf("retention %s: %d %v", table, n, err)
 		}
+	}
+}
+
+func TestTargetPersistenceAndV1Migration(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "v1.db")
+	raw, err := sql.Open("sqlite3", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v1Schema := `
+CREATE TABLE sessions(
+ id INTEGER PRIMARY KEY AUTOINCREMENT, interface TEXT NOT NULL,
+ start_ns INTEGER NOT NULL, end_ns INTEGER NOT NULL, status TEXT NOT NULL,
+ bytes INTEGER NOT NULL DEFAULT 0, packets INTEGER NOT NULL DEFAULT 0,
+ parse_errors INTEGER NOT NULL DEFAULT 0, analysis_drops INTEGER NOT NULL DEFAULT 0,
+ unplaced INTEGER NOT NULL DEFAULT 0, missing INTEGER NOT NULL DEFAULT 0,
+ incomplete INTEGER NOT NULL DEFAULT 0, protocols TEXT NOT NULL DEFAULT '[]', options TEXT NOT NULL
+);
+CREATE TABLE traffic_samples(
+ session_id INTEGER REFERENCES sessions ON DELETE CASCADE,
+ start_ns INTEGER, duration_ns INTEGER NOT NULL, bytes INTEGER NOT NULL,
+ download INTEGER NOT NULL, upload INTEGER NOT NULL, packets INTEGER NOT NULL,
+ parse_errors INTEGER NOT NULL, analysis_drops INTEGER NOT NULL,
+ PRIMARY KEY(session_id,start_ns)
+) WITHOUT ROWID;
+CREATE TABLE incidents(
+ session_id INTEGER REFERENCES sessions ON DELETE CASCADE,
+ sequence INTEGER, event TEXT NOT NULL, PRIMARY KEY(session_id,sequence)
+) WITHOUT ROWID;
+PRAGMA application_id=0x474e5731;
+PRAGMA user_version=1;`
+	start := time.Now().Add(-time.Hour).UTC()
+	if _, err := raw.Exec(v1Schema); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec(`INSERT INTO sessions(interface,start_ns,end_ns,status,options) VALUES('eth0',?,?,'complete','{}')`, start.UnixNano(), start.Add(time.Minute).UnixNano()); err != nil {
+		t.Fatal(err)
+	}
+	raw.Close()
+
+	// Read-only open on v1 schema must succeed without mutating the DB.
+	ro, err := Open(path, false)
+	if err != nil {
+		t.Fatalf("read-only v1 open: %v", err)
+	}
+	snap, err := ro.Load(1)
+	ro.Close()
+	if err != nil || snap.Interface != "eth0" || snap.Target != "" {
+		t.Fatalf("v1 load: %+v %v", snap, err)
+	}
+
+	// Write open migrates v1 -> v2 and persists MITM target on new sessions.
+	rw, err := Open(path, true)
+	if err != nil {
+		t.Fatalf("write open v1 migrate: %v", err)
+	}
+	m := Summary{Interface: "wlan0", Target: "192.168.1.50", Start: time.Now().UTC()}
+	if err := rw.Start(&m); err != nil {
+		t.Fatal(err)
+	}
+	m.End = m.Start.Add(5 * time.Second)
+	m.Status = "complete"
+	if err := rw.Save(m, analysis.Batch{}); err != nil {
+		t.Fatal(err)
+	}
+	rw.Close()
+
+	ro, err = Open(path, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ro.Close()
+	s1, err := ro.Load(1)
+	if err != nil || s1.Target != "" {
+		t.Fatalf("migrated passive session: %+v %v", s1, err)
+	}
+	s2, err := ro.Load(m.ID)
+	if err != nil || s2.Target != "192.168.1.50" || s2.Interface != "wlan0" {
+		t.Fatalf("mitm session: %+v %v", s2, err)
 	}
 }

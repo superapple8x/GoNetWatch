@@ -77,7 +77,7 @@ func query(command string, args []string) error {
 	}
 	w := bufio.NewWriter(os.Stdout)
 	if command == "sessions" {
-		fmt.Fprintln(w, "ID\tINTERFACE\tSTART (UTC)\tDURATION\tBYTES\tPACKETS\tSTATUS\tHISTORY")
+		fmt.Fprintln(w, "ID\tINTERFACE\tSTART (UTC)\tDURATION\tBYTES\tPACKETS\tSTATUS\tHISTORY\tMODE")
 	} else {
 		fmt.Fprintln(w, "ID\tSTART (UTC)\tSECONDS\tBYTES\tDOWN_B\tUP_B\tPACKETS\tPARSE_ERRORS\tANALYSIS_DROPS")
 	}
@@ -92,7 +92,11 @@ func query(command string, args []string) error {
 			if m.Incomplete {
 				health = "incomplete"
 			}
-			fmt.Fprintf(w, "%d\t%s\t%s\t%s\t%d\t%d\t%s\t%s\n", m.ID, m.Interface, m.Start.Format(time.RFC3339), m.End.Sub(m.Start).Round(time.Millisecond), m.Bytes, m.Packets, m.Status, health)
+			mode := "passive"
+			if m.Target != "" {
+				mode = "mitm:" + m.Target
+			}
+			fmt.Fprintf(w, "%d\t%s\t%s\t%s\t%d\t%d\t%s\t%s\t%s\n", m.ID, m.Interface, m.Start.Format(time.RFC3339), m.End.Sub(m.Start).Round(time.Millisecond), m.Bytes, m.Packets, m.Status, health, mode)
 			continue
 		}
 		err = db.History(m.ID, since, func(r analysis.Interval) error {

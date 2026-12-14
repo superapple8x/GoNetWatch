@@ -352,3 +352,44 @@ exec /bin/sleep 30
 		t.Fatalf("logs not restored after Run: log=%q slog=%q", logBuf.String(), slogBuf.String())
 	}
 }
+
+func TestMITMTargetPersistedAndOnStart(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	if err := os.WriteFile(filepath.Join(dir, "tshark"), []byte("#!/bin/sh\nexec /bin/sleep 30\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	var started bool
+	var onStartCtx context.Context
+	dbPath := filepath.Join(dir, "history.db")
+	snap, err := Run(context.Background(), Monitor{
+		Interface: "fixture",
+		Target:    "192.168.100.240",
+		Options:   config.Default(),
+		Duration:  200 * time.Millisecond,
+		DB:        dbPath,
+		Export:    true,
+		OnStart: func(ctx context.Context, stats *analysis.TrafficStats) {
+			started = stats != nil
+			onStartCtx = ctx
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !started || onStartCtx == nil || onStartCtx.Err() == nil {
+		t.Fatalf("OnStart did not run or ctx not canceled: started=%v ctx=%v", started, onStartCtx)
+	}
+	if snap == nil || snap.Target != "192.168.100.240" {
+		t.Fatalf("snapshot target missing: %+v", snap)
+	}
+	db, err := storage.Open(dbPath, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	loaded, err := db.Load(snap.ID)
+	if err != nil || loaded.Target != "192.168.100.240" {
+		t.Fatalf("stored target = %q, err = %v", loaded.Target, err)
+	}
+}

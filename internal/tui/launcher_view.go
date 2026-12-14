@@ -45,8 +45,8 @@ func (a *launcher) View() string {
 		return "Enlarge to 38×11 or press q."
 	}
 	w := min(92, a.width-6)
-	if a.live.picker {
-		return a.live.pickerView(min(64, w))
+	if a.mitm.picker {
+		return a.pickerFrame(w)
 	}
 	names := []string{"Live Monitor", "Record", "History", "Export", "Settings"}
 	if w < 72 {
@@ -87,19 +87,13 @@ func (a *launcher) View() string {
 		notice = a.busy
 		style = accent
 	}
-	if a.tab == livePage {
-		if a.live.missing != "" && notice == "" {
-			notice = "Unavailable: " + a.live.missing
-			style = warning
-		}
-		if a.live.scanning {
-			notice = "Scanning… Esc cancels"
-			style = warning
-		}
-		if a.live.err != "" {
-			notice = a.live.err
-			style = critical
-		}
+	if a.tab == livePage && a.live.missing != "" && notice == "" {
+		notice = "Unavailable: " + a.live.missing
+		style = warning
+	}
+	if (a.tab == livePage || a.tab == recordPage) && a.mitm.scanning {
+		notice = fmt.Sprintf("Scanning %s… Esc cancels", clean(a.mitm.scanIface))
+		style = warning
 	}
 	h := min(a.height, 28) - len(lines) - 2
 	if notice != "" {
@@ -115,25 +109,124 @@ func (a *launcher) View() string {
 	return frame(lines, footer, w, a.width, a.height)
 }
 
+func (a *launcher) pickerFrame(w int) string {
+	all := a.mitm.hosts(a.mitm.pickerIface)
+	gw := a.live.settings.Gateway
+	gwText := "Gateway not detected"
+	if gw != "" {
+		gwText = "Gateway " + clean(gw)
+	}
+	sub := dim.Render(fmt.Sprintf("%s · %d devices found · %s", clean(a.mitm.pickerIface), len(all), gwText))
+	if a.mitm.scanning {
+		sub = warning.Render(fmt.Sprintf("Rescanning %s… Esc cancels", clean(a.mitm.pickerIface)))
+	}
+	lines := []string{
+		split(text.Bold(true).Render("GoNetWatch"), dim.Render("Select MITM Target"), w),
+		sub,
+		rule(w),
+	}
+	if a.height >= 21 {
+		lines = append(lines, "")
+	}
+	notice := a.mitm.pickerNotice
+	style := critical
+	if notice == "Rescan cancelled." {
+		style = warning
+	}
+	h := min(a.height, 28) - len(lines) - 2
+	if notice != "" {
+		h--
+	}
+	var body []string
+	if a.mitm.pickerFiltering {
+		body = append(body, accent.Render("/ "+clean(a.mitm.pickerFilter)+"▏"))
+	} else if a.mitm.pickerFilter != "" {
+		body = append(body, dim.Render("Filter: "+clean(a.mitm.pickerFilter)+"   (Esc clears)"))
+	}
+	filtered := a.mitm.filteredHosts()
+	avail := max(1, h-len(body))
+	if len(filtered) > avail && avail > 1 {
+		avail-- // reserve 1 line for scroll counter
+	}
+	if len(filtered) == 0 {
+		body = append(body, dim.Render("No matching devices. Esc clears filter."))
+	} else {
+		off := min(max(a.mitm.pickerOff, 0), max(0, len(filtered)-avail))
+		if a.mitm.pickerIndex < off {
+			off = a.mitm.pickerIndex
+		}
+		if a.mitm.pickerIndex >= off+avail {
+			off = a.mitm.pickerIndex - avail + 1
+		}
+		end := min(off+avail, len(filtered))
+		target := a.live.settings.Target
+		for i := off; i < end; i++ {
+			host := filtered[i]
+			ip := host.IP.String()
+			base := ip
+			if w >= 46 {
+				base = fmt.Sprintf("%-15s  %s", ip, host.MAC)
+			}
+			isGW := gw != "" && ip == gw
+			isTarget := target != "" && ip == target
+			suffix := ""
+			if isGW {
+				suffix = dim.Render("   gateway (excluded)")
+			} else if isTarget {
+				suffix = good.Render("   current target")
+			}
+			if i == a.mitm.pickerIndex {
+				if isGW {
+					body = append(body, dim.Render("▸ "+base)+suffix)
+				} else {
+					body = append(body, accent.Bold(true).Render("▸ "+base)+suffix)
+				}
+			} else if isGW {
+				body = append(body, dim.Render("  "+base)+suffix)
+			} else {
+				body = append(body, "  "+base+suffix)
+			}
+		}
+		if len(filtered) > avail {
+			body = append(body, dim.Render(fmt.Sprintf("%d/%d · ↑↓ scroll", a.mitm.pickerIndex+1, len(filtered))))
+		}
+	}
+	body = body[:min(len(body), h)]
+	lines = append(lines, body...)
+	lines = append(lines, make([]string, h-len(body))...)
+	if notice != "" {
+		lines = append(lines, style.Render(clean(notice)))
+	}
+	footer := "↑↓ Select   Enter Use target   / Filter   r Rescan   Esc Back"
+	if w < 64 {
+		footer = "↑↓  Enter Use  / Filter  r  Esc"
+	}
+	if a.mitm.scanning {
+		footer = "Esc Cancel rescan   q Quit"
+	}
+	if a.mitm.pickerFiltering {
+		footer = "Enter Apply   Esc Clear   Ctrl+U Clear"
+	}
+	return frame(lines, footer, w, a.width, a.height)
+}
+
 func (a *launcher) content(w, h int) ([]string, string) {
 	switch {
 	case a.help:
 		return a.helpLines(), "Any key to return"
-	case a.editor != nil:
+	case a.editor != nil && !a.editor.inline:
 		e := a.editor
-		v := []rune(e.value)
-		if len(v) > w {
-			v = v[len(v)-w:]
-		}
-		for len(v) > 0 && lipgloss.Width(string(v)) > w-3 {
-			v = v[1:]
-		}
-		return []string{text.Bold(true).Render(e.label), accent.Render("› " + string(v) + "▏")}, "Enter Apply  Esc Cancel  ^U Clear"
+		v := clipTail(e.value, w-3)
+		return []string{text.Bold(true).Render(e.label), accent.Render("› " + v + "▏")}, "Enter Apply  Esc Cancel  ^U Clear"
 	case a.history.confirm != 0:
 		return []string{critical.Render(fmt.Sprintf("Delete session #%d?", a.history.confirm)), "Its samples and alerts will be removed."}, "y Delete permanently    n Cancel"
 	case a.completed != nil:
 		s := a.completed
-		return []string{good.Bold(true).Render(fmt.Sprintf("✓ Session #%d saved", s.ID)), fmt.Sprintf("%s · %s · %d packets", clock(s.End.Sub(s.Start)), humanBytes(s.Bytes), s.Packets), fmt.Sprintf("%s · %d alerts", historyStatus(*s), s.AlertCount), "[1] Review session   [2] Export", "[3] Record again     [4] Live"}, "Enter Review    Esc Back to Record"
+		meta := fmt.Sprintf("%s · %d alerts", historyStatus(*s), s.AlertCount)
+		if s.Target != "" {
+			meta += " · MITM " + clean(s.Target)
+		}
+		return []string{good.Bold(true).Render(fmt.Sprintf("✓ Session #%d saved", s.ID)), fmt.Sprintf("%s · %s · %d packets", clock(s.End.Sub(s.Start)), humanBytes(s.Bytes), s.Packets), meta, "[1] Review session   [2] Export", "[3] Record again     [4] Live"}, "Enter Review    Esc Back to Record"
 	case a.review != nil:
 		footer := "Tab Views  ←→ Pan  +/- Zoom  ↑↓ Scroll  e Export  Esc Back"
 		if w < 60 {
@@ -147,83 +240,169 @@ func (a *launcher) content(w, h int) ([]string, string) {
 		}
 		return a.historyLines(w, h), footer
 	default:
-		action := []string{"Start", "Record", "", "Export", "Save"}[a.tab]
-		footer := "Tab Views   ↑↓ Select   ←→ Change   Enter " + action + "   ? Help   q Quit"
-		if w < 66 {
-			footer = "Tab  ↑↓  ←→  Enter " + action + "  ?  q"
-		}
-		if a.tab == settingsPage {
-			footer = "Tab Views  ↑↓ Select  ←→ Change  e Edit  Ctrl+S Save  ? Help"
-			if w < 62 || a.setupOnly {
-				footer = "↑↓  ←→  e Edit  Ctrl+S Save  ?"
-			}
-		}
-		if a.tab == livePage && (a.live.selected == fTarget || a.live.selected == fGateway) {
-			footer = "Type IP   Ctrl+U Clear   Tab Views    Enter Start"
-		}
-		if a.tab != livePage {
-			rows := a.form()
-			if i := a.fields[a.tab]; i < len(rows) && rows[i].apply != nil && rows[i].step == nil {
-				footer = "Enter Edit   ↑↓ Select   Tab Views   ? Help"
-			}
-		}
-		return a.formLines(w, h), footer
+		return a.formLines(w, h), a.formFooter(w)
 	}
 }
 
-func (a *launcher) formLines(w, h int) []string {
-	var rows []choice
-	index := a.fields[a.tab]
-	if a.tab == livePage {
-		for i, f := range a.live.fields() {
-			v := a.live.value(f)
-			if f == a.live.selected {
-				index = i
-				if f == fTarget || f == fGateway {
-					v += "▏"
-				}
-			}
-			rows = append(rows, choice{label: setupLabels[f], value: v})
+func (a *launcher) formFooter(w int) string {
+	if a.editor != nil && a.editor.inline {
+		kind := "Type value"
+		if a.editor.ip {
+			kind = "Type IPv4"
 		}
-	} else {
-		rows = a.form()
+		if w < 54 {
+			return kind + "  Enter Apply  Esc"
+		}
+		return kind + "   Enter Apply   Esc Cancel   Ctrl+U Clear"
 	}
+	rows := a.form()
+	if len(rows) == 0 {
+		return "Tab Views   ? Help   q Quit"
+	}
+	i := min(a.fields[a.tab], len(rows)-1)
+	c := rows[i]
+	action := []string{"Start", "Record", "", "Export", "Save"}[a.tab]
+	if a.setupOnly {
+		switch c.kind {
+		case kindInput:
+			return "↑↓ Select  Enter Edit  Ctrl+S Save  ?"
+		case kindSubmit:
+			return "↑↓ Select  Enter Save  ?"
+		default:
+			if c.apply != nil {
+				return "↑↓  ←→  e Edit  Ctrl+S Save  ?"
+			}
+			return "↑↓  ←→  Ctrl+S Save  ?"
+		}
+	}
+	switch c.kind {
+	case kindInput:
+		if w < 66 {
+			return "Tab  ↑↓  Enter Edit  ?  q"
+		}
+		return "Tab Views   ↑↓ Select   Enter Edit   ? Help   q Quit"
+	case kindAction:
+		act := "Enter Scan"
+		if len(a.mitm.hosts(a.activeInterface())) > 0 {
+			act = "Enter Pick device"
+		}
+		if w < 66 {
+			return "Tab  ↑↓  " + act + "  ?  q"
+		}
+		return "Tab Views   ↑↓ Select   " + act + "   ? Help   q Quit"
+	case kindSubmit:
+		if w < 66 {
+			return "Tab  ↑↓  Enter " + action + "  ?  q"
+		}
+		return "Tab Views   ↑↓ Select   Enter " + action + "   ? Help   q Quit"
+	default:
+		if a.tab == settingsPage {
+			if w < 66 {
+				return "Tab  ↑↓  ←→  e Edit  ^S Save  ?"
+			}
+			return "Tab Views  ↑↓ Select  ←→ Change  e Edit  Ctrl+S Save  ? Help"
+		}
+		if w < 66 {
+			return "Tab  ↑↓  ←→ Change  ?  q"
+		}
+		if a.tab == livePage {
+			return "Tab Views   ↑↓ Select   ←→ Change   Ctrl+S Save   ? Help   q Quit"
+		}
+		return "Tab Views   ↑↓ Select   ←→ Change   ? Help   q Quit"
+	}
+}
+
+func clipTail(s string, maxW int) string {
+	v := []rune(s)
+	if maxW <= 0 {
+		return ""
+	}
+	if len(v) > maxW {
+		v = v[len(v)-maxW:]
+	}
+	for len(v) > 0 && lipgloss.Width(string(v)) > maxW {
+		v = v[1:]
+	}
+	return string(v)
+}
+
+func (a *launcher) formLines(w, h int) []string {
+	rows := a.form()
 	if len(rows) == 0 {
 		return emptyHistory()
 	}
-	index = min(index, len(rows)-1)
+	index := min(a.fields[a.tab], len(rows)-1)
 	var lines []string
 	if h >= len(rows)+5 {
 		title := []string{"Live Monitor", "Record Session", "", "Export Report", "Settings"}[a.tab]
 		lines = append(lines, text.Bold(true).Render(title), dim.Render([]string{
 			"Watch traffic and capture health in real time.",
-			"Record a passive session to SQLite, with or without a time limit.",
+			"Record a passive or MITM session to SQLite, with or without a time limit.",
 			"", "Generate a report from a saved session.",
 			"Choose a category with ← →. Save preferences with Ctrl+S.",
 		}[a.tab]), "")
 	}
-	first := max(0, index-h+1)
+	avail := max(1, h-len(lines))
+	first := max(0, index-avail+1)
 	labelWidth := min(34, max(21, w*2/5))
+	valBudget := max(6, w-labelWidth-6)
 	for i := first; i < len(rows) && len(lines) < h; i++ {
 		c := rows[i]
-		v := clean(c.value)
-		if v == "" {
-			v = "—"
+		selected := i == index
+		if c.kind == kindSubmit {
+			if selected {
+				lines = append(lines, good.Bold(true).Render("▸ "+c.label))
+			} else {
+				lines = append(lines, "  "+text.Bold(true).Render(c.label))
+			}
+			continue
 		}
-		if c.label == "Filename" && c.value == "" {
-			v = "Auto · unique name"
+		editing := a.editor != nil && a.editor.inline && selected
+		label := c.indent + c.label
+		var val string
+		switch c.kind {
+		case kindSelect:
+			if editing {
+				val = "[ " + accent.Bold(true).Render(clipTail(a.editor.value, valBudget-1)+"▏") + " ]"
+			} else {
+				v := clean(c.value)
+				if v == "" {
+					v = "—"
+				}
+				val = "‹ " + clip(v, valBudget) + " ›"
+			}
+		case kindInput:
+			if editing {
+				val = "[ " + accent.Bold(true).Render(clipTail(a.editor.value, valBudget-1)+"▏") + " ]"
+			} else if clean(c.value) == "" {
+				ph := c.placeholder
+				if ph == "" {
+					ph = "—"
+				}
+				val = "[ " + dim.Render(clip(ph, valBudget)) + " ]"
+			} else {
+				v := clip(clean(c.value), valBudget)
+				val = "[ " + v + " ]"
+				if c.tag != "" && lipgloss.Width(v)+len(c.tag)+2 <= valBudget {
+					val += dim.Render("  " + c.tag)
+				}
+			}
+		case kindAction:
+			val = "[ " + clip(clean(c.value), valBudget) + " ]"
 		}
-		if c.label == "Database path" && c.value == "" {
-			v = "Default"
-		}
-		if c.step != nil || a.tab == livePage {
-			v = "‹ " + clip(v, w-labelWidth-6) + " ›"
-		}
-		row := pad(c.label, labelWidth) + v
-		if i == index {
-			lines = append(lines, accent.Bold(true).Render("▸ "+row))
+		if selected {
+			if editing {
+				lines = append(lines, accent.Bold(true).Render("▸ "+pad(label, labelWidth))+val)
+			} else {
+				lines = append(lines, accent.Bold(true).Render("▸ "+pad(label, labelWidth)+val))
+			}
 		} else {
-			lines = append(lines, "  "+row)
+			prefix := "  "
+			if c.indent != "" {
+				lines = append(lines, prefix+dim.Render(c.indent)+pad(c.label, max(0, labelWidth-lipgloss.Width(c.indent)))+val)
+			} else {
+				lines = append(lines, prefix+pad(label, labelWidth)+val)
+			}
 		}
 	}
 	if h-len(lines) >= 2 {
@@ -238,26 +417,83 @@ func (a *launcher) formLines(w, h int) []string {
 
 func (a *launcher) detail() []string {
 	switch a.tab {
-	case livePage:
-		d := a.live.devices[a.live.index]
-		lines := []string{a.live.description()}
-		if a.live.selected != fInterface {
-			lines = append(lines, clean(d.name+" · "+d.detail))
+	case livePage, recordPage:
+		rows := a.form()
+		i := min(a.fields[a.tab], max(0, len(rows)-1))
+		label := ""
+		if len(rows) > 0 {
+			label = rows[i].label
 		}
-		if d.mac != "" {
-			lines = append(lines, dim.Render("MAC  "+d.mac))
+		iface := a.activeInterface()
+		mitmOn := (a.tab == livePage && a.live.settings.MITM) || (a.tab == recordPage && a.rec.mitm)
+		var lines []string
+		switch label {
+		case "Network interface":
+			idx := a.live.index
+			if a.tab == recordPage {
+				idx = a.rec.iface
+			}
+			if idx >= 0 && idx < len(a.live.devices) {
+				d := a.live.devices[idx]
+				lines = append(lines, fmt.Sprintf("%d/%d · %s", idx+1, len(a.live.devices), clean(d.detail)))
+				if d.mac != "" {
+					lines = append(lines, dim.Render("MAC  "+d.mac))
+				}
+			}
+		case "Mode":
+			lines = append(lines, "Passive only observes. MITM redirects a target host through this machine.")
+		case "Discover devices":
+			if len(a.mitm.hosts(iface)) > 0 {
+				lines = append(lines, "Press Enter to pick from cached devices, or r inside the list to rescan.")
+			} else {
+				lines = append(lines, fmt.Sprintf("ARP-scan %s to discover hosts and pick a target.", clean(iface)))
+			}
+		case "Target IP":
+			lines = append(lines, "IPv4 host to intercept. Press Enter to type, or use Discover devices above.")
+		case "Gateway IP":
+			if a.mitm.gatewayAuto && a.live.settings.Gateway != "" {
+				lines = append(lines, "Auto-detected from routing table. Press Enter to override.")
+			} else {
+				lines = append(lines, "Router IPv4 address. Must differ from Target IP.")
+			}
+		case "Dashboard refresh":
+			lines = append(lines, "Display only. Rate windows stay fixed.")
+		case "Save session history":
+			lines = append(lines, "Store one-second aggregates and incidents in SQLite.")
+		case "Report on exit":
+			lines = append(lines, "Save a session report when Live Monitor exits.")
+		case "Remember settings":
+			lines = append(lines, "Save these preferences for the next launch.")
+		default:
+			if a.tab == recordPage {
+				d, err := a.rec.length()
+				expected := "Until manually stopped"
+				if err != nil {
+					expected = err.Error()
+				} else if d > 0 {
+					expected = fmt.Sprintf("%d expected samples", 1+(d-1)/time.Second)
+				}
+				mode := "Passive"
+				if mitmOn {
+					mode = "MITM"
+					if a.live.settings.Target != "" {
+						mode += " · " + clean(a.live.settings.Target)
+					}
+				}
+				db, _ := a.database()
+				lines = append(lines, expected+" · 1 s resolution · "+mode, fmt.Sprintf("Retention: %d days", a.live.settings.Storage.RetentionDays), dim.Render(clean(db)))
+			} else {
+				d := a.live.devices[a.live.index]
+				lines = append(lines, clean(d.name+" · "+d.detail))
+				if d.mac != "" {
+					lines = append(lines, dim.Render("MAC  "+d.mac))
+				}
+			}
+		}
+		if mitmOn && !isRoot() {
+			lines = append(lines, warning.Render("⚠ MITM requires root (sudo) — run with sudo to scan or intercept."))
 		}
 		return lines
-	case recordPage:
-		d, err := a.rec.length()
-		expected := "Until manually stopped"
-		if err != nil {
-			expected = err.Error()
-		} else if d > 0 {
-			expected = fmt.Sprintf("%d expected samples", 1+(d-1)/time.Second)
-		}
-		db, _ := a.database()
-		return []string{expected + " · 1 s resolution", fmt.Sprintf("Retention: %d days", a.live.settings.Storage.RetentionDays), dim.Render(clean(db))}
 	case exportPage:
 		desc := map[string]string{"html": "Charts, traffic, health and incidents", "csv": "One row per recorded interval", "json": "Session summary, samples and alerts"}
 		return []string{strings.ToUpper(a.export.format) + " · " + desc[a.export.format], "Leave Filename blank for a unique file.", "Existing files are never overwritten."}
@@ -285,11 +521,11 @@ func (a *launcher) helpLines() []string {
 		return []string{"Tab / Shift+Tab · change review section", "← → · pan    + / - · zoom", "↑ ↓ · scroll    e · export", "Esc · back"}
 	}
 	lines := [][]string{
-		{"Enter · start with the displayed options", "Ctrl+S · save live preferences", "q on dashboard · finish monitoring"},
-		{"Choose Custom to enter a duration (e.g. 45s).", "e · edit    Enter · start from a selector", "d · dashboard    s · stop and save"},
-		{"Enter · review    e · export    d · delete", "/ · search ID or interface   Esc · clear", "← → · period   s · sort   r · refresh", "PgUp / PgDown · page   ! · incomplete"},
-		{"← → · choose session or format", "e · edit directory or filename", "Enter on Session or Format · export", "r · refresh sessions"},
-		{"← → · category or value   ↑ ↓ · field", "e · edit number/path   Ctrl+S · save", "Esc · return to category"},
+		{"← → · change selector   Enter on [ ] · edit or scan", "Enter on ▶ Start Live Monitor · begin capture", "Ctrl+S · save preferences   q on dashboard · finish"},
+		{"← → · change selector   Enter on [ ] · edit or scan", "Enter on ● Start Recording · begin recording", "d · dashboard   s · stop and save"},
+		{"Enter · review    e · export    d · delete", "/ · search ID, interface or target   Esc · clear", "← → · period   s · sort   r · refresh", "PgUp / PgDown · page   ! · incomplete"},
+		{"← → · choose session or format", "Enter on [ ] · edit directory or filename", "Enter on ▶ Export Report · write file", "r · refresh sessions"},
+		{"← → · category or value   ↑ ↓ · field", "e / Enter on [ ] · edit   Ctrl+S · save", "Esc · return to category"},
 	}[a.tab]
 	return append(lines, "Tab / Shift+Tab or 1–5 · switch views", "q · quit")
 }

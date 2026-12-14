@@ -175,6 +175,22 @@ func TestMITMTargetChartTitle(t *testing.T) {
 	if !strings.Contains(v, "Target traffic") || strings.Contains(v, "Local traffic") {
 		t.Fatalf("MITM view should show Target traffic:\n%s", v)
 	}
+	if !strings.Contains(v, "MITM 192.168.100.240") || !strings.Contains(v, "online") {
+		t.Fatalf("MITM header missing target and online state:\n%s", v)
+	}
+	mitm.targetSuspect = true
+	if !strings.Contains(mitm.View(), "quiet") {
+		t.Fatalf("MITM header missing quiet state:\n%s", mitm.View())
+	}
+	mitm.targetOnline = false
+	if !strings.Contains(mitm.View(), "OFFLINE") {
+		t.Fatalf("MITM header missing OFFLINE state:\n%s", mitm.View())
+	}
+	mitm.width, mitm.height = 48, 15
+	compact := mitm.View()
+	if lipgloss.Width(compact) > 48 || !strings.Contains(compact, "OFFLINE") {
+		t.Fatalf("compact MITM header overflowed or lost OFFLINE:\n%s", compact)
+	}
 }
 
 func TestRowCountAndCleanFastPath(t *testing.T) {

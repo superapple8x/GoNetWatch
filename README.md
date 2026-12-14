@@ -23,7 +23,7 @@ to inspect a bandwidth spike, check for recording gaps, or export the data.
 | Share a report or analyze the samples | `./gonetwatch` → **4** → choose HTML, JSON or CSV |
 | Monitor a server without a terminal | `./gonetwatch monitor -i eth0 --headless` |
 
-Passive sessions save history by default. SQLite stores aggregate counters
+Sessions save history by default (both Passive and MITM). SQLite stores aggregate counters
 and incident details, including source addresses, for seven days by default.
 Raw frames and domain logs stay out of the database. Use `--no-history`
 for a one-off live session without persistence.
@@ -74,15 +74,17 @@ Run without arguments to open **Live Monitor**:
 ./gonetwatch
 ```
 
-Saved preferences prefill the form. Press **Enter** to start, or **Tab** to
-switch straight to Record. **Shift+Tab** goes back. The startup screen opens
-on every no-argument launch, even with saved settings.
+Saved preferences prefill the form. Use `↑`/`↓` to select rows, `←`/`→` to
+change selectors (`‹ … ›`), `Enter` or `e` to edit text fields (`[ … ]`) in
+place, and `Enter` on **`▶ Start Live Monitor`** or **`● Start Recording`** to
+begin. Press **Tab** to switch views and **Shift+Tab** to go back. The startup
+screen opens on every no-argument launch, even with saved settings.
 
 | Shortcut | Tab | What to do |
 |---|---|---|
 | `1` | Live Monitor | Choose an interface, refresh rate, history and report preferences. `q` in the dashboard ends capture and returns here. |
-| `2` | Record | Set a duration or choose **Until stopped**. Optionally export on finish. `d` opens the dashboard, `q` or `Esc` returns to recording progress, and `s` stops and saves. |
-| `3` | History | `←`/`→` change period, `s` sorts, `/` searches by interface or session ID, `r` refreshes, `Enter` reviews, `e` exports and `d` asks to delete. |
+| `2` | Record | Choose Passive or MITM mode, set a duration or choose **Until stopped**, and optionally export on finish. `d` opens the dashboard, `q` or `Esc` returns to recording progress, and `s` stops and saves. |
+| `3` | History | `←`/`→` change period, `s` sorts, `/` searches by interface, target or session ID, `r` refreshes, `Enter` reviews, `e` exports and `d` asks to delete. |
 | `4` | Export | Choose a saved session and HTML, JSON or CSV. Leave the filename blank for a unique name. |
 | `5` | Settings | Change categories with `←`/`→`, select a field with `↓` and save with `Ctrl+S`. |
 
@@ -135,7 +137,8 @@ Manage saved preferences:
 
 `-i` on its own is always passive, even when MITM was saved. It skips the
 saved interface, mode and UI choices but reads shared storage, alert and
-reporting settings. `monitor` and `--headless` support passive capture only.
+reporting settings. `monitor` and `--headless` run passively by default, or in
+MITM mode when both `-target` and `-gateway` are provided.
 
 ## Setup and configuration
 
@@ -145,10 +148,10 @@ The Live Monitor tab covers:
 |---|---|
 | Network interface | Any interface, including a real adapter or `any` for passive capture |
 | Mode | Passive or MITM |
-| MITM target / gateway | Validated IPv4 addresses; required only for MITM |
-| Scan for devices | ARP-scan the local subnet and pick a target from the results |
+| MITM target / gateway | Validated IPv4 addresses; gateway auto-detected from `/proc/net/route` when available |
+| Discover devices | ARP-scan the local subnet and pick a target; cached per interface across Live Monitor and Record |
 | Dashboard refresh | 250 ms, 500 ms, 1 s or 2 s (display only) |
-| Save session history | Store passive session aggregates in SQLite, independently of reports |
+| Save session history | Store session aggregates in SQLite, independently of reports |
 | Report on exit | Ask, Always or Never |
 | Remember settings | Save for the next launch, or apply to this session only |
 
@@ -408,7 +411,7 @@ context before acting.
 | `-i <iface>` | Capture interface; bypasses guided setup |
 | `--db <path>` | Use a specific SQLite history database |
 | `--no-history` | Disable persistent history for this run |
-| `--headless` | Passive monitoring without prompts or dashboard |
+| `--headless` | Monitoring without prompts or dashboard (passive, or MITM with `-target` and `-gateway`) |
 | `--duration <duration>` | Stop headless capture after e.g. `15m` or `2h` |
 | `--format <format>` | `html`, `json` or `csv` |
 | `--output <path>` | Request an export at shutdown |

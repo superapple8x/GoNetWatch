@@ -9,8 +9,12 @@ import (
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"gonetwatch/internal/discovery"
 	"gonetwatch/internal/storage"
 )
+
+// isRoot is a hook so tests can verify root/non-root MITM hints deterministically.
+var isRoot = func() bool { return os.Geteuid() == 0 }
 
 const (
 	livePage = iota
@@ -30,6 +34,7 @@ type launcher struct {
 	prefs                   Settings
 	category                int
 	fields                  [5]int
+	mitm                    mitmState
 	rec                     recordForm
 	export                  exportForm
 	history                 browser
@@ -48,12 +53,20 @@ func newLauncher(devices []device, s Settings) *launcher {
 	}
 	live := newSetup(devices, s)
 	live.tabbed = true
-	a := &launcher{live: live, prefs: live.settings}
+	a := &launcher{
+		live:  live,
+		prefs: live.settings,
+		mitm:  mitmState{hostsByIface: make(map[string][]discovery.Host)},
+	}
 	a.rec.iface = live.index
+	a.rec.mitm = s.MITM
 	a.rec.duration = 3
 	a.rec.custom = "30m"
 	a.rec.format, a.export.format = s.Reporting.Format, s.Reporting.Format
 	a.rec.dir, a.export.dir = s.Reporting.Directory, s.Reporting.Directory
+	if s.MITM {
+		a.autoFillGateway(live.settings.Interface)
+	}
 	return a
 }
 
@@ -175,6 +188,10 @@ func (a *launcher) switchTab(tab int) tea.Cmd {
 	a.listRequest++
 	a.loadingList = false
 	a.busy = ""
+	a.editor = nil
+	a.mitm.cancelScan()
+	a.mitm.picker = false
+	a.mitm.pickerFiltering = false
 	a.tab = (tab + 5) % 5
 	a.help = false
 	a.message("", nil)
@@ -189,13 +206,13 @@ func (a *launcher) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		a.width, a.height = m.Width, m.Height
 		a.live.width, a.live.height = m.Width, m.Height
-		if a.live.picker {
-			a.live.clampPicker()
+		if a.mitm.picker {
+			a.mitm.clampPicker(m.Height)
 		}
 	case result:
 		return a, a.finish(m)
 	case scanDoneMsg:
-		return a, a.updateLive(m)
+		return a, a.finishScan(m)
 	case tea.KeyMsg:
 		return a, a.key(m)
 	}
@@ -205,7 +222,7 @@ func (a *launcher) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 func (a *launcher) key(msg tea.KeyMsg) tea.Cmd {
 	k := msg.String()
 	if k == "ctrl+c" {
-		a.live.cancelScan()
+		a.mitm.cancelScan()
 		return tea.Quit
 	}
 	if a.busy != "" {
@@ -225,12 +242,8 @@ func (a *launcher) key(msg tea.KeyMsg) tea.Cmd {
 		a.help = false
 		return nil
 	}
-	if a.live.picker || a.live.scanning {
-		if k == "esc" && a.live.picker {
-			a.live.picker = false
-			return nil
-		}
-		return a.updateLive(msg)
+	if a.mitm.picker || a.mitm.scanning {
+		return a.pickerKey(msg)
 	}
 	if a.history.confirm != 0 {
 		return a.confirmDelete(k)
@@ -259,46 +272,18 @@ func (a *launcher) key(msg tea.KeyMsg) tea.Cmd {
 		case "shift+tab":
 			return a.switchTab(a.tab - 1)
 		case "1", "2", "3", "4", "5":
-			if a.tab != livePage || (a.live.selected != fTarget && a.live.selected != fGateway) {
-				return a.switchTab(int(k[0] - '1'))
-			}
+			return a.switchTab(int(k[0] - '1'))
 		}
 	}
 	if k == "ctrl+s" && (a.tab == settingsPage || a.tab == livePage) {
 		return a.savePreferences(a.tab == livePage)
 	}
 	switch a.tab {
-	case livePage:
-		if k == "esc" {
-			return nil
-		}
-		return a.updateLive(msg)
 	case historyPage:
 		return a.historyKey(k)
 	default:
 		return a.formKey(k)
 	}
-}
-
-func (a *launcher) updateLive(msg tea.Msg) tea.Cmd {
-	m, cmd := a.live.Update(msg)
-	a.live = m.(setupModel)
-	if !a.live.start {
-		return cmd
-	}
-	a.live.start = false
-	if err := a.live.settings.Options.Validate(); err != nil {
-		a.message("", err)
-		return nil
-	}
-	if a.live.remember {
-		a.savePreferences(true)
-		if a.failed {
-			return nil
-		}
-	}
-	a.launch = true
-	return tea.Quit
 }
 
 func (a *launcher) savePreferences(fromLive bool) tea.Cmd {
@@ -352,6 +337,8 @@ func cycle(i, step, n int) int { return (i + step + n) % n }
 type editor struct {
 	label, value string
 	apply        func(string) error
+	inline       bool
+	ip           bool
 }
 
 func (a *launcher) editKey(msg tea.KeyMsg) tea.Cmd {
@@ -365,8 +352,8 @@ func (a *launcher) editKey(msg tea.KeyMsg) tea.Cmd {
 			a.message("", err)
 		} else {
 			a.editor = nil
-			if a.tab == recordPage || a.tab == exportPage {
-				a.fields[a.tab] = 0
+			if (a.tab == livePage || a.tab == recordPage) && e.label == "Target IP" && a.live.settings.Gateway == "" {
+				a.fields[a.tab] = 4 // Gateway IP
 			}
 		}
 	case "ctrl+u":

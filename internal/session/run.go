@@ -33,6 +33,10 @@ type Monitor struct {
 	// local IP and reported to ObserveTargetIPv6 so the gateway can be poisoned.
 	TargetMAC         string
 	ObserveTargetIPv6 func(ip string)
+
+	// OnStart runs after capture state and session context are created,
+	// before packet capture and Display begin (e.g. target liveness supervisor).
+	OnStart func(context.Context, *analysis.TrafficStats)
 }
 
 func localIPs(target string) []string {
@@ -90,7 +94,7 @@ func Run(parent context.Context, m Monitor) (*storage.Snapshot, error) {
 	stats := analysis.NewWithConfig(m.Options.Detector())
 	stats.SetLocalIPs(localIPs(m.Target))
 	stats.EnableHistory()
-	r := recorder{store: store, stats: stats, meta: storage.Summary{Interface: m.Interface, Start: stats.GetStartTime().UTC(), Options: m.Options}}
+	r := recorder{store: store, stats: stats, meta: storage.Summary{Interface: m.Interface, Target: m.Target, Start: stats.GetStartTime().UTC(), Options: m.Options}}
 	if store != nil {
 		if err = store.Start(&r.meta); err != nil {
 			stats.Close()
@@ -108,7 +112,14 @@ func Run(parent context.Context, m Monitor) (*storage.Snapshot, error) {
 		defer stop()
 	}
 	if m.Display == nil {
-		slog.Info("monitor started", "interface", m.Interface, "session", r.meta.ID)
+		if m.Target != "" {
+			slog.Info("monitor started", "interface", m.Interface, "target", m.Target, "session", r.meta.ID)
+		} else {
+			slog.Info("monitor started", "interface", m.Interface, "session", r.meta.ID)
+		}
+	}
+	if m.OnStart != nil {
+		m.OnStart(ctx, stats)
 	}
 	type outcome struct {
 		end    time.Time

@@ -21,6 +21,7 @@ import (
 type Summary struct {
 	ID                                int64
 	Interface, Status                 string
+	Target                            string `json:",omitempty"`
 	Start, End                        time.Time
 	Bytes, Packets                    int64
 	ParseErrors, AnalysisDrops        uint64
@@ -38,18 +39,19 @@ type Snapshot struct {
 	Talkers   []analysis.IPStat      `json:",omitempty"`
 	Ports     []analysis.PortStat    `json:",omitempty"`
 	Domains   []analysis.DomainEntry `json:",omitempty"`
-	Target    string                 `json:",omitempty"`
 }
 
 type Store struct {
-	db     *sql.DB
-	lock   *os.File
-	writer bool
+	db      *sql.DB
+	lock    *os.File
+	writer  bool
+	version int
 }
 
 const schema = `
 CREATE TABLE sessions(
  id INTEGER PRIMARY KEY AUTOINCREMENT, interface TEXT NOT NULL,
+ target TEXT NOT NULL DEFAULT '',
  start_ns INTEGER NOT NULL, end_ns INTEGER NOT NULL, status TEXT NOT NULL,
  bytes INTEGER NOT NULL DEFAULT 0, packets INTEGER NOT NULL DEFAULT 0,
  parse_errors INTEGER NOT NULL DEFAULT 0, analysis_drops INTEGER NOT NULL DEFAULT 0,
@@ -68,7 +70,7 @@ CREATE TABLE incidents(
  sequence INTEGER, event TEXT NOT NULL, PRIMARY KEY(session_id,sequence)
 ) WITHOUT ROWID;
 PRAGMA application_id=0x474e5731;
-PRAGMA user_version=1;`
+PRAGMA user_version=2;`
 
 func Open(path string, write bool) (*Store, error) {
 	p, err := filepath.Abs(path)
@@ -119,9 +121,9 @@ func Open(path string, write bool) (*Store, error) {
 		if _, err = s.db.Exec("BEGIN;" + schema + "COMMIT;"); err != nil {
 			return nil, err
 		}
-		version = 1
+		version = 2
 	}
-	if version != 1 {
+	if version != 1 && version != 2 {
 		return nil, fmt.Errorf("unsupported history schema %d", version)
 	}
 	var appID int
@@ -131,6 +133,13 @@ func Open(path string, write bool) (*Store, error) {
 	if appID != 0x474e5731 {
 		return nil, errors.New("not a GoNetWatch history database")
 	}
+	if write && version == 1 {
+		if _, err = s.db.Exec("BEGIN; ALTER TABLE sessions ADD COLUMN target TEXT NOT NULL DEFAULT ''; PRAGMA user_version=2; COMMIT;"); err != nil {
+			return nil, err
+		}
+		version = 2
+	}
+	s.version = version
 	if write {
 		_, err = s.db.Exec(`PRAGMA journal_mode=WAL;
 			UPDATE sessions SET status='interrupted',incomplete=1 WHERE status='running'`)
@@ -175,7 +184,7 @@ func (s *Store) Start(m *Summary) error {
 	}
 	m.Status = "running"
 	m.End = m.Start
-	r, err := s.db.Exec(`INSERT INTO sessions(interface,start_ns,end_ns,status,options) VALUES(?,?,?,?,?)`, m.Interface, m.Start.UnixNano(), m.End.UnixNano(), m.Status, string(opts))
+	r, err := s.db.Exec(`INSERT INTO sessions(interface,target,start_ns,end_ns,status,options) VALUES(?,?,?,?,?,?)`, m.Interface, m.Target, m.Start.UnixNano(), m.End.UnixNano(), m.Status, string(opts))
 	if err != nil {
 		return err
 	}
@@ -232,7 +241,11 @@ func (s *Store) summaries(tx *sql.Tx, id int64, since time.Time) ([]Summary, err
 			return nil, err
 		}
 	}
-	rows, err := tx.Query(`SELECT id,interface,start_ns,end_ns,status,bytes,packets,parse_errors,analysis_drops,
+	targetCol := "target"
+	if s.version < 2 {
+		targetCol = "''"
+	}
+	rows, err := tx.Query(`SELECT id,interface,`+targetCol+`,start_ns,end_ns,status,bytes,packets,parse_errors,analysis_drops,
 		unplaced,missing,incomplete,protocols,options,
 		(SELECT count(*) FROM incidents WHERE session_id=sessions.id)
 		FROM sessions WHERE (?=0 OR id=?) AND end_ns>=? ORDER BY id DESC`, id, id, since.UnixNano())
@@ -245,7 +258,7 @@ func (s *Store) summaries(tx *sql.Tx, id int64, since time.Time) ([]Summary, err
 		var m Summary
 		var start, end int64
 		var protocols, opts string
-		if err = rows.Scan(&m.ID, &m.Interface, &start, &end, &m.Status, &m.Bytes, &m.Packets, &m.ParseErrors, &m.AnalysisDrops, &m.UnplacedPackets, &m.MissingIntervals, &m.Incomplete, &protocols, &opts, &m.AlertCount); err != nil {
+		if err = rows.Scan(&m.ID, &m.Interface, &m.Target, &start, &end, &m.Status, &m.Bytes, &m.Packets, &m.ParseErrors, &m.AnalysisDrops, &m.UnplacedPackets, &m.MissingIntervals, &m.Incomplete, &protocols, &opts, &m.AlertCount); err != nil {
 			return nil, err
 		}
 		m.Start, m.End = time.Unix(0, start).UTC(), time.Unix(0, end).UTC()

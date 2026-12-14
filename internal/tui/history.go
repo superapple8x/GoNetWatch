@@ -37,11 +37,17 @@ func (b *browser) filter() {
 		since = now.Add(-7 * 24 * time.Hour)
 	}
 	b.visible = b.visible[:0]
+	q := strings.ToLower(b.query)
 	for _, s := range b.all {
 		if s.End.Before(since) {
 			continue
 		}
-		if b.query != "" && !strings.Contains(strings.ToLower(s.Interface), strings.ToLower(b.query)) && strconv.FormatInt(s.ID, 10) != strings.TrimPrefix(b.query, "#") {
+		if b.query != "" &&
+			!strings.Contains(strings.ToLower(s.Interface), q) &&
+			!strings.Contains(strings.ToLower(s.Target), q) &&
+			!(q == "mitm" && s.Target != "") &&
+			!(q == "passive" && s.Target == "") &&
+			strconv.FormatInt(s.ID, 10) != strings.TrimPrefix(b.query, "#") {
 			continue
 		}
 		b.visible = append(b.visible, s)
@@ -73,7 +79,7 @@ func (a *launcher) historyKey(k string) tea.Cmd {
 	case "r":
 		return a.refreshList()
 	case "/":
-		a.editor = &editor{"Search ID or interface", b.query, func(v string) error { b.query = v; b.filter(); return nil }}
+		a.editor = &editor{label: "Search ID, interface or target", value: b.query, apply: func(v string) error { b.query = v; b.filter(); return nil }}
 	case "esc":
 		b.query = ""
 		b.period = 0
@@ -193,7 +199,11 @@ func (a *launcher) historyLines(w, h int) []string {
 	}
 	lines = append(lines, dim.Render(header))
 	s := b.visible[b.index]
-	detail := []string{rule(w), fmt.Sprintf("#%d · %s · %s · %d packets · %d alerts", s.ID, s.Start.Local().Format("Jan 02 15:04"), clock(s.End.Sub(s.Start)), s.Packets, s.AlertCount),
+	mode := "Passive"
+	if s.Target != "" {
+		mode = "MITM " + clean(s.Target)
+	}
+	detail := []string{rule(w), fmt.Sprintf("#%d · %s · %s · %s · %d packets · %d alerts", s.ID, mode, s.Start.Local().Format("Jan 02 15:04"), clock(s.End.Sub(s.Start)), s.Packets, s.AlertCount),
 		fmt.Sprintf("Parse errors %d   Analysis drops %d   Missing intervals %d", s.ParseErrors, s.AnalysisDrops, s.MissingIntervals)}
 	if h < 8 {
 		detail = nil
@@ -317,7 +327,11 @@ func (r *reviewModel) details() []string {
 
 func (r *reviewModel) lines(w, h int) []string {
 	s := r.s
-	lines := []string{fmt.Sprintf("#%d  %s  %s  %s  %s", s.ID, clean(s.Interface), clock(s.End.Sub(s.Start)), humanBytes(s.Bytes), historyStatus(s.Summary))}
+	iface := clean(s.Interface)
+	if s.Target != "" {
+		iface += " · MITM " + clean(s.Target)
+	}
+	lines := []string{fmt.Sprintf("#%d  %s  %s  %s  %s", s.ID, iface, clock(s.End.Sub(s.Start)), humanBytes(s.Bytes), historyStatus(s.Summary))}
 	if r.page != 0 {
 		return append(lines, r.details()[r.offset:]...)
 	}

@@ -135,9 +135,9 @@ func GenerateSessionReportWithMeta(stats *analysis.TrafficStats, meta SessionMet
 	if end.Before(start) {
 		end, start = start, end
 	}
-	m := storage.Summary{Interface: meta.Interface, Start: start, End: end, Status: "complete", Bytes: stats.GetTotalDataTransferred(), Packets: stats.GetTotalPackets(), Protocols: stats.GetProtocolStats()}
+	m := storage.Summary{Interface: meta.Interface, Target: meta.MitmTarget, Start: start, End: end, Status: "complete", Bytes: stats.GetTotalDataTransferred(), Packets: stats.GetTotalPackets(), Protocols: stats.GetProtocolStats()}
 	m.ParseErrors, m.AnalysisDrops = stats.LossCounts()
-	return Save(storage.Snapshot{Summary: m, Target: meta.MitmTarget, Domains: stats.GetAllDomains(), Talkers: stats.GetTopTalkers(10), Ports: stats.GetTopPorts(10), Alerts: stats.GetAllAlerts()}, format, "reports", "")
+	return Save(storage.Snapshot{Summary: m, Domains: stats.GetAllDomains(), Talkers: stats.GetTopTalkers(10), Ports: stats.GetTopPorts(10), Alerts: stats.GetAllAlerts()}, format, "reports", "")
 }
 
 func renderHTML(w io.Writer, s storage.Snapshot) error {

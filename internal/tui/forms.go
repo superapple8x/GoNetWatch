@@ -1,8 +1,10 @@
 package tui
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -11,6 +13,7 @@ import (
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"gonetwatch/internal/discovery"
 	"gonetwatch/internal/reporting"
 	"gonetwatch/internal/storage"
 )
@@ -19,8 +22,140 @@ var formats = []string{"html", "json", "csv"}
 var durations = []string{"1m", "5m", "15m", "30m", "1h", "6h", "24h", "Custom", "Until stopped"}
 var categories = []string{"Monitoring", "Dashboard", "Storage", "Alerts", "Reporting", "About"}
 
+// mitmState holds discovery cache and picker state shared across Live Monitor
+// and Record Session so scanning once carries across both workflows.
+type mitmState struct {
+	gatewayAuto     bool
+	hostsByIface    map[string][]discovery.Host
+	scanning        bool
+	scanIface       string
+	scanCancel      context.CancelFunc
+	scanID          int
+	picker          bool
+	pickerIface     string
+	pickerFilter    string
+	pickerFiltering bool
+	pickerIndex     int
+	pickerOff       int
+	pickerNotice    string
+}
+
+func (m *mitmState) hosts(iface string) []discovery.Host {
+	if m.hostsByIface == nil {
+		return nil
+	}
+	return m.hostsByIface[iface]
+}
+
+func (m *mitmState) cancelScan() {
+	if m.scanCancel != nil {
+		m.scanCancel()
+		m.scanCancel = nil
+	}
+	m.scanID++
+	m.scanning = false
+}
+
+func (m *mitmState) filteredHosts() []discovery.Host {
+	all := m.hosts(m.pickerIface)
+	q := strings.ToLower(strings.TrimSpace(m.pickerFilter))
+	if q == "" {
+		return all
+	}
+	out := make([]discovery.Host, 0, len(all))
+	for _, h := range all {
+		if strings.Contains(strings.ToLower(h.IP.String()), q) ||
+			strings.Contains(strings.ToLower(h.MAC.String()), q) {
+			out = append(out, h)
+		}
+	}
+	return out
+}
+
+func (m *mitmState) pickerRows(height int) int {
+	n := len(m.filteredHosts())
+	rows := height - 8
+	if m.pickerFiltering || m.pickerFilter != "" {
+		rows--
+	}
+	if m.pickerNotice != "" {
+		rows--
+	}
+	if rows < 1 {
+		rows = 1
+	}
+	if rows > n {
+		rows = n
+	}
+	return rows
+}
+
+func (m *mitmState) clampPicker(height int) {
+	n := len(m.filteredHosts())
+	if n == 0 {
+		m.pickerIndex, m.pickerOff = 0, 0
+		return
+	}
+	m.pickerIndex = min(max(m.pickerIndex, 0), n-1)
+	rows := m.pickerRows(height)
+	if m.pickerIndex < m.pickerOff {
+		m.pickerOff = m.pickerIndex
+	}
+	if m.pickerIndex >= m.pickerOff+rows {
+		m.pickerOff = m.pickerIndex - rows + 1
+	}
+	maxOff := max(0, n-rows)
+	m.pickerOff = min(max(m.pickerOff, 0), maxOff)
+}
+
+func (m *mitmState) selectDefaultHost(preferred, gateway string, height int) {
+	list := m.filteredHosts()
+	m.pickerIndex, m.pickerOff = 0, 0
+	if len(list) == 0 {
+		return
+	}
+	if preferred != "" && preferred != gateway {
+		for i, h := range list {
+			if h.IP.String() == preferred {
+				m.pickerIndex = i
+				m.clampPicker(height)
+				return
+			}
+		}
+	}
+	// Default to the first selectable (non-gateway) host.
+	for i, h := range list {
+		if h.IP.String() != gateway {
+			m.pickerIndex = i
+			m.clampPicker(height)
+			return
+		}
+	}
+	m.clampPicker(height)
+}
+
+func (m *mitmState) movePicker(step int, gateway string, height int) {
+	list := m.filteredHosts()
+	n := len(list)
+	if n == 0 {
+		return
+	}
+	next := m.pickerIndex
+	for range n {
+		next = (next + step + n) % n
+		if list[next].IP.String() != gateway {
+			m.pickerIndex = next
+			m.clampPicker(height)
+			return
+		}
+	}
+	m.pickerIndex = (m.pickerIndex + step + n) % n
+	m.clampPicker(height)
+}
+
 type recordForm struct {
 	iface, duration     int
+	mitm                bool
 	custom, dir, format string
 	export              bool
 }
@@ -38,6 +173,30 @@ func (r recordForm) length() (time.Duration, error) {
 		return 0, errors.New("enter a positive duration, e.g. 1h30m")
 	}
 	return d, nil
+}
+
+func (r recordForm) settings(devices []device, base Settings) Settings {
+	s := base
+	s.Interface = ""
+	if r.iface >= 0 && r.iface < len(devices) {
+		s.Interface = devices[r.iface].name
+	}
+	s.MITM = r.mitm
+	if !r.mitm {
+		s.Target, s.Gateway = "", ""
+	}
+	s.Storage.Enabled = true
+	if r.export {
+		s.Reporting.Format, s.Reporting.Directory = r.format, r.dir
+	}
+	return s
+}
+
+func modeLabel(mitm bool) string {
+	if mitm {
+		return "MITM"
+	}
+	return "Passive"
 }
 
 type exportForm struct {
@@ -60,20 +219,35 @@ func (e *exportForm) selectID(list []storage.Summary, id int64) {
 	e.id = list[e.index].ID
 }
 
+type choiceKind int
+
+const (
+	kindSelect choiceKind = iota
+	kindInput
+	kindAction
+	kindSubmit
+)
+
 type choice struct {
-	label, value string
-	step         func(int)
-	apply        func(string) error
+	kind        choiceKind
+	label       string
+	value       string
+	placeholder string
+	tag         string
+	indent      string
+	step        func(int)
+	apply       func(string) error
+	action      func() tea.Cmd
 }
 
 func options[T comparable](label string, p *T, values []T) choice {
-	return choice{label: label, value: fmt.Sprint(*p), step: func(d int) { *p = values[cycle(slices.Index(values, *p), d, len(values))] }}
+	return choice{kind: kindSelect, label: label, value: fmt.Sprint(*p), step: func(d int) { *p = values[cycle(slices.Index(values, *p), d, len(values))] }}
 }
 func toggle(label string, p *bool) choice {
-	return choice{label: label, value: yesNo(*p), step: func(int) { *p = !*p }}
+	return choice{kind: kindSelect, label: label, value: yesNo(*p), step: func(int) { *p = !*p }}
 }
 func number(label string, p *int) choice {
-	return choice{label: label, value: strconv.Itoa(*p), step: func(d int) { *p = max(1, *p+d) }, apply: func(v string) error {
+	return choice{kind: kindSelect, label: label, value: strconv.Itoa(*p), step: func(d int) { *p = max(1, *p+d) }, apply: func(v string) error {
 		n, err := strconv.Atoi(v)
 		if err != nil || n < 1 {
 			return errors.New("enter a positive integer")
@@ -82,25 +256,150 @@ func number(label string, p *int) choice {
 		return nil
 	}}
 }
-func input(label string, p *string) choice {
-	return choice{label: label, value: *p, apply: func(v string) error { *p = v; return nil }}
+func input(label string, p *string, placeholder string) choice {
+	return choice{kind: kindInput, label: label, value: *p, placeholder: placeholder, apply: func(v string) error { *p = v; return nil }}
 }
+func ipInput(label, indent string, p *string, tag string, onSet func()) choice {
+	return choice{kind: kindInput, label: label, indent: indent, value: *p, placeholder: "Enter IPv4…", tag: tag, apply: func(v string) error {
+		if v != "" {
+			addr, err := netip.ParseAddr(v)
+			if err != nil || !addr.Is4() {
+				return errors.New("enter an IPv4 address")
+			}
+			v = addr.String()
+		}
+		*p = v
+		if onSet != nil {
+			onSet()
+		}
+		return nil
+	}}
+}
+
+func (a *launcher) activeInterface() string {
+	devices := a.live.devices
+	if a.tab == recordPage {
+		if a.rec.iface >= 0 && a.rec.iface < len(devices) {
+			return devices[a.rec.iface].name
+		}
+		return ""
+	}
+	return a.live.settings.Interface
+}
+
+func (a *launcher) autoFillGateway(iface string) {
+	if iface == "" || iface == "any" {
+		if a.mitm.gatewayAuto {
+			a.live.settings.Gateway = ""
+			a.mitm.gatewayAuto = false
+		}
+		return
+	}
+	if a.live.settings.Gateway != "" && !a.mitm.gatewayAuto {
+		return
+	}
+	if gw, err := findGateway(iface); err == nil && gw.IsValid() {
+		a.live.settings.Gateway = gw.String()
+		a.mitm.gatewayAuto = true
+	} else if a.mitm.gatewayAuto {
+		a.live.settings.Gateway = ""
+		a.mitm.gatewayAuto = false
+	}
+}
+
+func (a *launcher) mitmRows(iface string) []choice {
+	hosts := a.mitm.hosts(iface)
+	scanLabel := "Scan subnet…"
+	switch {
+	case a.mitm.scanning && a.mitm.scanIface == iface:
+		scanLabel = "Scanning…"
+	case len(hosts) > 0:
+		scanLabel = fmt.Sprintf("Pick from %d found…", len(hosts))
+	}
+	gwTag := ""
+	if a.mitm.gatewayAuto && a.live.settings.Gateway != "" {
+		gwTag = "auto"
+	}
+	return []choice{
+		{kind: kindAction, indent: "├─ ", label: "Discover devices", value: scanLabel, action: func() tea.Cmd { return a.openOrScan(iface) }},
+		ipInput("Target IP", "├─ ", &a.live.settings.Target, "", nil),
+		ipInput("Gateway IP", "└─ ", &a.live.settings.Gateway, gwTag, func() { a.mitm.gatewayAuto = false }),
+	}
+}
+
 func (a *launcher) form() []choice {
 	devices := a.live.devices
 	switch a.tab {
+	case livePage:
+		s := &a.live.settings
+		rows := []choice{
+			{kind: kindSelect, label: "Network interface", value: s.Interface, step: func(d int) {
+				if len(devices) == 0 {
+					return
+				}
+				a.live.index = cycle(a.live.index, d, len(devices))
+				s.Interface = devices[a.live.index].name
+				if s.MITM {
+					a.autoFillGateway(s.Interface)
+				}
+			}},
+			{kind: kindSelect, label: "Mode", value: modeLabel(s.MITM), step: func(int) {
+				s.MITM = !s.MITM
+				if s.MITM {
+					a.autoFillGateway(s.Interface)
+				}
+			}},
+		}
+		if s.MITM {
+			rows = append(rows, a.mitmRows(s.Interface)...)
+		}
+		rows = append(rows,
+			choice{kind: kindSelect, label: "Dashboard refresh", value: fmt.Sprintf("%d ms", s.RefreshMS), step: func(d int) {
+				s.RefreshMS = refreshOptions[cycle(slices.Index(refreshOptions, s.RefreshMS), d, len(refreshOptions))]
+			}},
+			toggle("Save session history", &s.Storage.Enabled),
+			options("Report on exit", &s.Report, reportOptions),
+			toggle("Remember settings", &a.live.remember),
+			choice{kind: kindSubmit, label: "▶ Start Live Monitor", action: a.startLive},
+		)
+		return rows
 	case recordPage:
 		r := &a.rec
-		rows := []choice{
-			{label: "Network interface", value: devices[r.iface].name, step: func(d int) { r.iface = cycle(r.iface, d, len(devices)) }},
-			{label: "Duration", value: durations[r.duration], step: func(d int) { r.duration = cycle(r.duration, d, len(durations)) }},
+		ifaceName := ""
+		if r.iface >= 0 && r.iface < len(devices) {
+			ifaceName = devices[r.iface].name
 		}
+		rows := []choice{
+			{kind: kindSelect, label: "Network interface", value: ifaceName, step: func(d int) {
+				if len(devices) == 0 {
+					return
+				}
+				r.iface = cycle(r.iface, d, len(devices))
+				if r.mitm {
+					a.autoFillGateway(devices[r.iface].name)
+				}
+			}},
+			{kind: kindSelect, label: "Mode", value: modeLabel(r.mitm), step: func(int) {
+				r.mitm = !r.mitm
+				if r.mitm {
+					a.autoFillGateway(ifaceName)
+				}
+			}},
+		}
+		if r.mitm {
+			rows = append(rows, a.mitmRows(ifaceName)...)
+		}
+		rows = append(rows,
+			choice{kind: kindSelect, label: "Duration", value: durations[r.duration], step: func(d int) { r.duration = cycle(r.duration, d, len(durations)) }},
+		)
 		if durations[r.duration] == "Custom" {
-			rows = append(rows, input("Custom duration", &r.custom))
+			rows = append(rows, input("Custom duration", &r.custom, "e.g. 30m"))
 		}
 		rows = append(rows, toggle("Export on finish", &r.export))
 		if r.export {
-			rows = append(rows, options("Export format", &r.format, formats), input("Output directory", &r.dir))
+			rows = append(rows, options("Export format", &r.format, formats), input("Output directory", &r.dir, "reports"))
 		}
+		rows = append(rows, choice{kind: kindSubmit, label: "● Start Recording", action: a.startRecording})
 		return rows
 	case exportPage:
 		e := &a.export
@@ -109,13 +408,20 @@ func (a *launcher) form() []choice {
 			return nil
 		}
 		s := list[e.index]
+		label := fmt.Sprintf("#%d · %s · %s", s.ID, s.Interface, s.Start.Local().Format("Jan 02 15:04"))
+		if s.Target != "" {
+			label = fmt.Sprintf("#%d · %s · MITM %s · %s", s.ID, s.Interface, s.Target, s.Start.Local().Format("Jan 02 15:04"))
+		}
 		return []choice{
-			{label: "Session", value: fmt.Sprintf("#%d · %s · %s", s.ID, s.Interface, s.Start.Local().Format("Jan 02 15:04")), step: func(d int) { e.index = cycle(e.index, d, len(list)); e.id = list[e.index].ID }},
-			options("Format", &e.format, formats), input("Output directory", &e.dir), input("Filename", &e.name),
+			{kind: kindSelect, label: "Session", value: label, step: func(d int) { e.index = cycle(e.index, d, len(list)); e.id = list[e.index].ID }},
+			options("Format", &e.format, formats),
+			input("Output directory", &e.dir, "reports"),
+			input("Filename", &e.name, "Auto · unique name"),
+			{kind: kindSubmit, label: "▶ Export Report", action: a.startExport},
 		}
 	default:
 		p := &a.prefs
-		rows := []choice{{label: "Category", value: categories[a.category], step: func(d int) { a.category = cycle(a.category, d, len(categories)) }}}
+		rows := []choice{{kind: kindSelect, label: "Category", value: categories[a.category], step: func(d int) { a.category = cycle(a.category, d, len(categories)) }}}
 		switch a.category {
 		case 0:
 			names := make([]string, len(devices))
@@ -126,11 +432,14 @@ func (a *launcher) form() []choice {
 		case 1:
 			rows = append(rows, options("Refresh (ms)", &p.RefreshMS, refreshOptions), toggle("Raw graph by default", &p.RawGraph))
 		case 2:
-			rows = append(rows, input("Database path", &p.Storage.Path), number("Retention (days)", &p.Storage.RetentionDays), number("Flush interval (s)", &p.Storage.FlushSeconds))
+			rows = append(rows, input("Database path", &p.Storage.Path, "Default"), number("Retention (days)", &p.Storage.RetentionDays), number("Flush interval (s)", &p.Storage.FlushSeconds))
 		case 3:
 			rows = append(rows, toggle("Adaptive baseline", &p.Alerts.Adaptive), number("Source limit (pps)", &p.Alerts.Source), number("Broadcasts per sec", &p.Alerts.Broadcast), number("Baseline (s)", &p.Alerts.Baseline), number("Cooldown (s)", &p.Alerts.Cooldown))
 		case 4:
-			rows = append(rows, options("Report on exit", &p.Report, reportOptions), options("Default format", &p.Reporting.Format, formats), input("Output directory", &p.Reporting.Directory))
+			rows = append(rows, options("Report on exit", &p.Report, reportOptions), options("Default format", &p.Reporting.Format, formats), input("Output directory", &p.Reporting.Directory, "reports"))
+		}
+		if a.category != 5 {
+			rows = append(rows, choice{kind: kindSubmit, label: "✓ Save Preferences", action: func() tea.Cmd { return a.savePreferences(false) }})
 		}
 		return rows
 	}
@@ -154,7 +463,7 @@ func (a *launcher) formKey(k string) tea.Cmd {
 			step = -1
 		}
 		*i = cycle(*i, step, len(rows))
-	case "left", "right", " ":
+	case "left", "right":
 		if c.step != nil {
 			d := 1
 			if k == "left" {
@@ -162,30 +471,54 @@ func (a *launcher) formKey(k string) tea.Cmd {
 			}
 			c.step(d)
 		}
-	case "e", "enter":
-		if c.apply != nil && (k == "e" || c.step == nil) {
-			a.editor = &editor{c.label, c.value, c.apply}
-			return nil
+	case " ":
+		if c.step != nil {
+			c.step(1)
+		} else if c.action != nil {
+			return c.action()
 		}
-		if k != "enter" {
-			return nil
+	case "e":
+		if c.apply != nil {
+			a.editor = &editor{label: c.label, value: c.value, apply: c.apply, inline: true, ip: c.placeholder == "Enter IPv4…"}
 		}
-		switch a.tab {
-		case settingsPage:
-			if *i == 0 && len(rows) > 1 {
-				*i = 1
-				return nil
+	case "enter":
+		switch c.kind {
+		case kindInput:
+			if c.apply != nil {
+				a.editor = &editor{label: c.label, value: c.value, apply: c.apply, inline: true, ip: c.placeholder == "Enter IPv4…"}
 			}
-			return a.savePreferences(false)
-		case recordPage:
-			return a.startRecording()
-		case exportPage:
-			return a.startExport()
+		case kindAction, kindSubmit:
+			if c.action != nil {
+				return c.action()
+			}
+		case kindSelect:
+			if *i < len(rows)-1 {
+				*i++
+			}
 		}
 	case "esc":
 		*i = 0
 	}
 	return nil
+}
+
+func (a *launcher) startLive() tea.Cmd {
+	if err := a.live.settings.Options.Validate(); err != nil {
+		a.message("", err)
+		return nil
+	}
+	if err := a.live.settings.validate(); err != nil {
+		a.message("", err)
+		return nil
+	}
+	if a.live.remember {
+		a.savePreferences(true)
+		if a.failed {
+			return nil
+		}
+	}
+	a.launch = true
+	return tea.Quit
 }
 
 func (a *launcher) startExport() tea.Cmd {
@@ -231,4 +564,205 @@ func (a *launcher) startExport() tea.Cmd {
 		saved, err := reporting.Save(s, e.format, e.dir, out)
 		return result{saved: saved, err: err}
 	}
+}
+
+func (a *launcher) openOrScan(iface string) tea.Cmd {
+	if len(a.mitm.hosts(iface)) > 0 {
+		a.mitm.picker = true
+		a.mitm.pickerIface = iface
+		a.mitm.pickerFilter = ""
+		a.mitm.pickerFiltering = false
+		a.mitm.pickerNotice = ""
+		a.mitm.selectDefaultHost(a.live.settings.Target, a.live.settings.Gateway, a.height)
+		return nil
+	}
+	return a.startScan(iface, false)
+}
+
+func (a *launcher) startScan(iface string, keepPicker bool) tea.Cmd {
+	if a.width < 38 || a.height < 12 {
+		msg := "Enlarge the terminal to 38×12 before scanning."
+		if keepPicker {
+			a.mitm.pickerNotice = msg
+		} else {
+			a.message("", errors.New(msg))
+		}
+		return nil
+	}
+	if iface == "" || iface == "any" {
+		msg := "Choose a real interface before scanning."
+		if keepPicker {
+			a.mitm.pickerNotice = msg
+		} else {
+			a.message("", errors.New(msg))
+		}
+		return nil
+	}
+	if a.mitm.scanCancel != nil {
+		a.mitm.scanCancel()
+	}
+	a.mitm.scanID++
+	id := a.mitm.scanID
+	ctx, cancel := context.WithTimeout(context.Background(), scanTimeout)
+	a.mitm.scanCancel = cancel
+	a.mitm.scanning = true
+	a.mitm.scanIface = iface
+	a.mitm.picker = keepPicker
+	a.mitm.pickerNotice = ""
+	a.message("", nil)
+	var cfg *discovery.ScanConfig
+	if existing := a.mitm.hosts(iface); len(existing) > 0 {
+		cfg = &discovery.ScanConfig{KnownHosts: slices.Clone(existing)}
+	}
+	return func() tea.Msg {
+		defer cancel()
+		var gateway string
+		if gw, err := findGateway(iface); err == nil && gw.IsValid() {
+			gateway = gw.String()
+		}
+		hosts, err := scanNetwork(ctx, iface, cfg)
+		return scanDoneMsg{id: id, record: true, hosts: hosts, gateway: gateway, err: err}
+	}
+}
+
+func (a *launcher) finishScan(msg scanDoneMsg) tea.Cmd {
+	if msg.id != a.mitm.scanID {
+		return nil
+	}
+	iface := a.mitm.scanIface
+	a.mitm.scanning = false
+	a.mitm.scanCancel = nil
+	if msg.gateway != "" && (a.live.settings.Gateway == "" || a.mitm.gatewayAuto) {
+		a.live.settings.Gateway = msg.gateway
+		a.mitm.gatewayAuto = true
+	}
+	reportErr := func(text string) {
+		if a.mitm.picker {
+			a.mitm.pickerNotice = text
+		} else {
+			a.message("", errors.New(text))
+		}
+	}
+	switch {
+	case msg.err != nil && errors.Is(msg.err, context.Canceled):
+		return nil
+	case msg.err != nil && errors.Is(msg.err, context.DeadlineExceeded):
+		reportErr("Scan timed out. Try again, or enter the target IP manually.")
+		return nil
+	case msg.err != nil:
+		reportErr("Scan failed: " + msg.err.Error())
+		return nil
+	}
+	prevSelected := ""
+	if list := a.mitm.filteredHosts(); a.mitm.pickerIndex >= 0 && a.mitm.pickerIndex < len(list) {
+		prevSelected = list[a.mitm.pickerIndex].IP.String()
+	}
+	merged := mergeHosts(a.mitm.hosts(iface), msg.hosts)
+	if len(merged) == 0 {
+		reportErr("No devices answered. Try again, or enter the target IP manually.")
+		return nil
+	}
+	if a.mitm.hostsByIface == nil {
+		a.mitm.hostsByIface = make(map[string][]discovery.Host)
+	}
+	a.mitm.hostsByIface[iface] = merged
+	a.mitm.picker = true
+	a.mitm.pickerIface = iface
+	a.mitm.pickerNotice = ""
+	preferred := a.live.settings.Target
+	if preferred == "" {
+		preferred = prevSelected
+	}
+	a.mitm.selectDefaultHost(preferred, a.live.settings.Gateway, a.height)
+	return nil
+}
+
+func (a *launcher) pickerKey(msg tea.KeyMsg) tea.Cmd {
+	k := msg.String()
+	if a.mitm.scanning && !a.mitm.picker {
+		switch k {
+		case "esc":
+			a.mitm.cancelScan()
+			a.message("", errors.New("Scan cancelled."))
+		case "q", "ctrl+c":
+			a.mitm.cancelScan()
+			return tea.Quit
+		}
+		return nil
+	}
+	if a.mitm.pickerFiltering {
+		switch k {
+		case "enter":
+			a.mitm.pickerFiltering = false
+		case "esc":
+			a.mitm.pickerFiltering = false
+			a.mitm.pickerFilter = ""
+			a.mitm.selectDefaultHost(a.live.settings.Target, a.live.settings.Gateway, a.height)
+		case "ctrl+u":
+			a.mitm.pickerFilter = ""
+			a.mitm.selectDefaultHost(a.live.settings.Target, a.live.settings.Gateway, a.height)
+		case "backspace":
+			if v := []rune(a.mitm.pickerFilter); len(v) > 0 {
+				a.mitm.pickerFilter = string(v[:len(v)-1])
+				a.mitm.selectDefaultHost(a.live.settings.Target, a.live.settings.Gateway, a.height)
+			}
+		default:
+			if (msg.Type == tea.KeyRunes || msg.Type == tea.KeySpace) && len(a.mitm.pickerFilter) < 64 {
+				a.mitm.pickerFilter += clean(string(msg.Runes))
+				a.mitm.selectDefaultHost(a.live.settings.Target, a.live.settings.Gateway, a.height)
+			}
+		}
+		return nil
+	}
+	a.mitm.pickerNotice = ""
+	switch k {
+	case "esc":
+		if a.mitm.scanning {
+			a.mitm.cancelScan()
+			a.mitm.pickerNotice = "Rescan cancelled."
+			return nil
+		}
+		if a.mitm.pickerFilter != "" {
+			a.mitm.pickerFilter = ""
+			a.mitm.selectDefaultHost(a.live.settings.Target, a.live.settings.Gateway, a.height)
+			return nil
+		}
+		a.mitm.picker = false
+	case "q", "ctrl+c":
+		a.mitm.cancelScan()
+		return tea.Quit
+	case "up", "k":
+		a.mitm.movePicker(-1, a.live.settings.Gateway, a.height)
+	case "down", "j":
+		a.mitm.movePicker(1, a.live.settings.Gateway, a.height)
+	case "/":
+		a.mitm.pickerFiltering = true
+	case "r":
+		if !a.mitm.scanning {
+			return a.startScan(a.mitm.pickerIface, true)
+		}
+	case "enter":
+		list := a.mitm.filteredHosts()
+		if len(list) == 0 || a.mitm.pickerIndex >= len(list) {
+			return nil
+		}
+		ip := list[a.mitm.pickerIndex].IP.String()
+		if ip == a.live.settings.Gateway {
+			a.mitm.pickerNotice = "Gateway cannot be selected as target."
+			return nil
+		}
+		a.live.settings.Target = ip
+		a.mitm.cancelScan()
+		a.mitm.picker = false
+		a.mitm.pickerFilter = ""
+		a.mitm.pickerNotice = ""
+		a.message("", nil)
+		// Focus Target IP so the chosen address is highlighted, or Gateway IP if still empty.
+		if a.live.settings.Gateway == "" {
+			a.fields[a.tab] = 4 // Gateway IP
+		} else {
+			a.fields[a.tab] = 3 // Target IP
+		}
+	}
+	return nil
 }

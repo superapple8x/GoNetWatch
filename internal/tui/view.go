@@ -153,7 +153,17 @@ func (m AnalysisModel) header(w int) []string {
 	}
 	name := text.Bold(true).Render("GoNetWatch")
 	if m.mitmTarget != "" {
-		name += dim.Render("   MITM")
+		status := good.Render("online")
+		if !m.targetOnline {
+			status = critical.Render("OFFLINE")
+		} else if m.targetSuspect {
+			status = warning.Render("quiet")
+		}
+		if w >= 72 {
+			name += dim.Render("   MITM ") + text.Render(clean(m.mitmTarget)) + dim.Render(" · ") + status
+		} else {
+			name += dim.Render("   MITM · ") + status
+		}
 	}
 	if m.dropped+m.rejected > 0 {
 		name += warning.Render("  ! Loss [i]")

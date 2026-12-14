@@ -82,7 +82,7 @@ func (m setupModel) fields() []field {
 		visible = append(visible, fTarget, fGateway, fScan)
 	}
 	visible = append(visible, fRefresh)
-	if m.tabbed && !m.settings.MITM {
+	if m.tabbed {
 		visible = append(visible, fHistory)
 	}
 	visible = append(visible, fReport)
@@ -103,6 +103,7 @@ var (
 
 type scanDoneMsg struct {
 	id      int
+	record  bool
 	hosts   []discovery.Host
 	gateway string
 	err     error
@@ -282,30 +283,38 @@ func (m *setupModel) cancelScan() {
 	m.scanning = false
 }
 
-func (m setupModel) pickerRows() int {
-	rows := m.height - 2 - 4
+func pickerRowsCount(height, count int) int {
+	rows := height - 2 - 4
 	if rows < 1 {
 		rows = 1
 	}
-	if rows > len(m.hosts) {
-		rows = len(m.hosts)
+	if rows > count {
+		rows = count
 	}
 	return rows
 }
 
-func (m *setupModel) clampPicker() {
-	rows := m.pickerRows()
-	if m.pickerIndex < m.pickerOff {
-		m.pickerOff = m.pickerIndex
+func clampPickerOffset(index, off, height, count int) int {
+	rows := pickerRowsCount(height, count)
+	if index < off {
+		off = index
 	}
-	if m.pickerIndex >= m.pickerOff+rows {
-		m.pickerOff = m.pickerIndex - rows + 1
+	if index >= off+rows {
+		off = index - rows + 1
 	}
-	maxOffset := len(m.hosts) - rows
+	maxOffset := count - rows
 	if maxOffset < 0 {
 		maxOffset = 0
 	}
-	m.pickerOff = min(max(m.pickerOff, 0), maxOffset)
+	return min(max(off, 0), maxOffset)
+}
+
+func (m setupModel) pickerRows() int {
+	return pickerRowsCount(m.height, len(m.hosts))
+}
+
+func (m *setupModel) clampPicker() {
+	m.pickerOff = clampPickerOffset(m.pickerIndex, m.pickerOff, m.height, len(m.hosts))
 }
 
 func (m *setupModel) movePicker(step int) {
@@ -586,7 +595,11 @@ func (m setupModel) View() string {
 		cell := fitLine(width - 24).Width(width - 24).Render(value)
 		row := fmt.Sprintf("%-19s%s", setupLabels[f], cell)
 		if f == m.selected {
-			rows = append(rows, setupActive.Render("▸ "+row+"‹ ›"))
+			if f == fTarget || f == fGateway || f == fScan {
+				rows = append(rows, setupActive.Render("▸ "+row))
+			} else {
+				rows = append(rows, setupActive.Render("▸ "+row+"‹ ›"))
+			}
 		} else {
 			rows = append(rows, "  "+row)
 		}
@@ -625,36 +638,40 @@ func (m setupModel) View() string {
 }
 
 func (m setupModel) pickerView(width int) string {
-	rows := m.pickerRows()
-	end := min(m.pickerOff+rows, len(m.hosts))
+	return renderPickerView(m.hosts, m.settings.Gateway, m.pickerIndex, m.pickerOff, width, m.width, m.height)
+}
+
+func renderPickerView(hosts []discovery.Host, gateway string, pickerIndex, pickerOff, width, termWidth, termHeight int) string {
+	rows := pickerRowsCount(termHeight, len(hosts))
+	end := min(pickerOff+rows, len(hosts))
 	lines := []string{
-		setupActive.Render(fitLine(width).Render(fmt.Sprintf("Select MITM target · %d found", len(m.hosts)))),
+		setupActive.Render(fitLine(width).Render(fmt.Sprintf("Select MITM target · %d found", len(hosts)))),
 	}
-	for i := m.pickerOff; i < end; i++ {
-		host := m.hosts[i]
+	for i := pickerOff; i < end; i++ {
+		host := hosts[i]
 		label := host.IP.String()
 		if width >= 46 {
 			label = fmt.Sprintf("%-15s %s", label, host.MAC)
 		}
-		if m.settings.Gateway != "" && host.IP.String() == m.settings.Gateway {
+		if gateway != "" && host.IP.String() == gateway {
 			label += "  (gateway)"
 		}
 		label = fitLine(width - 2).Render(label)
-		if i == m.pickerIndex {
+		if i == pickerIndex {
 			lines = append(lines, setupActive.Render("▸ "+label))
 		} else {
 			lines = append(lines, "  "+label)
 		}
 	}
-	if len(m.hosts) > rows {
-		lines = append(lines, setupMuted.Render(fmt.Sprintf("%d/%d · ↑↓ scroll", m.pickerIndex+1, len(m.hosts))))
+	if len(hosts) > rows {
+		lines = append(lines, setupMuted.Render(fmt.Sprintf("%d/%d · ↑↓ scroll", pickerIndex+1, len(hosts))))
 	}
 	hints := "↑↓ Select   Enter Use   r Rescan   Esc Back"
 	if width < 48 {
 		hints = "↑↓  Enter  r  Esc"
 	}
 	lines = append(lines, setupMuted.Render(fitLine(width).Render(hints)))
-	return lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center, setupPanel(lines, width))
+	return lipgloss.Place(termWidth, termHeight, lipgloss.Center, lipgloss.Center, setupPanel(lines, width))
 }
 
 // mergeHosts combines existing and newly discovered hosts by IP so rescanning
