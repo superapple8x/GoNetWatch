@@ -11,20 +11,12 @@ import (
 var tabs = [...]string{"Overview", "Traffic", "Protocols", "Domains", "Alerts"}
 var spans = [...]int{10, 60, 300}
 
-func (m *AnalysisModel) refresh() {
+func (m *AnalysisModel) refreshCommon() {
 	m.elapsed = time.Since(m.stats.GetStartTime())
-	m.metrics = m.stats.GetMetrics()
 	m.totalBytes = m.stats.GetTotalDataTransferred()
+	m.totalPackets = m.stats.GetTotalPackets()
 	m.rejected, m.dropped = m.stats.LossCounts()
-	m.topTalkers = m.stats.GetTopTalkers(100)
-	m.portStats = m.stats.GetTopPorts(50)
-	m.protocols = m.stats.GetProtocolStats()
-	// Use the same snapshot for both sides of each protocol percentage.
-	m.totalPackets = 0
-	for _, p := range m.protocols {
-		m.totalPackets += p.Count
-	}
-	m.domainLog, m.alerts = m.stats.GetDomainLog(), m.stats.GetAlerts()
+	m.alerts = m.stats.GetAlerts()
 	if m.mitmTarget != "" {
 		m.targetIdle = m.stats.GetIdleDuration(m.mitmTarget)
 		timeout := m.targetTimeout
@@ -34,6 +26,53 @@ func (m *AnalysisModel) refresh() {
 		m.targetOnline = m.isPaused == nil || !m.isPaused()
 		m.targetSuspect = m.targetOnline && m.targetIdle >= timeout
 	}
+}
+
+func (m *AnalysisModel) refreshProtocols() {
+	m.protocols = m.stats.GetProtocolStats()
+	// Use the same snapshot for both sides of each protocol percentage.
+	m.totalPackets = 0
+	for _, p := range m.protocols {
+		m.totalPackets += p.Count
+	}
+}
+
+func (m *AnalysisModel) refresh() {
+	m.refreshCommon()
+	if m.overlay == "Session" {
+		m.metrics = m.stats.GetOverviewMetrics()
+		if m.mitmTarget != "" {
+			m.metrics.IPBps = map[string]float64{m.mitmTarget: m.stats.GetIPBpsSingle(m.mitmTarget)}
+		}
+		return
+	}
+	switch m.tab {
+	case 0:
+		m.metrics = m.stats.GetOverviewMetrics()
+		m.topTalkers = m.stats.GetTopTalkers(5)
+		m.refreshProtocols()
+	case 1:
+		m.metrics.IPBps = m.stats.GetIPBps()
+		m.topTalkers = m.stats.GetTopTalkers(100)
+	case 2:
+		m.portStats = m.stats.GetTopPorts(50)
+		m.refreshProtocols()
+	case 3:
+		m.domainLog = m.stats.GetDomainLog()
+	case 4:
+		// Alerts and header counters already refreshed in refreshCommon.
+	}
+}
+
+// refreshAll captures a complete snapshot across all tabs before freezing so
+// the user can inspect any tab of the paused instant.
+func (m *AnalysisModel) refreshAll() {
+	m.refreshCommon()
+	m.metrics = m.stats.GetMetrics()
+	m.topTalkers = m.stats.GetTopTalkers(100)
+	m.portStats = m.stats.GetTopPorts(50)
+	m.refreshProtocols()
+	m.domainLog = m.stats.GetDomainLog()
 }
 
 func (m AnalysisModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -88,6 +127,9 @@ func (m AnalysisModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.overlay = "Keyboard shortcuts"
 		case "i":
 			m.overlay = "Session"
+			if !m.frozen && m.stats != nil {
+				m.refresh()
+			}
 		case "f":
 			if m.tab == 0 {
 				m.fullscreen = !m.fullscreen
@@ -140,8 +182,12 @@ func (m AnalysisModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.quitting = true
 		case " ":
 			m.frozen = !m.frozen
-			if !m.frozen && m.stats != nil {
-				m.refresh()
+			if m.stats != nil {
+				if m.frozen {
+					m.refreshAll()
+				} else {
+					m.refresh()
+				}
 			}
 		case "tab", "right", "shift+tab", "left", "1", "2", "3", "4", "5":
 			switch k {
@@ -154,6 +200,9 @@ func (m AnalysisModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			m.offset, m.filter = 0, ""
 			m.fullscreen = false
+			if !m.frozen && m.stats != nil {
+				m.refresh()
+			}
 		case "g":
 			if m.tab == 0 {
 				m.graph = (m.graph + 1) % 3
@@ -186,7 +235,7 @@ func (m AnalysisModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "home":
 			m.offset = 0
 		case "end":
-			m.offset = len(m.rows())
+			m.offset = m.rowCount()
 		}
 	}
 	m.clampSelection()
@@ -195,6 +244,6 @@ func (m AnalysisModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 func (m *AnalysisModel) clampSelection() {
 	if m.tab != 0 && m.offset > 0 {
-		m.offset = max(0, min(m.offset, len(m.rows())-1))
+		m.offset = max(0, min(m.offset, m.rowCount()-1))
 	}
 }

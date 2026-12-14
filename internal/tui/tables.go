@@ -24,10 +24,18 @@ func shortAddress(ip string, w int) string {
 	return ip[:w-6] + "…" + ip[len(ip)-5:]
 }
 
+const fullBar = "━━━━━━━━━━━━━━━━━━━━━━━━" // 24 × '━' (3 bytes each)
+
 func bar(share float64, width int) string {
 	n := min(width, max(0, int(share*float64(width)+0.5)))
 	if n == 0 && share > 0 {
 		return grid.Render("╸")
+	}
+	if n == 0 {
+		return ""
+	}
+	if n <= 24 {
+		return dim.Render(fullBar[:n*3])
 	}
 	return dim.Render(strings.Repeat("━", n))
 }
@@ -47,33 +55,61 @@ func trafficLine(w int, ip, sent, bps, share string, frac float64) string {
 	return fmt.Sprintf("%-*s %10s  %12s", addrWidth, shortAddress(ip, addrWidth), sent, bps) + extra
 }
 
-func (m AnalysisModel) trafficRows(w int) []tableRow {
+func (m AnalysisModel) orderedTalkers() []analysis.IPStat {
 	talkers := m.topTalkers
-	if m.sortName {
-		talkers = slices.Clone(talkers)
-		slices.SortFunc(talkers, func(a, b analysis.IPStat) int {
-			l, _ := netip.ParseAddr(a.IP)
-			r, _ := netip.ParseAddr(b.IP)
-			return l.Compare(r)
-		})
+	if m.activeOnly {
+		filtered := make([]analysis.IPStat, 0, len(talkers))
+		for _, t := range talkers {
+			if m.metrics.IPBps[t.IP] > 0 {
+				filtered = append(filtered, t)
+			}
+		}
+		talkers = filtered
 	}
-	var rows []tableRow
-	for _, t := range talkers {
-		bps := m.metrics.IPBps[t.IP]
-		if m.activeOnly && bps == 0 {
-			continue
-		}
-		speed := rate(bps)
-		if bps == 0 {
-			speed = "—"
-		}
-		frac := float64(t.Bytes) / float64(max(1, m.totalBytes))
-		share := fmt.Sprintf("%.1f%%", frac*100)
-		sent := humanBytes(int64(t.Bytes))
-		rows = append(rows, tableRow{
-			line:   trafficLine(w, t.IP, sent, speed, share, frac),
-			detail: fmt.Sprintf("Source     %s\nSent       %s (%d bytes)\nShare      %s of capture\nIn + out   %s", t.IP, sent, t.Bytes, share, rate(bps)),
-		})
+	if !m.sortName {
+		return talkers
+	}
+	// Pre-parse IP addresses O(N) instead of O(N log N) inside the sort comparator.
+	type keyed struct {
+		stat analysis.IPStat
+		addr netip.Addr
+	}
+	items := make([]keyed, len(talkers))
+	for i, t := range talkers {
+		addr, _ := netip.ParseAddr(t.IP)
+		items[i] = keyed{stat: t, addr: addr}
+	}
+	slices.SortFunc(items, func(a, b keyed) int {
+		return a.addr.Compare(b.addr)
+	})
+	out := make([]analysis.IPStat, len(items))
+	for i, it := range items {
+		out[i] = it.stat
+	}
+	return out
+}
+
+func (m AnalysisModel) formatTrafficRow(w int, t analysis.IPStat, includeDetail bool) tableRow {
+	bps := m.metrics.IPBps[t.IP]
+	speed := rate(bps)
+	if bps == 0 {
+		speed = "—"
+	}
+	frac := float64(t.Bytes) / float64(max(1, m.totalBytes))
+	share := fmt.Sprintf("%.1f%%", frac*100)
+	sent := humanBytes(int64(t.Bytes))
+	r := tableRow{line: trafficLine(w, t.IP, sent, speed, share, frac)}
+	if includeDetail {
+		r.detail = fmt.Sprintf("Source     %s\nSent       %s (%d bytes)\nShare      %s of capture\nIn + out   %s", t.IP, sent, t.Bytes, share, rate(bps))
+	}
+	return r
+}
+
+func (m AnalysisModel) trafficRows(w int) []tableRow {
+	talkers := m.orderedTalkers()
+	rows := make([]tableRow, len(talkers))
+	for i, t := range talkers {
+		rows[i] = m.formatTrafficRow(w, t, true)
 	}
 	return rows
 }
@@ -234,6 +270,49 @@ func (m AnalysisModel) tableData() ([]tableRow, string) {
 
 func (m AnalysisModel) rows() []tableRow { rows, _ := m.tableData(); return rows }
 
+// rowCount returns the number of rows on the current tab without formatting
+// off-screen styled strings when no text filter is active.
+func (m AnalysisModel) rowCount() int {
+	if m.filter != "" {
+		return len(m.rows())
+	}
+	switch m.tab {
+	case 1:
+		if !m.activeOnly {
+			return len(m.topTalkers)
+		}
+		n := 0
+		for _, t := range m.topTalkers {
+			if m.metrics.IPBps[t.IP] > 0 {
+				n++
+			}
+		}
+		return n
+	case 2:
+		known, other := 0, 0
+		for _, p := range m.portStats {
+			if analysis.GetServiceName(p.Port) == strconv.Itoa(p.Port) {
+				other++
+			} else {
+				known++
+			}
+		}
+		if other > 0 {
+			known++ // toggle row
+			if m.otherPorts {
+				known += other
+			}
+		}
+		return known
+	case 3:
+		return len(m.rows())
+	case 4:
+		return len(m.alerts)
+	default:
+		return 0
+	}
+}
+
 func (m AnalysisModel) protocolLines(w int) []string {
 	var lines []string
 	for _, p := range m.protocols {
@@ -259,7 +338,6 @@ func (m AnalysisModel) pageSize() int {
 }
 
 func (m AnalysisModel) tableView(w, height int) []string {
-	rows, summary := m.tableData()
 	title := tabs[m.tab]
 	heading := "Time       Event"
 	var lines []string
@@ -281,6 +359,54 @@ func (m AnalysisModel) tableView(w, height int) []string {
 	case 4:
 		title = "Alert history"
 	}
+
+	// Fast viewport-only path for unfiltered Traffic and Alerts tabs: only
+	// format the visible slice instead of styling and building details for all rows.
+	if m.filter == "" && (m.tab == 1 || m.tab == 4) {
+		var total int
+		var summary string
+		var talkers []analysis.IPStat
+		if m.tab == 1 {
+			talkers = m.orderedTalkers()
+			total = len(talkers)
+			summary = "Sent ↓"
+			if m.sortName {
+				summary = "Address ↑"
+			}
+			if m.activeOnly {
+				summary += "   Active only"
+			}
+		} else {
+			total = len(m.alerts)
+		}
+		if total > 0 {
+			title += dim.Render(fmt.Sprintf("   %d/%d", m.offset+1, total))
+		}
+		lines = append(lines, split(title, dim.Render(clip(summary, w-21)), w), dim.Render("  "+heading), rule(w))
+		if total == 0 {
+			return append(lines, dim.Render("  No entries"))
+		}
+		n := max(1, height-len(lines))
+		start := min(max(0, total-n), max(0, m.offset-n/2))
+		rowW := w - 2
+		for i := start; i < min(start+n, total); i++ {
+			var textLine string
+			if m.tab == 1 {
+				textLine = m.formatTrafficRow(rowW, talkers[i], false).line
+			} else {
+				a := m.alerts[len(m.alerts)-1-i]
+				textLine = dim.Render(a.Timestamp.Format("15:04:05")) + "   " + clean(a.Message)
+			}
+			line := "  " + textLine
+			if i == m.offset {
+				line = accent.Bold(true).Render("▸ " + textLine)
+			}
+			lines = append(lines, line)
+		}
+		return lines
+	}
+
+	rows, summary := m.tableData()
 	if m.filter != "" {
 		summary = "/ " + clean(m.filter)
 	}

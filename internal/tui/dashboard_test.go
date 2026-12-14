@@ -160,3 +160,34 @@ func TestMITMTargetChartTitle(t *testing.T) {
 		t.Fatalf("MITM view should show Target traffic:\n%s", v)
 	}
 }
+
+func TestRowCountAndCleanFastPath(t *testing.T) {
+	if got := clean("192.168.1.10 example.org"); got != "192.168.1.10 example.org" {
+		t.Fatalf("clean ASCII: %q", got)
+	}
+	if got := clean("a\x1bb\nc\u0085d"); got != "a b c d" {
+		t.Fatalf("clean control: %q", got)
+	}
+
+	m := NewAnalysisModel(nil, "eth0", "", 0)
+	m.width, m.height = 100, 24
+	m.topTalkers = []analysis.IPStat{{IP: "10.0.0.1", Bytes: 100}, {IP: "10.0.0.2", Bytes: 200}}
+	m.metrics.IPBps = map[string]float64{"10.0.0.2": 800}
+	m.portStats = []analysis.PortStat{{Port: 443, Bytes: 500}, {Port: 50000, Bytes: 100}, {Port: 50001, Bytes: 50}}
+	m.alerts = []analysis.Alert{{Message: "alert1"}, {Message: "alert2"}}
+
+	for _, tab := range []int{1, 2, 4} {
+		m.tab = tab
+		if got, want := m.rowCount(), len(m.rows()); got != want {
+			t.Fatalf("tab %d: rowCount=%d want %d", tab, got, want)
+		}
+	}
+	m.tab, m.activeOnly = 1, true
+	if got, want := m.rowCount(), len(m.rows()); got != want {
+		t.Fatalf("tab 1 activeOnly: rowCount=%d want %d", got, want)
+	}
+	m.tab, m.otherPorts = 2, true
+	if got, want := m.rowCount(), len(m.rows()); got != want {
+		t.Fatalf("tab 2 otherPorts: rowCount=%d want %d", got, want)
+	}
+}

@@ -293,31 +293,81 @@ func (s *TrafficStats) GetMetrics() TrafficMetrics {
 	return s.metricsAt(time.Now())
 }
 
+// GetOverviewMetrics snapshots global rates and history without allocating or
+// populating the per-IP IPBps map.
+func (s *TrafficStats) GetOverviewMetrics() TrafficMetrics {
+	return s.metricsAtOpts(time.Now(), true, false)
+}
+
+// GetIPBps snapshots per-IP bandwidth rates over the last second without
+// copying the full 5-minute history ring.
+func (s *TrafficStats) GetIPBps() map[string]float64 {
+	return s.metricsAtOpts(time.Now(), false, true).IPBps
+}
+
+// GetIPBpsSingle returns the last-second bandwidth rate for a single IP without
+// allocating a map or copying history.
+func (s *TrafficStats) GetIPBpsSingle(ip string) float64 {
+	if ip == "" {
+		return 0
+	}
+	now := time.Now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	end := int64(now.Sub(s.startTime) / rateInterval)
+	if end <= 0 {
+		return 0
+	}
+	count := min(end, int64(len(s.windows)-1))
+	duration := (time.Duration(count) * rateInterval).Seconds()
+	var bps float64
+	for i := range s.windows {
+		w := &s.windows[i]
+		if w.index < end-count || w.index >= end {
+			continue
+		}
+		if b := w.ipBytes[ip]; b > 0 {
+			bps += float64(b) * 8 / duration
+		}
+	}
+	return bps
+}
+
 func (s *TrafficStats) metricsAt(now time.Time) TrafficMetrics {
+	return s.metricsAtOpts(now, true, true)
+}
+
+func (s *TrafficStats) metricsAtOpts(now time.Time, includeHistory, includeIPs bool) TrafficMetrics {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	end := int64(now.Sub(s.startTime) / rateInterval)
 	if end <= 0 {
-		return TrafficMetrics{IPBps: make(map[string]float64)}
+		var m TrafficMetrics
+		if includeIPs {
+			m.IPBps = make(map[string]float64)
+		}
+		return m
 	}
 	count := min(end, int64(len(s.windows)-1))
 	duration := (time.Duration(count) * rateInterval).Seconds()
-	var ipHint int
-	for i := range s.windows {
-		w := &s.windows[i]
-		if w.index >= end-count && w.index < end {
-			ipHint += len(w.ipBytes)
+	metrics := TrafficMetrics{DurationSec: duration}
+	if includeHistory {
+		metrics.History = s.historyAt(end)
+		for _, sample := range metrics.History[len(metrics.History)-int(count):] {
+			metrics.DownloadBps += sample.Download / float64(count)
+			metrics.UploadBps += sample.Upload / float64(count)
 		}
 	}
-	metrics := TrafficMetrics{
-		IPBps:       make(map[string]float64, min(ipHint, maxKeys)),
-		DurationSec: duration,
-		History:     s.historyAt(end),
-	}
-	for _, sample := range metrics.History[len(metrics.History)-int(count):] {
-		metrics.DownloadBps += sample.Download / float64(count)
-		metrics.UploadBps += sample.Upload / float64(count)
+	if includeIPs {
+		var ipHint int
+		for i := range s.windows {
+			w := &s.windows[i]
+			if w.index >= end-count && w.index < end {
+				ipHint += len(w.ipBytes)
+			}
+		}
+		metrics.IPBps = make(map[string]float64, min(ipHint, maxKeys))
 	}
 	for i := range s.windows {
 		w := &s.windows[i]
@@ -326,8 +376,10 @@ func (s *TrafficStats) metricsAt(now time.Time) TrafficMetrics {
 		}
 		metrics.GlobalBps += float64(w.bytes) * 8 / duration
 		metrics.GlobalPps += float64(w.packets) / duration
-		for ip, bytes := range w.ipBytes {
-			metrics.IPBps[ip] += float64(bytes) * 8 / duration
+		if includeIPs {
+			for ip, bytes := range w.ipBytes {
+				metrics.IPBps[ip] += float64(bytes) * 8 / duration
+			}
 		}
 	}
 

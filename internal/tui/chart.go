@@ -5,6 +5,8 @@ import (
 	"gonetwatch/internal/analysis"
 	"math"
 	"strings"
+
+	"github.com/charmbracelet/lipgloss"
 )
 
 // Each Braille cell has two columns and four rows of dots.
@@ -34,8 +36,20 @@ func plot(values []float64, width, height int, peak float64) []byte {
 	return grid
 }
 
+// styleSeq extracts the ANSI prefix and suffix for a single-line foreground style
+// according to lipgloss's current terminal color profile.
+func styleSeq(st lipgloss.Style) (prefix, suffix string) {
+	p, s, ok := strings.Cut(st.Render("\x00"), "\x00")
+	if !ok {
+		return "", ""
+	}
+	return p, s
+}
+
+var rateUnits = [...]string{"bps", "Kbps", "Mbps", "Gbps", "Tbps"}
+
 func rate(v float64) string {
-	for _, unit := range []string{"bps", "Kbps", "Mbps", "Gbps", "Tbps"} {
+	for _, unit := range rateUnits {
 		if v < 1000 || unit == "Tbps" {
 			return fmt.Sprintf("%.1f %s", v, unit)
 		}
@@ -124,11 +138,27 @@ func (m AnalysisModel) chart(width, height int) []string {
 	const axis = 13
 	cols := width - axis
 	left, right := plot(a, cols, height, peak), plot(b, cols, height, peak)
-	lines := []string{split(text.Bold(true).Render(title), stats, width)}
+	lines := make([]string, 0, height+2)
+	lines = append(lines, split(text.Bold(true).Render(title), stats, width))
 	levels := 2
 	if height >= 9 {
 		levels = 4
 	}
+	const (
+		cellBlank uint8 = iota
+		cellBoth
+		cellDown
+		cellUp
+		cellGrid
+	)
+	var prefixes, suffixes [5]string
+	prefixes[cellBoth], suffixes[cellBoth] = styleSeq(dim)
+	prefixes[cellDown], suffixes[cellDown] = styleSeq(down)
+	prefixes[cellUp], suffixes[cellUp] = styleSeq(up)
+	prefixes[cellGrid], suffixes[cellGrid] = styleSeq(grid)
+
+	var row strings.Builder
+	row.Grow(cols * 4)
 	for y := 0; y < height; y++ {
 		label := ""
 		for i := 0; i <= levels; i++ {
@@ -139,23 +169,45 @@ func (m AnalysisModel) chart(width, height int) []string {
 		if y == height-1 {
 			label = "0"
 		}
-		var row strings.Builder
-		row.WriteString(dim.Render(fmt.Sprintf("%11s │", label)))
+		row.Reset()
+		row.WriteString(prefixes[cellBoth])
+		fmt.Fprintf(&row, "%11s │", label)
+		row.WriteString(suffixes[cellBoth])
+		runKind := cellBlank
+		base := y * cols
 		for x := 0; x < cols; x++ {
-			i := y*cols + x
-			cell := string(0x2800 + rune(left[i]|right[i]))
+			l, r := left[base+x], right[base+x]
+			var kind uint8
+			var ch rune
 			switch {
-			case left[i] != 0 && right[i] != 0:
-				row.WriteString(dim.Render(cell))
-			case left[i] != 0:
-				row.WriteString(down.Render(cell))
-			case right[i] != 0:
-				row.WriteString(up.Render(cell))
+			case l != 0 && r != 0:
+				kind, ch = cellBoth, 0x2800+rune(l|r)
+			case l != 0:
+				kind, ch = cellDown, 0x2800+rune(l)
+			case r != 0:
+				kind, ch = cellUp, 0x2800+rune(r)
 			case label != "" && x%4 == 0:
-				row.WriteString(grid.Render("·"))
+				kind, ch = cellGrid, '·'
 			default:
-				row.WriteByte(' ')
+				kind, ch = cellBlank, ' '
 			}
+			if kind != runKind {
+				if suffixes[runKind] != "" {
+					row.WriteString(suffixes[runKind])
+				}
+				if prefixes[kind] != "" {
+					row.WriteString(prefixes[kind])
+				}
+				runKind = kind
+			}
+			if ch == ' ' {
+				row.WriteByte(' ')
+			} else {
+				row.WriteRune(ch)
+			}
+		}
+		if suffixes[runKind] != "" {
+			row.WriteString(suffixes[runKind])
 		}
 		lines = append(lines, row.String())
 	}

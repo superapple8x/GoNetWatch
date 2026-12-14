@@ -24,7 +24,35 @@ var (
 	critical = ink("#F7768E")
 )
 
+var (
+	byteUnits = [...]string{"KB", "MB", "GB", "TB", "PB"}
+	spacePad  = strings.Repeat(" ", 256)
+	rulePad   = strings.Repeat("─", 256)
+)
+
+func isPlainASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] >= 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+func spaces(n int) string {
+	if n <= 0 {
+		return ""
+	}
+	if n <= len(spacePad) {
+		return spacePad[:n]
+	}
+	return strings.Repeat(" ", n)
+}
+
 func clean(s string) string {
+	if isPlainASCII(s) {
+		return s
+	}
 	return strings.Map(func(r rune) rune {
 		if unicode.IsControl(r) {
 			return ' '
@@ -38,7 +66,7 @@ func humanBytes(n int64) string {
 		return fmt.Sprintf("%d B", n)
 	}
 	v := float64(n) / 1000
-	for _, unit := range []string{"KB", "MB", "GB", "TB", "PB"} {
+	for _, unit := range byteUnits {
 		if v < 1000 || unit == "PB" {
 			return fmt.Sprintf("%.1f %s", v, unit)
 		}
@@ -52,15 +80,56 @@ func clock(d time.Duration) string {
 	return fmt.Sprintf("%02d:%02d:%02d", t/3600, t/60%60, t%60)
 }
 
-func clip(s string, w int) string { return ansi.Truncate(s, max(0, w), "…") }
+func clip(s string, w int) string {
+	if w <= 0 {
+		return ""
+	}
+	if isPlainASCII(s) {
+		if len(s) <= w {
+			return s
+		}
+		if w == 1 {
+			return "…"
+		}
+		return s[:w-1] + "…"
+	}
+	return ansi.Truncate(s, w, "…")
+}
+
 func pad(s string, w int) string {
-	s = clip(s, w)
-	return s + strings.Repeat(" ", max(0, w-lipgloss.Width(s)))
+	if w <= 0 {
+		return ""
+	}
+	if isPlainASCII(s) {
+		if len(s) <= w {
+			return s + spaces(w-len(s))
+		}
+		if w == 1 {
+			return "…"
+		}
+		return s[:w-1] + "…"
+	}
+	s = ansi.Truncate(s, w, "…")
+	return s + spaces(w-lipgloss.Width(s))
 }
+
 func split(left, right string, w int) string {
-	return pad(left, max(0, w-lipgloss.Width(right))) + right
+	rw := len(right)
+	if !isPlainASCII(right) {
+		rw = lipgloss.Width(right)
+	}
+	return pad(left, max(0, w-rw)) + right
 }
-func rule(w int) string { return grid.Render(strings.Repeat("─", w)) }
+
+func rule(w int) string {
+	if w <= 0 {
+		return ""
+	}
+	if w <= 256 {
+		return grid.Render(rulePad[:w*3])
+	}
+	return grid.Render(strings.Repeat("─", w))
+}
 
 func (m AnalysisModel) contentWidth() int { return max(44, m.width-4) }
 
