@@ -552,7 +552,7 @@ func (a *launcher) startExport() tea.Cmd {
 		}
 		out := ""
 		if e.name != "" {
-			if err = os.MkdirAll(e.dir, 0700); err != nil {
+			if err = os.MkdirAll(e.dir, 0755); err != nil {
 				return result{err: err}
 			}
 			name := e.name

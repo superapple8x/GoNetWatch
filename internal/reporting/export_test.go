@@ -4,6 +4,7 @@ import (
 	"encoding/csv"
 	"encoding/json"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -46,5 +47,43 @@ func TestHistoricalExports(t *testing.T) {
 		if !strings.Contains(html, want) {
 			t.Errorf("missing %q", want)
 		}
+	}
+}
+
+func TestSavedReportsAreReadable(t *testing.T) {
+	start := time.Unix(123456, 0).UTC()
+	s := storage.Snapshot{
+		Summary: storage.Summary{ID: 1, Start: start, End: start.Add(time.Second), Status: "complete"},
+	}
+	reportDir := filepath.Join(t.TempDir(), "reports")
+	autoPath, err := Save(s, "html", reportDir, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dirInfo, err := os.Stat(reportDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dirInfo.Mode().Perm()&0055 == 0 {
+		t.Fatalf("report dir not readable/traversable by non-owner: %04o", dirInfo.Mode().Perm())
+	}
+	autoInfo, err := os.Stat(autoPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if autoInfo.Mode().Perm() != 0644 {
+		t.Fatalf("auto report mode = %04o, want 0644", autoInfo.Mode().Perm())
+	}
+
+	explicitPath := filepath.Join(reportDir, "custom.json")
+	if _, err := Save(s, "json", reportDir, explicitPath); err != nil {
+		t.Fatal(err)
+	}
+	explicitInfo, err := os.Stat(explicitPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if explicitInfo.Mode().Perm() != 0644 {
+		t.Fatalf("explicit report mode = %04o, want 0644", explicitInfo.Mode().Perm())
 	}
 }

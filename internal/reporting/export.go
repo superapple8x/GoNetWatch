@@ -16,6 +16,8 @@ import (
 )
 
 // Save never truncates an existing destination (especially the history database).
+// Reports are created world-readable (0644, in 0755 directories) and chowned to
+// SUDO_UID/SUDO_GID when run under sudo so non-root users can open them.
 func Save(s storage.Snapshot, format, dir, path string) (string, error) {
 	if format != "html" && format != "csv" && format != "json" {
 		return "", fmt.Errorf("unsupported format: %s", format)
@@ -23,16 +25,27 @@ func Save(s storage.Snapshot, format, dir, path string) (string, error) {
 	var f *os.File
 	var err error
 	if path == "" {
-		if err = os.MkdirAll(dir, 0700); err != nil {
+		_, statErr := os.Stat(dir)
+		if err = os.MkdirAll(dir, 0755); err != nil {
 			return "", err
+		}
+		if errors.Is(statErr, os.ErrNotExist) {
+			_ = os.Chmod(dir, 0755)
+			chownToSudoUser(dir)
 		}
 		f, err = os.CreateTemp(dir, "report_"+s.End.Format("20060102_150405")+"_*."+format)
 	} else {
-		f, err = os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		f, err = os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0644)
 	}
 	if err != nil {
 		return "", err
 	}
+	if err = f.Chmod(0644); err != nil {
+		f.Close()
+		os.Remove(f.Name())
+		return "", err
+	}
+	chownFileToSudoUser(f)
 	switch format {
 	case "json":
 		err = json.NewEncoder(f).Encode(s)
@@ -46,6 +59,33 @@ func Save(s storage.Snapshot, format, dir, path string) (string, error) {
 		return "", err
 	}
 	return f.Name(), nil
+}
+
+func sudoOwner() (uid, gid int, ok bool) {
+	if os.Geteuid() != 0 {
+		return 0, 0, false
+	}
+	u, err := strconv.Atoi(os.Getenv("SUDO_UID"))
+	if err != nil || u <= 0 {
+		return 0, 0, false
+	}
+	g, err := strconv.Atoi(os.Getenv("SUDO_GID"))
+	if err != nil || g < 0 {
+		return 0, 0, false
+	}
+	return u, g, true
+}
+
+func chownFileToSudoUser(f *os.File) {
+	if uid, gid, ok := sudoOwner(); ok {
+		_ = f.Chown(uid, gid)
+	}
+}
+
+func chownToSudoUser(path string) {
+	if uid, gid, ok := sudoOwner(); ok {
+		_ = os.Chown(path, uid, gid)
+	}
 }
 
 func writeCSV(w io.Writer, s storage.Snapshot) error {
