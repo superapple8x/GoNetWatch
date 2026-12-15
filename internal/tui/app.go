@@ -39,6 +39,7 @@ type launcher struct {
 	export                  exportForm
 	history                 browser
 	review                  *reviewModel
+	dnsPin                  *dnsBaseline
 	editor                  *editor
 	notice, busy            string
 	listRequest             int
@@ -171,9 +172,13 @@ func (a *launcher) finish(r result) tea.Cmd {
 		a.message("", r.err)
 	case r.snapshot != nil:
 		a.review = newReview(r.snapshot)
+		a.review.baseline = a.dnsPin
 	case r.saved != "":
 		a.message("Saved: "+r.saved, nil)
 	case r.deleted != 0:
+		if a.dnsPin != nil && a.dnsPin.id == r.deleted {
+			a.dnsPin = nil
+		}
 		a.message(fmt.Sprintf("Deleted session #%d", r.deleted), nil)
 		return a.refreshList()
 	default:

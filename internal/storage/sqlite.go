@@ -123,7 +123,7 @@ func Open(path string, write bool) (*Store, error) {
 		}
 		version = 2
 	}
-	if version != 1 && version != 2 {
+	if version < 1 || version > 3 {
 		return nil, fmt.Errorf("unsupported history schema %d", version)
 	}
 	var appID int
@@ -138,6 +138,12 @@ func Open(path string, write bool) (*Store, error) {
 			return nil, err
 		}
 		version = 2
+	}
+	if write && version == 2 {
+		if _, err = s.db.Exec("BEGIN; ALTER TABLE traffic_samples ADD COLUMN dns TEXT; PRAGMA user_version=3; COMMIT;"); err != nil {
+			return nil, err
+		}
+		version = 3
 	}
 	s.version = version
 	if write {
@@ -198,13 +204,25 @@ func (s *Store) Save(m Summary, b analysis.Batch) error {
 		return err
 	}
 	defer tx.Rollback()
-	stmt, err := tx.Prepare("INSERT INTO traffic_samples VALUES(?,?,?,?,?,?,?,?,?)")
+	stmt, err := tx.Prepare("INSERT INTO traffic_samples VALUES(?,?,?,?,?,?,?,?,?,?)")
 	if err != nil {
 		return err
 	}
 	defer stmt.Close()
 	for _, r := range b.Rows {
-		if _, err = stmt.Exec(m.ID, r.Start.UnixNano(), r.DurationNS, r.Bytes, r.Download, r.Upload, r.Packets, r.ParseErrors, r.AnalysisDrops); err != nil {
+		// NULL means unavailable. An empty object is an observed idle interval.
+		var dns any
+		if r.DNS != nil && m.Target == "" {
+			dns = "{}"
+			if *r.DNS != (analysis.DNSHistory{}) {
+				raw, e := json.Marshal(r.DNS)
+				if e != nil {
+					return e
+				}
+				dns = string(raw)
+			}
+		}
+		if _, err = stmt.Exec(m.ID, r.Start.UnixNano(), r.DurationNS, r.Bytes, r.Download, r.Upload, r.Packets, r.ParseErrors, r.AnalysisDrops, dns); err != nil {
 			return err
 		}
 	}
@@ -301,7 +319,7 @@ func (s *Store) Load(id int64) (Snapshot, error) {
 		return snap, fmt.Errorf("session %d not found", id)
 	}
 	snap.Summary = list[0]
-	err = readSamples(tx, id, time.Unix(0, 0), func(r analysis.Interval) error { snap.Intervals = append(snap.Intervals, r); return nil })
+	err = s.readSamples(tx, id, time.Unix(0, 0), func(r analysis.Interval) error { snap.Intervals = append(snap.Intervals, r); return nil })
 	if err != nil {
 		return snap, err
 	}
@@ -334,11 +352,15 @@ func (s *Store) History(id int64, since time.Time, visit func(analysis.Interval)
 		return err
 	}
 	defer tx.Rollback()
-	return readSamples(tx, id, since, visit)
+	return s.readSamples(tx, id, since, visit)
 }
 
-func readSamples(tx *sql.Tx, id int64, since time.Time, visit func(analysis.Interval) error) error {
-	rows, err := tx.Query(`SELECT start_ns,duration_ns,bytes,download,upload,packets,parse_errors,analysis_drops
+func (s *Store) readSamples(tx *sql.Tx, id int64, since time.Time, visit func(analysis.Interval) error) error {
+	dnsColumn := "NULL"
+	if s.version >= 3 {
+		dnsColumn = "dns"
+	}
+	rows, err := tx.Query(`SELECT start_ns,duration_ns,bytes,download,upload,packets,parse_errors,analysis_drops,`+dnsColumn+`
 		FROM traffic_samples WHERE session_id=? AND start_ns>=? ORDER BY start_ns`, id, since.UnixNano())
 	if err != nil {
 		return err
@@ -346,9 +368,18 @@ func readSamples(tx *sql.Tx, id int64, since time.Time, visit func(analysis.Inte
 	defer rows.Close()
 	for rows.Next() {
 		var r analysis.Interval
+		var dns sql.NullString
 		var ns int64
-		if err = rows.Scan(&ns, &r.DurationNS, &r.Bytes, &r.Download, &r.Upload, &r.Packets, &r.ParseErrors, &r.AnalysisDrops); err != nil {
+		if err = rows.Scan(&ns, &r.DurationNS, &r.Bytes, &r.Download, &r.Upload, &r.Packets, &r.ParseErrors, &r.AnalysisDrops, &dns); err != nil {
 			return err
+		}
+		if dns.Valid {
+			r.DNS = new(analysis.DNSHistory)
+			if dns.String != "{}" {
+				if err = json.Unmarshal([]byte(dns.String), r.DNS); err != nil {
+					return fmt.Errorf("DNS sample: %w", err)
+				}
+			}
 		}
 		r.Start = time.Unix(0, ns).UTC()
 		if err = visit(r); err != nil {

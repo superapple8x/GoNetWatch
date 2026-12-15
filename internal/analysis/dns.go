@@ -57,6 +57,7 @@ type dnsBucket struct {
 }
 
 type dnsAnalyzer struct {
+	history   *dnsRecorder
 	mu        sync.Mutex
 	loss      atomic.Int64
 	latest    int64
@@ -135,6 +136,7 @@ func (d *dnsAnalyzer) advance(now time.Time) {
 		}
 		b := d.bucket(t)
 		b.Unanswered++
+		d.history.record(req.deadline, DNSHistory{Unanswered: 1})
 		if r := d.row(b, req.key.name); r != nil {
 			r.Unanswered++
 		}
@@ -152,6 +154,7 @@ func (d *dnsAnalyzer) observe(p models.PacketData, s *TrafficStats) {
 	b := d.bucket(sec)
 	if p.DNSInvalid {
 		b.skipped++
+		d.history.record(p.Timestamp, DNSHistory{Skipped: 1, Partial: true})
 		b.partial = true
 	}
 	normalize := func(name string) string { return strings.TrimSuffix(strings.ToLower(name), ".") }
@@ -214,6 +217,7 @@ func (d *dnsAnalyzer) observe(p models.PacketData, s *TrafficStats) {
 			}
 		}
 	}
+	d.history.record(p.Timestamp, DNSHistory{Queries: delta.Queries, Responses: delta.Responses, Errors: delta.Errors, Samples: delta.Samples, RTT: delta.RTT})
 	b.add(delta)
 	if r != nil {
 		r.add(delta)

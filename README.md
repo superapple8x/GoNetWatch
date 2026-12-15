@@ -93,10 +93,24 @@ numbers or paths, `Ctrl+U` to clear, `Enter` to apply or `Esc` to cancel.
 Shortcuts are suspended while typing. Press `?` for help or `q` to quit.
 
 **Review a session:** switch between Overview, Protocols, Incidents and
-Health with `Tab` or `1`–`4`. Use `+`/`-` to zoom, `←`/`→` to pan and
+Health with `Tab` or `1`–`4`. For passive sessions with DNS samples, press
+`5` for DNS history. Use `+`/`-` to zoom, `←`/`→` to pan and
 `Esc` to return to the list. An `!` marks incomplete history. Review and
 export work without starting capture. To open a particular database in
 the startup interface, run `./gonetwatch --db lab.db`.
+
+### Compare DNS performance
+
+In **History**, open a saved passive session and press **5**. The three
+sparklines track queries per second, mean round-trip time and the percentage
+of replies with a nonzero response code. Zoom with `+` or `-` and pan with
+the arrow keys. Each line scales to its own peak. A dot means zero, a blank
+means unavailable, and × marks a gap. Partial ranges may undercount events.
+
+Press `c` to pin the selected range. Return to History with `Esc`, open
+another session and press `5` to compare its measurements with the pin.
+Press `c` on the same range to clear it or on another range to replace it.
+Only the current launcher keeps this comparison.
 
 ### Record and review from the CLI
 
@@ -324,7 +338,12 @@ for bits/s. The last interval may be shorter than one second.
 
 - **Stored:** totals, directional bytes, packets, parse errors, analysis drops,
   protocol counts, effective options and incidents (including source addresses).
+  Passive sessions include DNS counts, RTT sums and sample counts per interval.
+  These follow normal retention and deletion. `--no-history` disables saving them.
   Raw frames, domain logs, talker rankings and port tables stay out of SQLite.
+- **Compatibility:** read-only review supports database versions 1–3. The
+  first writable open upgrades older databases to version 3. Older builds
+  cannot open an upgraded file. Keep a backup if you plan to switch back.
 - **Reliability:** one writer per local database, concurrent readers, batched
   WAL transactions. The recorder allows one second for late frames and buffers
   up to 120 seconds. Frames arriving after their interval closes still count

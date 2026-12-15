@@ -95,6 +95,9 @@ func Run(parent context.Context, m Monitor) (*storage.Snapshot, error) {
 	capture := tshark.Capture
 	if m.Target == "" && m.TargetMAC == "" {
 		stats.EnableDNS()
+		if store != nil {
+			stats.EnableDNSHistory()
+		}
 		capture = tshark.CapturePassive
 	}
 	stats.SetLocalIPs(localIPs(m.Target))

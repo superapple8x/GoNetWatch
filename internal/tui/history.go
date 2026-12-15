@@ -235,6 +235,9 @@ func emptyHistory() []string {
 }
 
 type reviewModel struct {
+	hasDNS                           bool
+	baseline                         *dnsBaseline
+	reviewWidth                      int
 	sections                         [4][]string
 	s                                *storage.Snapshot
 	page, offset, start, span, total int
@@ -246,6 +249,9 @@ func newReview(s *storage.Snapshot) *reviewModel {
 	r := &reviewModel{s: s, total: max(1, int((s.End.Sub(s.Start)+time.Second-1)/time.Second))}
 	r.span = r.total
 	for _, v := range s.Intervals {
+		if v.DNS != nil {
+			r.hasDNS = true
+		}
 		r.down += v.Download
 		r.up += v.Upload
 		if v.DurationNS > 0 {
@@ -263,12 +269,19 @@ func (a *launcher) reviewKey(k string) tea.Cmd {
 		return a.switchTab(historyPage)
 	case "e":
 		return a.exportSession(r.s.ID)
-	case "tab", "shift+tab", "1", "2", "3", "4":
+	case "c":
+		if r.page == 4 {
+			a.pinDNS()
+		}
+	case "tab", "shift+tab", "1", "2", "3", "4", "5":
+		if k == "5" && !r.hasDNS {
+			return nil
+		}
 		switch k {
 		case "tab":
-			r.page = cycle(r.page, 1, 4)
+			r.page = cycle(r.page, 1, r.pages())
 		case "shift+tab":
-			r.page = cycle(r.page, -1, 4)
+			r.page = cycle(r.page, -1, r.pages())
 		default:
 			r.page = int(k[0] - '1')
 		}
@@ -278,6 +291,9 @@ func (a *launcher) reviewKey(k string) tea.Cmd {
 	case "down":
 		r.offset = max(0, min(r.offset+1, len(r.details())-1))
 	case "+", "=", "-":
+		if r.page == 4 {
+			r.offset = 0
+		}
 		old := r.span
 		if k == "-" {
 			r.span = min(r.total, 2*old)
@@ -286,8 +302,14 @@ func (a *launcher) reviewKey(k string) tea.Cmd {
 		}
 		r.start += (old - r.span) / 2
 	case "left":
+		if r.page == 4 {
+			r.offset = 0
+		}
 		r.start -= max(1, r.span/4)
 	case "right":
+		if r.page == 4 {
+			r.offset = 0
+		}
 		r.start += max(1, r.span/4)
 	}
 	r.start = max(0, min(r.start, r.total-r.span))
@@ -295,6 +317,9 @@ func (a *launcher) reviewKey(k string) tea.Cmd {
 }
 
 func (r *reviewModel) details() []string {
+	if r.page == 4 {
+		return r.dnsLines(r.reviewWidth)
+	}
 	if cached := r.sections[r.page]; cached != nil {
 		return cached
 	}
@@ -333,7 +358,9 @@ func (r *reviewModel) lines(w, h int) []string {
 	}
 	lines := []string{fmt.Sprintf("#%d  %s  %s  %s  %s", s.ID, iface, clock(s.End.Sub(s.Start)), humanBytes(s.Bytes), historyStatus(s.Summary))}
 	if r.page != 0 {
-		return append(lines, r.details()[r.offset:]...)
+		r.reviewWidth = w
+		details := r.details()
+		return append(lines, details[min(r.offset, len(details)):]...)
 	}
 	avg := float64(s.Bytes) * 8 / max(1e-9, s.End.Sub(s.Start).Seconds())
 	lines = append(lines, fmt.Sprintf("↓ %s   ↑ %s   %d packets", humanBytes(r.down), humanBytes(r.up), s.Packets), "Peak "+rate(r.peak)+"    Average "+rate(avg))

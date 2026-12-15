@@ -11,6 +11,7 @@ const bufferSeconds = 120
 
 // Interval keeps integer counters so reports can aggregate without rounding rates.
 type Interval struct {
+	DNS                              *DNSHistory `json:"-"`
 	Start                            time.Time
 	DurationNS                       int64
 	Bytes, Download, Upload, Packets int64
@@ -152,7 +153,11 @@ func (s *TrafficStats) Drain(end time.Time, final bool) Batch {
 		}
 	}
 	b.Unplaced = rec.unplaced
+	next := rec.next
 	s.mu.Unlock()
+	if s.dns != nil && s.dns.history != nil && s.dns.drainHistory(b.Rows, next, end, final) {
+		s.HistoryIncomplete.Store(true)
+	}
 
 	ad := s.anomalyDetector
 	ad.mu.Lock()

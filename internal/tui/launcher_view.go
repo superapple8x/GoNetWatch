@@ -69,6 +69,15 @@ func (a *launcher) View() string {
 		if w < 34 {
 			names = []string{"Home", "Mix", "Events", "Loss"}
 		}
+		if a.review.hasDNS {
+			names = append(names, "DNS")
+			if w < 55 {
+				names = []string{"Home", "Mix", "Events", "Loss", "DNS"}
+			}
+			if w < 38 {
+				names = []string{"Top", "Mix", "Log", "Gap", "DNS"}
+			}
+		}
 		tab = a.review.page
 	}
 	lines := []string{split(text.Bold(true).Render("GoNetWatch"), dim.Render(title), w), navigation(names, tab, w), rule(w)}
@@ -231,6 +240,12 @@ func (a *launcher) content(w, h int) ([]string, string) {
 		footer := "Tab Views  ←→ Pan  +/- Zoom  ↑↓ Scroll  e Export  Esc Back"
 		if w < 60 {
 			footer = "Tab  ←→  +/-  e Export  Esc Back"
+		}
+		if a.review.page == 4 {
+			footer = "c Pin/clear  ←→ Pan  +/- Zoom  ↑↓ Scroll  Esc Back"
+			if w < 52 {
+				footer = "c Pin  ←→  +/-  ↑↓  Esc Back"
+			}
 		}
 		return a.review.lines(w, h), footer
 	case a.tab == historyPage:
@@ -518,7 +533,7 @@ func (a *launcher) detail() []string {
 
 func (a *launcher) helpLines() []string {
 	if a.review != nil {
-		return []string{"Tab / Shift+Tab · change review section", "← → · pan    + / - · zoom", "↑ ↓ · scroll    e · export", "Esc · back"}
+		return []string{"Tab / Shift+Tab · change review section", "← → · pan    + / - · zoom", "↑ ↓ · scroll    e · export", "DNS · c pins or clears a comparison", "Esc · back"}
 	}
 	lines := [][]string{
 		{"← → · change selector   Enter on [ ] · edit or scan", "Enter on ▶ Start Live Monitor · begin capture", "Ctrl+S · save preferences   q on dashboard · finish"},

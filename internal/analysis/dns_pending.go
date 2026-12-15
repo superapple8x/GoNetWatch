@@ -50,6 +50,7 @@ func (d *dnsAnalyzer) start(k question, t time.Time, b *dnsBucket) {
 	}
 	if len(d.pending) >= maxKeys {
 		b.partial = true
+		d.history.record(t, DNSHistory{Partial: true})
 		return
 	}
 	r := &request{key: k, sent: t, deadline: t.Add(dnsTimeout)}
@@ -66,6 +67,9 @@ func (d *dnsAnalyzer) remove(r *request) *request {
 func (d *dnsAnalyzer) finish() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.history != nil {
+		return
+	} // final Drain handles idle deadlines before discarding pending requests
 	clear(d.pending)
 	d.deadlines = nil
 }

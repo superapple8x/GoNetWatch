@@ -1,6 +1,6 @@
 # DNS analytics in Domains
 
-Milestone 3 · Passive dashboard implemented · Baseline `8fbfa17`
+Milestone 4 · Passive DNS history implemented · Baseline `8fbfa17`
 
 Keep **4 Domains** as the single place to answer two questions. Which names
 appeared recently? Did the observed DNS requests receive timely answers?
@@ -9,7 +9,7 @@ was cached. Show that hostname with an SNI badge and blank DNS measurements.
 
 Start with live passive sessions. Keep the current capture permissions, five
 tabs, existing behavior in other modes, and existing export formats. No active
-lookups, device profiling, third-party enrichment or new persistent records.
+lookups, device profiling, third-party enrichment or stored hostname logs.
 The [engine](../internal/analysis/dns.go) runs in passive sessions. The
 combined [Domains dashboard](../internal/tui/domains.go) uses rolling snapshots.
 The raw view retains the 50-entry log. In passive mode that log uses
@@ -162,6 +162,27 @@ disabled still allows analytics and that no new names enter SQLite. Run
 `go test ./...` and `go test -race ./internal/...` in Ubuntu with the project
 [build prerequisites](../README.md#requirements). Use offline fixtures only.
 
-**Later milestones.** Design aggregate history, alerts and report extensions
+## Milestone 4 — saved session review
+
+The [recorder](../internal/analysis/dns_history.go) aligns DNS counters to
+session-relative traffic intervals. A query belongs to its request second.
+Replies, response errors and matched RTT sums belong to the reply second.
+Unanswered keys belong to the deadline second. Pending requests that have
+not expired at shutdown are discarded. A late update to a closed interval
+marks history incomplete. No names or addresses enter the DNS payload.
+
+SQLite schema 3 adds a nullable `dns` column to `traffic_samples` in a
+transaction. NULL preserves the distinction between unavailable history
+and an observed idle interval (`{}`). Read-only opens do not migrate older
+databases. The same transaction saves traffic and DNS. Pruning and deletion
+remove both together. Report and CLI formats remain unchanged.
+
+The [review page](../internal/tui/dns_review.go) divides query counts by
+recorded duration, sums RTT before dividing by matched samples, and divides
+errors by replies. Zoom and pan select whole intervals. The last interval
+can be fractional. Comparison pins retain only a range identifier and its
+aggregate values for the lifetime of the launcher.
+
+**Later milestones.** Design alerts and report extensions
 separately. Keep domain persistence opt-in. Defer TTL distributions and
 percentiles until their sample semantics and memory costs are tested.
