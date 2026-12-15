@@ -57,6 +57,8 @@ type dnsBucket struct {
 }
 
 type dnsAnalyzer struct {
+	checked   time.Time
+	closed    bool
 	history   *dnsRecorder
 	mu        sync.Mutex
 	loss      atomic.Int64

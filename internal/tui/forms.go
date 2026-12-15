@@ -435,6 +435,19 @@ func (a *launcher) form() []choice {
 			rows = append(rows, input("Database path", &p.Storage.Path, "Default"), number("Retention (days)", &p.Storage.RetentionDays), number("Flush interval (s)", &p.Storage.FlushSeconds))
 		case 3:
 			rows = append(rows, toggle("Adaptive baseline", &p.Alerts.Adaptive), number("Source limit (pps)", &p.Alerts.Source), number("Broadcasts per sec", &p.Alerts.Broadcast), number("Baseline (s)", &p.Alerts.Baseline), number("Cooldown (s)", &p.Alerts.Cooldown))
+			d := &p.Alerts.DNS
+			rows = append(rows, toggle("Passive DNS alerts", &d.Enabled))
+			if d.Enabled {
+				rows = append(rows,
+					number("DNS mean RTT (ms)", &d.LatencyMS),
+					number("DNS error rate (%)", &d.FailurePercent),
+					number("Unanswered / 10s", &d.Timeouts),
+					number("SERVFAIL / 10s", &d.Servfail),
+					number("DNS queries / 10s", &d.Queries),
+					number("DNS minimum samples", &d.MinSamples),
+					number("DNS cooldown (s)", &d.Cooldown),
+				)
+			}
 		case 4:
 			rows = append(rows, options("Report on exit", &p.Report, reportOptions), options("Default format", &p.Reporting.Format, formats), input("Output directory", &p.Reporting.Directory, "reports"))
 		}

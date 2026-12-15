@@ -136,3 +136,19 @@ func TestDomainsFallbackAndLoss(t *testing.T) {
 		t.Fatal(m.View())
 	}
 }
+
+func TestDNSAlertStatus(t *testing.T) {
+	m := domainFixture()
+	m.tab = 4
+	now := time.Now()
+	m.alerts = []analysis.Alert{{Type: analysis.AnomalyDNSLatency, Source: "DNS", Message: "DNS mean RTT", Timestamp: now}}
+	if !strings.Contains(m.View(), "Warning") {
+		t.Fatal(m.View())
+	}
+	recovered := now.Add(time.Minute)
+	m.alerts[0].Recovered = &recovered
+	pressDomain(&m, "enter")
+	if !strings.Contains(m.snapshot, "Recovered at") || !strings.Contains(m.snapshot, "DNS_HIGH_LATENCY") {
+		t.Fatal(m.snapshot)
+	}
+}

@@ -233,6 +233,17 @@ func (m AnalysisModel) domainRows(w int) ([]tableRow, string) {
 	return rows, summary
 }
 
+func alertMessage(a analysis.Alert) string {
+	message := clean(a.Message)
+	if a.Source != "DNS" {
+		return message
+	}
+	if a.Recovered != nil {
+		return "Recovered · " + message
+	}
+	return "Warning · " + message
+}
+
 func (m AnalysisModel) tableData() ([]tableRow, string) {
 	var rows []tableRow
 	var summary string
@@ -255,8 +266,12 @@ func (m AnalysisModel) tableData() ([]tableRow, string) {
 		for i := len(m.alerts) - 1; i >= 0; i-- {
 			a := m.alerts[i]
 			stamp := a.Timestamp.Format("15:04:05")
-			message := clean(a.Message)
-			rows = append(rows, tableRow{line: dim.Render(stamp) + "   " + message, detail: fmt.Sprintf("%s   %s\n\n%s", stamp, a.Type, message)})
+			message := alertMessage(a)
+			detail := fmt.Sprintf("%s   %s\n\n%s", stamp, a.Type, message)
+			if a.Source == "DNS" && a.Recovered != nil {
+				detail += "\nRecovered at " + a.Recovered.Local().Format("15:04:05")
+			}
+			rows = append(rows, tableRow{line: dim.Render(stamp) + "   " + message, detail: detail})
 		}
 	}
 	if m.filter != "" {
@@ -407,7 +422,7 @@ func (m AnalysisModel) tableView(w, height int) []string {
 				textLine = m.formatTrafficRow(rowW, talkers[i], false).line
 			} else {
 				a := m.alerts[len(m.alerts)-1-i]
-				textLine = dim.Render(a.Timestamp.Format("15:04:05")) + "   " + clean(a.Message)
+				textLine = dim.Render(a.Timestamp.Format("15:04:05")) + "   " + alertMessage(a)
 			}
 			line := "  " + textLine
 			if i == m.offset {

@@ -191,9 +191,16 @@ func (s *TrafficStats) ProcessPacket(pkt models.PacketData) {
 }
 
 // Close drains accepted analysis work. Call once after the producer stops.
-func (s *TrafficStats) Close() {
+func (s *TrafficStats) Close() { s.CloseAt(time.Now()) }
+
+// CloseAt checks the last completed DNS second after draining accepted work.
+func (s *TrafficStats) CloseAt(end time.Time) {
 	close(s.analysisChan)
 	<-s.workerDone
+	if s.dns != nil {
+		s.checkDNSUntil(end.Truncate(time.Second))
+		s.dns.finish()
+	}
 }
 
 func (s *TrafficStats) RecordParseError() {
@@ -244,11 +251,6 @@ func (s *TrafficStats) appendDomain(entry DomainEntry) {
 // Under load it drains up to 64 queued packets per AnomalyDetector lock acquisition.
 func (s *TrafficStats) analysisWorker() {
 	defer close(s.workerDone)
-	defer func() {
-		if s.dns != nil {
-			s.dns.finish()
-		}
-	}()
 	var batch [64]models.PacketData
 	for pkt := range s.analysisChan {
 		s.analyzeNames(pkt)

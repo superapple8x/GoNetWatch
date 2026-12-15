@@ -60,3 +60,36 @@ func TestDNSHistoryReopen(t *testing.T) {
 		t.Fatal("wrong history measurements", rows)
 	}
 }
+
+func TestDNSIncidentRecoverySurvivesReopen(t *testing.T) {
+	r, path := startTest(t)
+	s := r.stats
+	s.EnableDNS()
+	s.EnableDNSHistory()
+	start := s.GetStartTime()
+	for i := range 3 {
+		s.ProcessPacket(models.PacketData{Timestamp: start, Protocol: "UDP", SrcPort: 53, DstPort: 40000, DNS: &models.DNSMessage{Name: "private.example", Response: true, Code: 2, ID: uint16(i)}})
+	}
+	s.ProcessPacket(models.PacketData{Timestamp: start.Add(11 * time.Second), Protocol: "UDP", SrcPort: 53, DstPort: 40000, DNS: &models.DNSMessage{Name: "private.example", Response: true}})
+	s.CloseAt(start.Add(13 * time.Second))
+	r.flush(start.Add(13*time.Second), true)
+	if r.failure != nil {
+		t.Fatal(r.failure)
+	}
+	if err := r.store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err := storage.Open(path, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	snap, err := db.Load(r.meta.ID)
+	if err != nil || len(snap.Alerts) != 1 {
+		t.Fatal(err, snap.Alerts)
+	}
+	a := snap.Alerts[0]
+	if a.Type != "DNS_SERVFAIL_SPIKE" || a.Recovered == nil || !a.Recovered.After(a.Timestamp) || bytes.Contains([]byte(a.Message), []byte("private.example")) {
+		t.Fatal(a)
+	}
+}

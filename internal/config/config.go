@@ -20,11 +20,12 @@ type Options struct {
 		FlushSeconds  int    `json:"flush_seconds"`
 	} `json:"storage"`
 	Alerts struct {
-		Broadcast int  `json:"broadcast_pps"`
-		Source    int  `json:"source_pps"`
-		Cooldown  int  `json:"cooldown_seconds"`
-		Adaptive  bool `json:"adaptive"`
-		Baseline  int  `json:"baseline_seconds"`
+		DNS       analysis.DNSAlertConfig `json:"dns"`
+		Broadcast int                     `json:"broadcast_pps"`
+		Source    int                     `json:"source_pps"`
+		Cooldown  int                     `json:"cooldown_seconds"`
+		Adaptive  bool                    `json:"adaptive"`
+		Baseline  int                     `json:"baseline_seconds"`
 	} `json:"alerts"`
 	Reporting struct {
 		Format    string `json:"format"`
@@ -36,6 +37,7 @@ func Default() Options {
 	var o Options
 	o.Storage.Enabled, o.Storage.RetentionDays, o.Storage.FlushSeconds = true, 7, 5
 	a := analysis.DefaultConfig()
+	o.Alerts.DNS = a.DNS
 	o.Alerts.Broadcast, o.Alerts.Source, o.Alerts.Cooldown = a.BroadcastThreshold, a.DoSThreshold, int(a.UnsecureCooldown/time.Second)
 	o.Alerts.Adaptive, o.Alerts.Baseline = !a.Fixed, a.Baseline
 	o.Reporting.Format, o.Reporting.Directory = "html", "reports"
@@ -102,6 +104,10 @@ func (o Options) Validate() error {
 	if a.Broadcast < 1 || a.Source < 1 || a.Cooldown < 1 || a.Cooldown > 86400 || a.Baseline < 2 || a.Baseline > 86400 {
 		return errors.New("alerts: thresholds must be positive, cooldown_seconds 1–86400 and baseline_seconds 2–86400")
 	}
+	d := a.DNS
+	if d.Enabled && (d.LatencyMS < 1 || d.LatencyMS > 5000 || d.FailurePercent < 1 || d.FailurePercent > 100 || d.Timeouts < 1 || d.Servfail < 1 || d.Queries < 1 || d.MinSamples < 1 || d.Cooldown < 1 || d.Cooldown > 86400) {
+		return errors.New("alerts.dns: latency_ms must be 1–5000, failure_percent 1–100, cooldown_seconds 1–86400 and counts positive")
+	}
 	if o.Reporting.Directory == "" {
 		return errors.New("reporting.directory cannot be empty")
 	}
@@ -114,6 +120,7 @@ func (o Options) Validate() error {
 
 func (o Options) Detector() analysis.Config {
 	c := analysis.DefaultConfig()
+	c.DNS = o.Alerts.DNS
 	c.BroadcastThreshold, c.DoSThreshold = o.Alerts.Broadcast, o.Alerts.Source
 	c.UnsecureCooldown = time.Duration(o.Alerts.Cooldown) * time.Second
 	c.DataRetention = max(c.DataRetention, c.UnsecureCooldown)

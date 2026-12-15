@@ -204,7 +204,17 @@ Example (MITM disabled; stale target values are ignored):
     "source_pps": 500,
     "cooldown_seconds": 10,
     "adaptive": true,
-    "baseline_seconds": 30
+    "baseline_seconds": 30,
+    "dns": {
+      "enabled": true,
+      "latency_ms": 250,
+      "failure_percent": 20,
+      "timeouts": 5,
+      "servfail": 3,
+      "queries": 1000,
+      "min_samples": 10,
+      "cooldown_seconds": 60
+    }
   },
   "reporting": {
     "format": "html",
@@ -429,6 +439,30 @@ sudo -u gonetwatch /usr/local/bin/gonetwatch sessions --db /var/lib/gonetwatch/h
 | `POSSIBLE_DOS` | A single source exceeds its adaptive packet-rate limit |
 | `TARGET_OFFLINE` | MITM target failed liveness checks and spoofing paused |
 | `TARGET_RECONNECTED` | MITM target returned and spoofing resumed |
+
+### Passive DNS health alerts
+
+Open **Settings → Alerts → Passive DNS alerts** to change these defaults.
+Press **5** during live monitoring to view alerts. With history enabled,
+open the saved session’s **Incidents** section to review recoveries.
+
+| Warning | Trigger in the last 10 seconds |
+| --- | --- |
+| `DNS_HIGH_LATENCY` | Mean RTT ≥ 250 ms across at least 10 matched replies |
+| `DNS_FAILURE_SPIKE` | At least 20% nonzero response codes across at least 10 replies |
+| `DNS_TIMEOUT_SPIKE` | At least 5 unanswered requests pass their five-second deadline |
+| `DNS_SERVFAIL_SPIKE` | At least 3 SERVFAIL replies |
+| `DNS_VOLUME_SPIKE` | At least 1,000 queries |
+
+The checks run once per second even without a dashboard or history.
+They allow one second for late packets and skip incomplete windows.
+Each rule emits one warning per episode with at least 60 seconds between
+warnings of the same type. Volume can recover on silence. Other rules
+need new evidence below the threshold. NXDOMAIN counts toward the error
+rate and can be expected. An unanswered request may reflect limited
+capture visibility. DNS alerts contain aggregate figures only.
+
+### Packet-rate alerts
 
 Packet-rate detection starts with a 500 pps floor. After 30 consecutive active
 seconds, the limit becomes the source's moving mean plus the larger of 50% or

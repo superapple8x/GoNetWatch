@@ -139,6 +139,12 @@ func Run(parent context.Context, m Monitor) (*storage.Snapshot, error) {
 		defer close(flushed)
 		ticker := time.NewTicker(time.Duration(m.Options.Storage.FlushSeconds) * time.Second)
 		defer ticker.Stop()
+		var dnsTick <-chan time.Time
+		if m.Target == "" && m.TargetMAC == "" && m.Options.Alerts.DNS.Enabled {
+			dnsTimer := time.NewTicker(time.Second)
+			defer dnsTimer.Stop()
+			dnsTick = dnsTimer.C
+		}
 		nextPrune := time.Now().Add(time.Hour)
 		for {
 			select {
@@ -148,6 +154,8 @@ func Run(parent context.Context, m Monitor) (*storage.Snapshot, error) {
 				}
 				r.flush(result.end, true)
 				return
+			case now := <-dnsTick:
+				stats.CheckDNSAlerts(now)
 			case now := <-ticker.C:
 				r.flush(now, false)
 				if store != nil && now.After(nextPrune) {
@@ -191,7 +199,7 @@ func Run(parent context.Context, m Monitor) (*storage.Snapshot, error) {
 	}
 	captureErr := <-done
 	end := time.Now()
-	stats.Close()
+	stats.CloseAt(end)
 	err = errors.Join(uiErr, captureErr)
 	finish <- outcome{end, err != nil}
 	<-flushed

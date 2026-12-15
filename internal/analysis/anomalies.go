@@ -21,6 +21,7 @@ const (
 
 // Config holds configuration for the anomaly detector.
 type Config struct {
+	DNS                DNSAlertConfig
 	Fixed              bool
 	Baseline           int
 	BroadcastThreshold int           // Broadcasts per second
@@ -33,6 +34,7 @@ type Config struct {
 // DefaultConfig returns the default configuration.
 func DefaultConfig() Config {
 	return Config{
+		DNS:                DefaultDNSAlerts(),
 		Baseline:           30,
 		BroadcastThreshold: 50,
 		DoSThreshold:       500,
@@ -64,11 +66,12 @@ const maxAllAlerts = 4096
 
 // AnomalyDetector monitors network traffic for suspicious patterns.
 type AnomalyDetector struct {
-	sequence int64
-	open     map[string]Alert
-	changes  map[int64]Alert
-	overflow bool
-	mu       sync.Mutex
+	dnsCooldown map[AnomalyType]time.Time
+	sequence    int64
+	open        map[string]Alert
+	changes     map[int64]Alert
+	overflow    bool
+	mu          sync.Mutex
 
 	config Config
 
@@ -349,6 +352,9 @@ func (ad *AnomalyDetector) addAlert(alert Alert) {
 	ad.sequence++
 	alert.ID = ad.sequence
 	switch alert.Type {
+	case AnomalyDNSLatency, AnomalyDNSFailure, AnomalyDNSTimeout, AnomalyDNSServfail, AnomalyDNSVolume:
+		alert.Severity = "Warning"
+		ad.open[string(alert.Type)] = alert
 	case AnomalyDoS, AnomalyBroadcastStorm:
 		alert.Severity = "Critical"
 		ad.open[alert.Source] = alert

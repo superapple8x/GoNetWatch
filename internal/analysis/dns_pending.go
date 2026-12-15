@@ -67,6 +67,7 @@ func (d *dnsAnalyzer) remove(r *request) *request {
 func (d *dnsAnalyzer) finish() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	d.closed = true
 	if d.history != nil {
 		return
 	} // final Drain handles idle deadlines before discarding pending requests

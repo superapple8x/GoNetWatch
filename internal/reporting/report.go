@@ -340,7 +340,7 @@ func severityForAlert(t string) (class, label string) {
 		return "sev-critical", "Critical"
 	case "POSSIBLE_DOS":
 		return "sev-critical", "Critical"
-	case "UNSECURE_PROTOCOL":
+	case "UNSECURE_PROTOCOL", "DNS_HIGH_LATENCY", "DNS_FAILURE_SPIKE", "DNS_TIMEOUT_SPIKE", "DNS_SERVFAIL_SPIKE", "DNS_VOLUME_SPIKE":
 		return "sev-warning", "Warning"
 	default:
 		return "sev-info", "Info"

@@ -1,6 +1,6 @@
 # DNS analytics in Domains
 
-Milestone 4 · Passive DNS history implemented · Baseline `8fbfa17`
+Milestone 5 · Passive DNS health alerts implemented · Baseline `8fbfa17`
 
 Keep **4 Domains** as the single place to answer two questions. Which names
 appeared recently? Did the observed DNS requests receive timely answers?
@@ -183,6 +183,23 @@ errors by replies. Zoom and pan select whole intervals. The last interval
 can be fractional. Comparison pins retain only a range identifier and its
 aggregate values for the lifetime of the launcher.
 
-**Later milestones.** Design alerts and report extensions
+## Milestone 5 — DNS health alerts
+
+The [rules](../internal/analysis/dns_alerts.go) read aggregate buckets once
+per second. The ten-second horizon is independent of the Domains display
+span, UI freeze and SQLite checkpoint frequency. The final drain includes
+the last completed second. It does not force an incident to recover.
+The first seconds of a session use the available observations. A rule
+can trigger as soon as its absolute count or sample minimum is met.
+
+See [the alert defaults](../README.md#passive-dns-health-alerts). The
+cooldown starts when a warning opens. A sustained breach does not repeat.
+An episode that clears and recurs during cooldown can open again if it
+still exceeds the threshold at cooldown expiry. Latency and error rate
+require the same sample floor for recovery as for triggering. Timeout
+recovery needs at least one matched reply and SERVFAIL recovery needs a
+reply. Neither condition can clear on a fully silent window.
+
+**Later milestones.** Design report extensions
 separately. Keep domain persistence opt-in. Defer TTL distributions and
 percentiles until their sample semantics and memory costs are tested.
