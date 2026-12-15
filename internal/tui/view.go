@@ -227,6 +227,21 @@ func (m AnalysisModel) footer(w int) string {
 	if m.tab != 0 && w >= 64 {
 		hints += "   / filter"
 	}
+	if m.showDNS() {
+		hints = "w span  s sort  r raw"
+		if w >= 58 {
+			hints += "  Enter details"
+		}
+		if w >= 72 {
+			hints += "  f expand  / find"
+		}
+		if w >= 95 {
+			hints += "  d reverse  l local"
+		}
+		if m.fullscreen {
+			hints = "Esc back  s sort  Enter details"
+		}
+	}
 	end := "? help   q " + m.qAction()
 	if w >= 76 && lipgloss.Width(hints)+32 <= w {
 		end = "Space pause   " + end
@@ -248,6 +263,7 @@ func (m AnalysisModel) modal() string {
 			"1–5 / Tab / ← →   Change view",
 			"Space             Freeze or resume display",
 			"g / w             Graph / time span",
+			"Domains           w span · s sort · f expand",
 			"f / m             Expand / smooth graph",
 			"↑ ↓ / PgUp PgDn   Select / page",
 			"Enter             Details or expand group",

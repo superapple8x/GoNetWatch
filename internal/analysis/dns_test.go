@@ -31,6 +31,9 @@ func TestDNSWorker(t *testing.T) {
 	if !x.Partial || x.Skipped != 1 || len(x.Rows) != 2 || r.Seen() != 2 || r.Queries != 1 || r.Responses != 1 || r.Samples != 1 || r.RTT != 12*time.Millisecond || x.Codes[0] != 1 || x.Types[1] != 1 || x.Errors != 0 || x.Rows["cached.example"].HTTP != 1 || len(s.GetDomainLog()) != 3 {
 		t.Fatal(x)
 	}
+	if len(x.Trend) != 60 || x.Trend[58].Names != 2 || x.Trend[58].Queries != 1 || x.Trend[58].RTT != 12*time.Millisecond || x.Trend[59].Names != 0 {
+		t.Fatal("incorrect per-second DNS trend")
+	}
 	delete(x.Rows, "app.example")
 	if len(s.DNSWindow(now.Add(time.Second), 60).Rows) != 2 {
 		t.Fatal("snapshot aliases worker state")

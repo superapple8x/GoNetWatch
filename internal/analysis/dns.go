@@ -32,7 +32,15 @@ type DomainStats struct {
 
 func (r DomainStats) Seen() int64 { return r.Queries + r.SNI + r.HTTP + r.Discovery }
 
+// DNSSecond is one point in a window's chronological activity trend.
+type DNSSecond struct {
+	Queries, Responses, Errors, Samples int64
+	RTT                                 time.Duration
+	Names                               int
+}
+
 type DNSSnapshot struct {
+	Trend []DNSSecond
 	DNSCounts
 	Rows       map[string]DomainStats
 	Start, End time.Time // half-open window
@@ -251,7 +259,7 @@ func (s *TrafficStats) DNSWindow(now time.Time, seconds int) DNSSnapshot {
 		return DNSSnapshot{}
 	}
 	end := now.Truncate(time.Second).Add(time.Second)
-	out := DNSSnapshot{Start: end.Add(-time.Duration(seconds) * time.Second), End: end, Rows: make(map[string]DomainStats)}
+	out := DNSSnapshot{Trend: make([]DNSSecond, seconds), Start: end.Add(-time.Duration(seconds) * time.Second), End: end, Rows: make(map[string]DomainStats)}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.advance(now)
@@ -262,10 +270,15 @@ func (s *TrafficStats) DNSWindow(now time.Time, seconds int) DNSSnapshot {
 		if b.sec < out.Start.Unix() || b.sec >= end.Unix() {
 			continue
 		}
+		point := &out.Trend[b.sec-out.Start.Unix()]
+		*point = DNSSecond{Queries: b.Queries, Responses: b.Responses, Errors: b.Errors, Samples: b.Samples, RTT: b.RTT}
 		out.add(b.DNSCounts)
 		out.Partial = out.Partial || b.partial
 		out.Skipped += b.skipped
 		for name, r := range b.rows {
+			if r.Seen() > 0 {
+				point.Names++
+			}
 			v := out.Rows[name]
 			v.add(r.DNSCounts)
 			v.HTTP += r.HTTP

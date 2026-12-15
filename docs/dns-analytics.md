@@ -1,6 +1,6 @@
 # DNS analytics in Domains
 
-Milestone 2 · Passive engine implemented · Baseline `8fbfa17`
+Milestone 3 · Passive dashboard implemented · Baseline `8fbfa17`
 
 Keep **4 Domains** as the single place to answer two questions. Which names
 appeared recently? Did the observed DNS requests receive timely answers?
@@ -11,8 +11,8 @@ Start with live passive sessions. Keep the current capture permissions, five
 tabs, existing behavior in other modes, and existing export formats. No active
 lookups, device profiling, third-party enrichment or new persistent records.
 The [engine](../internal/analysis/dns.go) runs in passive sessions. The
-combined dashboard below is planned for milestone 3. Today the existing
-Domains tab still reads the 50-entry log. In passive mode that log uses
+combined [Domains dashboard](../internal/tui/domains.go) uses rolling snapshots.
+The raw view retains the 50-entry log. In passive mode that log uses
 explicit field sources and omits question names echoed by DNS replies.
 
 Call `stats.DNSWindow(now, seconds)` for an independent snapshot. The
@@ -156,7 +156,7 @@ and throughput with the existing parser and analysis benchmarks.
 | Idle for 10 seconds after a burst | Burst leaves the 10-second view and remains in the 60-second view |
 | Detail cap reached | Partial indicator, global query totals continue, no synthetic errors |
 
-**Milestone 3 — UI.** Test the example above, narrow layouts, search, sorting,
+**Milestone 3 — UI (implemented).** Test the example above, narrow layouts, search, sorting,
 freeze, raw view, selection stability and tab shortcuts. Verify that history
 disabled still allows analytics and that no new names enter SQLite. Run
 `go test ./...` and `go test -race ./internal/...` in Ubuntu with the project

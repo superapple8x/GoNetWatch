@@ -215,7 +215,7 @@ Five views:
 | **Overview** | Headline rates, sparklines, bandwidth graph, top sources, protocol mix, recent events |
 | **Traffic** | Top 100 sources by sent bytes, current two-way rate, share, sortable and filterable |
 | **Protocols** | Transport protocol distribution and top service ports; unknown ports collapsed |
-| **Domains** | Grouped SNI/DNS/HTTP names, observation counts and last-seen time |
+| **Domains** | Passive DNS health, query types, response codes and grouped DNS/SNI/HTTP names |
 | **Alerts** | Recent anomaly and target-liveness events, newest first |
 
 ### Controls
@@ -224,8 +224,8 @@ Five views:
 |---|---|
 | `1`–`5`, Tab, ←/→ | Switch view |
 | `g` | Graph: local down/up, all frames, packet rate |
-| `w` | Time span: 10 s, 1 min, 5 min |
-| `f` | Expand the graph; `Esc` returns |
+| `w` | Time span for Overview or passive Domains independently (10 s, 1 min, 5 min) |
+| `f` | Expand the graph or passive Domains table; `Esc` returns |
 | `m` | Toggle one-second smoothing |
 | `Space` | Freeze/resume the display; capture and analysis continue |
 | ↑/↓ or `j`/`k`, PgUp/PgDn | Select rows or page |
@@ -233,7 +233,7 @@ Five views:
 | `Enter` | Row details, or expand/collapse a port group |
 | `Esc` | Clear selection/filter or leave expanded graph |
 | `/` then Enter | Filter the current list; `Esc` clears |
-| `s` | Traffic sort: sent bytes or IP |
+| `s` | Traffic sort by sent bytes or IP. Passive Domains sort by last seen, observations, DNS queries or average RTT |
 | `a` | Traffic: active (non-zero rate) sources only |
 | `o` | Protocols: expand unknown ports |
 | `r` | Domains: raw recent log, including repeated entries |
@@ -241,6 +241,23 @@ Five views:
 | `?` | Keyboard shortcut overlay |
 | `i` | Session details and capture health |
 | `q` | **Live Monitor:** end capture using the report preference. **Record dashboard:** return to progress while recording continues. |
+
+### Reading the Domains tab
+
+Press **4** during passive monitoring. The default 60-second summary covers
+all observed traffic. Search and the reverse/local toggles only filter the
+table. **Seen** combines name observations from DNS, SNI and HTTP. **DNS Q**
+counts standard DNS requests alone. On narrow screens D, S and H identify
+the three sources. Press **Enter** for a name’s response codes and RTT sample
+count. **r** switches to the most recent 50 observations, independent of the
+selected window.
+
+Average RTT uses matched exchanges. Error rate counts nonzero codes among
+observed replies, including NXDOMAIN. Unanswered requests are separate.
+A dash means no measurement is available. **Partial** indicates loss or
+limited detail. On tall screens the sparklines show per-second activity
+within the selected window. Other capture modes retain the grouped log.
+See [DNS analytics](docs/dns-analytics.md) for counting and retention details.
 
 By default the graph starts with a one-second moving average. Press `m` to see the
 original 250 ms samples. Numeric rates always average the last completed

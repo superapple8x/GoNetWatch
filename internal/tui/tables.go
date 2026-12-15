@@ -273,6 +273,9 @@ func (m AnalysisModel) rows() []tableRow { rows, _ := m.tableData(); return rows
 // rowCount returns the number of rows on the current tab without formatting
 // off-screen styled strings when no text filter is active.
 func (m AnalysisModel) rowCount() int {
+	if m.showDNS() {
+		return len(m.dnsNames)
+	}
 	if m.filter != "" {
 		return len(m.rows())
 	}
@@ -328,6 +331,12 @@ func (m AnalysisModel) protocolLines(w int) []string {
 
 func (m AnalysisModel) pageSize() int {
 	n := m.height - 8
+	if m.showDNS() {
+		if m.fullscreen {
+			n += 2
+		}
+		n -= len(m.dnsHealth(m.contentWidth()))
+	}
 	if m.height >= 22 {
 		n--
 	}
@@ -338,6 +347,9 @@ func (m AnalysisModel) pageSize() int {
 }
 
 func (m AnalysisModel) tableView(w, height int) []string {
+	if m.showDNS() {
+		return m.dnsView(w, height)
+	}
 	title := tabs[m.tab]
 	heading := "Time       Event"
 	var lines []string
@@ -353,7 +365,7 @@ func (m AnalysisModel) tableView(w, height int) []string {
 	case 3:
 		heading = pad("Domain", w-27) + "  Type    Count   Last     "
 		if m.raw {
-			title = "Raw log"
+			title = "Raw log · recent 50"
 			heading = "Time      Type   Name"
 		}
 	case 4:

@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"gonetwatch/internal/analysis"
 	"gonetwatch/internal/supervisor"
 	"strings"
 	"time"
@@ -58,7 +59,7 @@ func (m *AnalysisModel) refresh() {
 		m.portStats = m.stats.GetTopPorts(50)
 		m.refreshProtocols()
 	case 3:
-		m.domainLog = m.stats.GetDomainLog()
+		m.refreshDomains()
 	case 4:
 		// Alerts and header counters already refreshed in refreshCommon.
 	}
@@ -72,7 +73,7 @@ func (m *AnalysisModel) refreshAll() {
 	m.topTalkers = m.stats.GetTopTalkers(100)
 	m.portStats = m.stats.GetTopPorts(50)
 	m.refreshProtocols()
-	m.domainLog = m.stats.GetDomainLog()
+	m.refreshDomains()
 }
 
 func (m AnalysisModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -113,6 +114,9 @@ func (m AnalysisModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 			}
 			m.offset = 0
+			if m.showDNS() {
+				m.orderDNS("")
+			}
 			return m, nil
 		}
 		if m.overlay != "" && k != "ctrl+c" {
@@ -131,7 +135,7 @@ func (m AnalysisModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.refresh()
 			}
 		case "f":
-			if m.tab == 0 {
+			if m.tab == 0 || m.showDNS() {
 				m.fullscreen = !m.fullscreen
 			}
 		case "m":
@@ -148,12 +152,16 @@ func (m AnalysisModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				switch k {
 				case "r":
 					m.raw = !m.raw
+					m.fullscreen = false
 				case "d":
 					m.raw = false
 					m.reverse = !m.reverse
 				case "l":
 					m.raw = false
 					m.local = !m.local
+				}
+				if m.showDNS() {
+					m.orderDNS("")
 				}
 				m.offset = 0
 			}
@@ -164,6 +172,12 @@ func (m AnalysisModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		case "enter":
 			if m.tab != 0 {
+				if m.showDNS() {
+					if m.offset < len(m.dnsNames) {
+						m.overlay, m.snapshot = "Domain details", m.dnsDetails(m.dnsNames[m.offset])
+					}
+					break
+				}
 				rows := m.rows()
 				if m.offset < len(rows) {
 					row := rows[m.offset]
@@ -182,6 +196,9 @@ func (m AnalysisModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.quitting = true
 		case " ":
 			m.frozen = !m.frozen
+			if !m.frozen {
+				m.frozenDNS = [len(spans)]analysis.DNSSnapshot{}
+			}
 			if m.stats != nil {
 				if m.frozen {
 					m.refreshAll()
@@ -199,6 +216,10 @@ func (m AnalysisModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.tab = int(k[0] - '1')
 			}
 			m.offset, m.filter = 0, ""
+			m.dnsNames = nil
+			if m.frozen && m.showDNS() {
+				m.orderDNS("")
+			}
 			m.fullscreen = false
 			if !m.frozen && m.stats != nil {
 				m.refresh()
@@ -210,9 +231,21 @@ func (m AnalysisModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "w":
 			if m.tab == 0 {
 				m.span = (m.span + 1) % len(spans)
+			} else if m.showDNS() {
+				m.dnsSpan = (m.dnsSpan + 1) % len(spans)
+				if m.frozen {
+					m.dns = m.frozenDNS[m.dnsSpan]
+					m.orderDNS(m.selectedDNS())
+				} else if m.stats != nil {
+					m.refreshDomains()
+				}
 			}
 		case "s":
-			if m.tab == 1 {
+			if m.showDNS() {
+				m.dnsSort = (m.dnsSort + 1) % 4
+				m.offset = 0
+				m.orderDNS("")
+			} else if m.tab == 1 {
 				m.sortName = !m.sortName
 				m.offset = 0
 			}
@@ -221,7 +254,14 @@ func (m AnalysisModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.filtering = true
 			}
 		case "esc":
+			if m.showDNS() && m.fullscreen {
+				m.fullscreen = false
+				break
+			}
 			m.filter, m.offset, m.fullscreen = "", 0, false
+			if m.showDNS() {
+				m.orderDNS("")
+			}
 		case "up", "k":
 			m.offset = max(0, m.offset-1)
 		case "down", "j":

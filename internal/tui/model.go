@@ -30,8 +30,12 @@ type AnalysisModel struct {
 	mitmTarget               string
 
 	// Phase 5: Deep Inspection
-	domainLog []analysis.DomainEntry
-	alerts    []analysis.Alert
+	domainLog        []analysis.DomainEntry
+	dns              analysis.DNSSnapshot
+	frozenDNS        [len(spans)]analysis.DNSSnapshot
+	dnsSpan, dnsSort int
+	dnsNames         []string
+	alerts           []analysis.Alert
 
 	// Target liveness (MITM mode). targetOnline reflects the spoof
 	// state (not just raw silence): suspect-quiet shows as online until
@@ -63,6 +67,7 @@ func NewAnalysisModel(stats *analysis.TrafficStats, iface string, mitmTarget str
 		stats:         stats,
 		interfaceName: iface,
 		span:          1,
+		dnsSpan:       1,
 		smooth:        true,
 		mitmTarget:    mitmTarget,
 		targetTimeout: targetTimeout,
