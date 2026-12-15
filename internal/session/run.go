@@ -92,6 +92,11 @@ func Run(parent context.Context, m Monitor) (*storage.Snapshot, error) {
 		}
 	}
 	stats := analysis.NewWithConfig(m.Options.Detector())
+	capture := tshark.Capture
+	if m.Target == "" && m.TargetMAC == "" {
+		stats.EnableDNS()
+		capture = tshark.CapturePassive
+	}
 	stats.SetLocalIPs(localIPs(m.Target))
 	stats.EnableHistory()
 	r := recorder{store: store, stats: stats, meta: storage.Summary{Interface: m.Interface, Target: m.Target, Start: stats.GetStartTime().UTC(), Options: m.Options}}
@@ -169,7 +174,7 @@ func Run(parent context.Context, m Monitor) (*storage.Snapshot, error) {
 	}
 	done := make(chan error, 1)
 	go func() {
-		err := tshark.Capture(ctx, m.Interface, m.Filter, accept, stats.RecordParseError)
+		err := capture(ctx, m.Interface, m.Filter, accept, stats.RecordParseError)
 		cancel()
 		done <- err
 	}()

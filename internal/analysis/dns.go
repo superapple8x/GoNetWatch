@@ -1,0 +1,286 @@
+package analysis
+
+import (
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"gonetwatch/internal/models"
+)
+
+const (
+	dnsRetention  = 300
+	dnsTimeout    = 5 * time.Second
+	maxDNSRecords = 65536
+)
+
+// DNSCounts holds additive counters. Type bin zero includes uncommon types.
+// Use Responses and Samples as denominators for error rate and mean RTT.
+type DNSCounts struct {
+	Queries, Responses, Errors, Truncated, Unanswered, Samples int64
+	RTT                                                        time.Duration
+	Types                                                      [6]int64 // Other, A, AAAA, HTTPS, MX, TXT
+	Codes                                                      [16]int64
+}
+
+type DomainStats struct {
+	DNSCounts
+	SNI, HTTP, Discovery int64
+	LastSeen             time.Time
+}
+
+func (r DomainStats) Seen() int64 { return r.Queries + r.SNI + r.HTTP + r.Discovery }
+
+type DNSSnapshot struct {
+	DNSCounts
+	Rows       map[string]DomainStats
+	Start, End time.Time // half-open window
+	Partial    bool
+	Skipped    int64
+}
+
+type dnsBucket struct {
+	sec int64
+	DNSCounts
+	rows    map[string]*DomainStats
+	partial bool
+	skipped int64
+}
+
+type dnsAnalyzer struct {
+	mu        sync.Mutex
+	loss      atomic.Int64
+	latest    int64
+	slots     [dnsRetention]dnsBucket
+	refs      map[string]int
+	records   int
+	pending   map[question]*request
+	deadlines requestHeap
+}
+
+// EnableDNS must be called before the first packet of a passive session.
+func (s *TrafficStats) EnableDNS() {
+	s.dns = &dnsAnalyzer{refs: make(map[string]int), pending: make(map[question]*request)}
+}
+
+func (s *TrafficStats) analyzeNames(p models.PacketData) {
+	if s.dns == nil {
+		if p.Hostname != "" {
+			s.recordDomain(p)
+		}
+		return
+	}
+	if p.DNS == nil && !p.DNSInvalid && p.Hostname == "" && p.SNI == "" && p.HTTPHost == "" {
+		return
+	}
+	s.dns.observe(p, s)
+}
+
+func (d *dnsAnalyzer) bucket(sec int64) *dnsBucket {
+	b := &d.slots[sec%dnsRetention]
+	if b.sec != sec {
+		for name := range b.rows {
+			d.refs[name]--
+			if d.refs[name] == 0 {
+				delete(d.refs, name)
+			}
+		}
+		d.records -= len(b.rows)
+		*b = dnsBucket{sec: sec}
+	}
+	return b
+}
+
+func (d *dnsAnalyzer) row(b *dnsBucket, name string) *DomainStats {
+	if r := b.rows[name]; r != nil {
+		return r
+	}
+	if d.records >= maxDNSRecords || (len(d.refs) >= maxKeys && d.refs[name] == 0) {
+		b.partial = true
+		return nil
+	}
+	if b.rows == nil {
+		b.rows = make(map[string]*DomainStats)
+	}
+	r := new(DomainStats)
+	b.rows[name] = r
+	d.refs[name]++
+	d.records++
+	return r
+}
+
+// Advance bounded storage even when no new requests arrive.
+func (d *dnsAnalyzer) advance(now time.Time) {
+	sec := now.Unix()
+	if sec > d.latest {
+		for i := max(d.latest+1, sec-dnsRetention+1); i <= sec; i++ {
+			d.bucket(i)
+		}
+		d.latest = sec
+	}
+	for len(d.deadlines) > 0 && now.After(d.deadlines[0].deadline) {
+		req := d.remove(d.deadlines[0])
+		t := req.deadline.Unix()
+		if t <= d.latest-dnsRetention {
+			continue
+		}
+		b := d.bucket(t)
+		b.Unanswered++
+		if r := d.row(b, req.key.name); r != nil {
+			r.Unanswered++
+		}
+	}
+}
+
+func (d *dnsAnalyzer) observe(p models.PacketData, s *TrafficStats) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.advance(p.Timestamp)
+	sec := p.Timestamp.Unix()
+	if sec <= d.latest-dnsRetention || sec < 0 {
+		return
+	}
+	b := d.bucket(sec)
+	if p.DNSInvalid {
+		b.skipped++
+		b.partial = true
+	}
+	normalize := func(name string) string { return strings.TrimSuffix(strings.ToLower(name), ".") }
+	log := func(name, source string) *DomainStats {
+		if name == "" {
+			return nil
+		}
+		s.appendDomain(DomainEntry{Hostname: name, Timestamp: p.Timestamp, Source: source})
+		r := d.row(b, name)
+		if r != nil && r.LastSeen.Before(p.Timestamp) {
+			r.LastSeen = p.Timestamp
+		}
+		return r
+	}
+	if p.SNI != "" {
+		if r := log(normalize(p.SNI), "SNI"); r != nil {
+			r.SNI++
+		}
+	}
+	if p.HTTPHost != "" {
+		if r := log(normalize(p.HTTPHost), "HTTP"); r != nil {
+			r.HTTP++
+		}
+	}
+	m := p.DNS
+	if m == nil {
+		if !p.DNSInvalid && p.SNI == "" && p.HTTPHost == "" && p.Hostname != "" {
+			if r := log(normalize(p.Hostname), "DNS"); r != nil {
+				r.Discovery++
+			}
+		}
+		return
+	}
+	name := normalize(m.Name)
+	key := question{name, p.Protocol, p.SrcIP, p.DstIP, p.SrcPort, p.DstPort, m.ID, m.Type, m.Class}
+	var r *DomainStats
+	var delta DNSCounts
+	if !m.Response {
+		r = log(name, "DNS")
+		delta.Queries = 1
+		delta.Types[typeBin(m.Type)] = 1
+		d.start(key, p.Timestamp, b)
+	} else {
+		r = d.row(b, name)
+		delta.Responses = 1
+		delta.Codes[m.Code&15] = 1
+		if m.Code != 0 {
+			delta.Errors = 1
+		}
+		if m.Truncated {
+			delta.Truncated = 1
+		}
+		key.client, key.server = key.server, key.client
+		key.clientPort, key.serverPort = key.serverPort, key.clientPort
+		if req := d.pending[key]; req != nil && !p.Timestamp.Before(req.sent) {
+			d.remove(req)
+			if !req.retry {
+				delta.RTT = p.Timestamp.Sub(req.sent)
+				delta.Samples = 1
+			}
+		}
+	}
+	b.add(delta)
+	if r != nil {
+		r.add(delta)
+	}
+}
+
+func typeBin(t uint16) int {
+	switch t {
+	case 1:
+		return 1
+	case 28:
+		return 2
+	case 65:
+		return 3
+	case 15:
+		return 4
+	case 16:
+		return 5
+	}
+	return 0
+}
+
+func (c *DNSCounts) add(x DNSCounts) {
+	c.Queries += x.Queries
+	c.Responses += x.Responses
+	c.Errors += x.Errors
+	c.Truncated += x.Truncated
+	c.Unanswered += x.Unanswered
+	c.Samples += x.Samples
+	c.RTT += x.RTT
+	for i, v := range x.Types {
+		c.Types[i] += v
+	}
+	for i, v := range x.Codes {
+		c.Codes[i] += v
+	}
+}
+
+// DNSWindow returns an independent copy. Callers sort and filter after unlock.
+func (s *TrafficStats) DNSWindow(now time.Time, seconds int) DNSSnapshot {
+	d := s.dns
+	if d == nil || seconds < 1 || seconds > dnsRetention {
+		return DNSSnapshot{}
+	}
+	end := now.Truncate(time.Second).Add(time.Second)
+	out := DNSSnapshot{Start: end.Add(-time.Duration(seconds) * time.Second), End: end, Rows: make(map[string]DomainStats)}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.advance(now)
+	loss := d.loss.Load()
+	out.Partial = loss != 0 && loss >= out.Start.Unix() && loss < end.Unix()
+	for i := range d.slots {
+		b := &d.slots[i]
+		if b.sec < out.Start.Unix() || b.sec >= end.Unix() {
+			continue
+		}
+		out.add(b.DNSCounts)
+		out.Partial = out.Partial || b.partial
+		out.Skipped += b.skipped
+		for name, r := range b.rows {
+			v := out.Rows[name]
+			v.add(r.DNSCounts)
+			v.HTTP += r.HTTP
+			v.SNI += r.SNI
+			v.Discovery += r.Discovery
+			if r.LastSeen.After(v.LastSeen) {
+				v.LastSeen = r.LastSeen
+			}
+			out.Rows[name] = v
+		}
+	}
+	for name, r := range out.Rows {
+		if r.Seen() == 0 {
+			delete(out.Rows, name)
+		}
+	}
+	return out
+}

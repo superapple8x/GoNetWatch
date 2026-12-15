@@ -317,7 +317,7 @@ func TestDisplaySuppressesLogs(t *testing.T) {
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	script := `#!/bin/sh
 ts=$(date +%s.%N)
-printf '%s\t100\t192.0.2.1\t192.0.2.2\t443\t54321\t\t\t\t\t\taa:bb:cc:dd:ee:ff\t\t\t\t\tbb:bb:cc:dd:ee:ff\n' "$ts"
+printf '%s\t100\t192.0.2.1\t192.0.2.2\t\t\t40000\t53\tapp.example\t\t\taa:bb:cc:dd:ee:ff\t\t\t\t\tbb:bb:cc:dd:ee:ff\t0x0000\tFalse\t0\tFalse\t\t1\t1\t0x0001\n' "$ts"
 exec /bin/sleep 30
 `
 	if err := os.WriteFile(filepath.Join(dir, "tshark"), []byte(script), 0700); err != nil {
@@ -331,8 +331,11 @@ exec /bin/sleep 30
 		Options:   opts,
 		Display: func(ctx context.Context, stats *analysis.TrafficStats) (bool, error) {
 			deadline := time.Now().Add(3 * time.Second)
-			for stats.GetTotalPackets() == 0 && time.Now().Before(deadline) {
+			for stats.DNSWindow(time.Now(), 60).Queries == 0 && time.Now().Before(deadline) {
 				time.Sleep(10 * time.Millisecond)
+			}
+			if stats.DNSWindow(time.Now(), 60).Queries != 1 {
+				t.Error("missing passive DNS query without storage")
 			}
 			log.Println("NDP: should not leak to terminal")
 			slog.Warn("should not leak to terminal")

@@ -14,6 +14,17 @@ type PacketData struct {
 	Length    int
 
 	// Layer 7 Metadata (Phase 5)
-	Hostname    string // Best available hostname (SNI > DNS > HTTP)
-	IsBroadcast bool   // True when destination MAC is Ethernet broadcast (ff:ff:ff:ff:ff:ff)
+	DNS           *DNSMessage
+	DNSInvalid    bool
+	SNI, HTTPHost string
+	Hostname      string // Best available hostname (SNI > DNS > HTTP)
+	IsBroadcast   bool   // True when destination MAC is Ethernet broadcast (ff:ff:ff:ff:ff:ff)
+}
+
+// DNSMessage represents one decoded standard DNS question or reply.
+type DNSMessage struct {
+	Name                string
+	ID, Type, Class     uint16
+	Response, Truncated bool
+	Code                uint8
 }

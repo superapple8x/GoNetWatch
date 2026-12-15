@@ -135,6 +135,10 @@ func (si *stringInterner) getLower(b []byte) string {
 }
 
 func stream(ctx context.Context, cmd *exec.Cmd, accept func(models.PacketData), rejected func()) error {
+	return streamLayout(ctx, cmd, accept, rejected, false)
+}
+
+func streamLayout(ctx context.Context, cmd *exec.Cmd, accept func(models.PacketData), rejected func(), passive bool) error {
 	var stderr diagnostics
 	cmd.Stderr = &stderr
 	out, err := cmd.StdoutPipe()
@@ -151,7 +155,7 @@ func stream(ctx context.Context, cmd *exec.Cmd, accept func(models.PacketData), 
 		if ctx.Err() != nil {
 			break
 		}
-		pkt, err := parsePacketBytes(scanner.Bytes(), &ips, &hosts, &macs)
+		pkt, err := parseLayout(scanner.Bytes(), &ips, &hosts, &macs, passive)
 		if err != nil {
 			rejected()
 			continue
@@ -180,10 +184,18 @@ func parsePacket(line string) (models.PacketData, error) {
 }
 
 func parsePacketBytes(line []byte, ips, hosts, macs *stringInterner) (models.PacketData, error) {
+	return parseLayout(line, ips, hosts, macs, false)
+}
+
+func parseLayout(line []byte, ips, hosts, macs *stringInterner, passive bool) (models.PacketData, error) {
 	var p models.PacketData
-	var f [len(fields)][]byte
+	var columns [len(fields) + len(dnsFields)][]byte
+	f := columns[:len(fields)]
+	if passive {
+		f = columns[:]
+	}
 	rest := line
-	for i := 0; i < len(fields)-1; i++ {
+	for i := 0; i < len(f)-1; i++ {
 		idx := bytes.IndexByte(rest, '\t')
 		if idx < 0 {
 			return p, fmt.Errorf("unexpected field count: %d", i+1)
@@ -192,9 +204,9 @@ func parsePacketBytes(line []byte, ips, hosts, macs *stringInterner) (models.Pac
 		rest = rest[idx+1:]
 	}
 	if bytes.IndexByte(rest, '\t') >= 0 {
-		return p, fmt.Errorf("unexpected field count: >%d", len(fields))
+		return p, fmt.Errorf("unexpected field count: >%d", len(f))
 	}
-	f[len(fields)-1] = rest
+	f[len(f)-1] = rest
 
 	// Avoid float64 rounding of fractional epoch seconds.
 	whole, fraction := f[0], []byte(nil)
@@ -256,15 +268,20 @@ func parsePacketBytes(line []byte, ips, hosts, macs *stringInterner) (models.Pac
 		p.Protocol = "OTHER"
 	}
 
-	host := f[9]
-	if len(host) == 0 {
-		host = f[8]
+	sni, question, http := hosts.get(f[9]), hosts.get(f[8]), hosts.get(f[10])
+	p.Hostname = sni
+	if p.Hostname == "" {
+		p.Hostname = question
 	}
-	if len(host) == 0 {
-		host = f[10]
+	if p.Hostname == "" {
+		p.Hostname = http
 	}
-	if len(host) > 0 {
-		p.Hostname = hosts.get(host)
+	if passive {
+		p.SNI, p.HTTPHost = sni, http
+		if (p.SrcPort == 53 || p.DstPort == 53) && (question != "" || len(f[len(fields)]) > 0) {
+			p.DNS = decodeDNS(question, f[len(fields):])
+			p.DNSInvalid = p.DNS == nil
+		}
 	}
 	p.IsBroadcast = isBroadcastMAC(f[11])
 	return p, nil

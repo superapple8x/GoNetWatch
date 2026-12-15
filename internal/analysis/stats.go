@@ -65,6 +65,7 @@ type TrafficStats struct {
 
 	// Phase 5: Deep Inspection (Async Pipeline)
 	analysisChan    chan models.PacketData
+	dns             *dnsAnalyzer
 	domainMu        sync.Mutex // Protects domain logging
 	domainLog       []DomainEntry
 	domainHead      int
@@ -182,6 +183,9 @@ func (s *TrafficStats) ProcessPacket(pkt models.PacketData) {
 	case s.analysisChan <- pkt:
 	default:
 		s.analysisDrops.Add(1)
+		if s.dns != nil {
+			s.dns.loss.Store(pkt.Timestamp.Unix())
+		}
 		s.recordLoss(false)
 	}
 }
@@ -192,14 +196,19 @@ func (s *TrafficStats) Close() {
 	<-s.workerDone
 }
 
-func (s *TrafficStats) RecordParseError() { s.parseErrors.Add(1); s.recordLoss(true) }
+func (s *TrafficStats) RecordParseError() {
+	s.parseErrors.Add(1)
+	if s.dns != nil {
+		s.dns.loss.Store(time.Now().Unix())
+	}
+	s.recordLoss(true)
+}
 
 func (s *TrafficStats) LossCounts() (parseErrors, analysisDrops uint64) {
 	return s.parseErrors.Load(), s.analysisDrops.Load()
 }
 
 func (s *TrafficStats) recordDomain(pkt models.PacketData) {
-	s.domainMu.Lock()
 	source := "HTTP"
 	if pkt.DstPort == 443 || pkt.DstPort == 853 {
 		source = "SNI" // HTTPS or DNS over TLS
@@ -212,6 +221,11 @@ func (s *TrafficStats) recordDomain(pkt models.PacketData) {
 		Timestamp: pkt.Timestamp,
 		Source:    source,
 	}
+	s.appendDomain(entry)
+}
+
+func (s *TrafficStats) appendDomain(entry DomainEntry) {
+	s.domainMu.Lock()
 	if len(s.domainLog) < s.maxDomainLog {
 		s.domainLog = append(s.domainLog, entry)
 	} else if s.maxDomainLog > 0 {
@@ -220,8 +234,8 @@ func (s *TrafficStats) recordDomain(pkt models.PacketData) {
 	}
 
 	// Keep first observations within the live report budget.
-	if _, exists := s.allDomains[pkt.Hostname]; !exists && len(s.allDomains) < maxKeys {
-		s.allDomains[pkt.Hostname] = entry
+	if _, exists := s.allDomains[entry.Hostname]; !exists && len(s.allDomains) < maxKeys {
+		s.allDomains[entry.Hostname] = entry
 	}
 	s.domainMu.Unlock()
 }
@@ -230,11 +244,14 @@ func (s *TrafficStats) recordDomain(pkt models.PacketData) {
 // Under load it drains up to 64 queued packets per AnomalyDetector lock acquisition.
 func (s *TrafficStats) analysisWorker() {
 	defer close(s.workerDone)
+	defer func() {
+		if s.dns != nil {
+			s.dns.finish()
+		}
+	}()
 	var batch [64]models.PacketData
 	for pkt := range s.analysisChan {
-		if pkt.Hostname != "" {
-			s.recordDomain(pkt)
-		}
+		s.analyzeNames(pkt)
 		batch[0] = pkt
 		n := 1
 		for n < len(batch) {
@@ -244,9 +261,7 @@ func (s *TrafficStats) analysisWorker() {
 					s.anomalyDetector.ProcessBatch(batch[:n])
 					return
 				}
-				if next.Hostname != "" {
-					s.recordDomain(next)
-				}
+				s.analyzeNames(next)
 				batch[n] = next
 				n++
 			default:

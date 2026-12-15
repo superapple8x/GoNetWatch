@@ -1,0 +1,167 @@
+# DNS analytics in Domains
+
+Milestone 2 · Passive engine implemented · Baseline `8fbfa17`
+
+Keep **4 Domains** as the single place to answer two questions. Which names
+appeared recently? Did the observed DNS requests receive timely answers?
+For example, a TLS connection can expose a hostname even when the DNS lookup
+was cached. Show that hostname with an SNI badge and blank DNS measurements.
+
+Start with live passive sessions. Keep the current capture permissions, five
+tabs, existing behavior in other modes, and existing export formats. No active
+lookups, device profiling, third-party enrichment or new persistent records.
+The [engine](../internal/analysis/dns.go) runs in passive sessions. The
+combined dashboard below is planned for milestone 3. Today the existing
+Domains tab still reads the 50-entry log. In passive mode that log uses
+explicit field sources and omits question names echoed by DNS replies.
+
+Call `stats.DNSWindow(now, seconds)` for an independent snapshot. The
+window includes the current second. Its end timestamp is exclusive.
+Use `len(snapshot.Rows)` for the number of observed names. Divide RTT by
+Samples only when Samples is positive. Check Partial before interpreting
+counts. An empty snapshot with nil Rows means analytics are disabled or
+the requested window is outside 1–300 seconds.
+
+The parser fixtures in [dns_test.go](../internal/tshark/dns_test.go) use
+synthetic data. The offline dissector test requires both text2pcap and
+tshark and skips when either is absent. No capture privileges are needed.
+Run the following from the checkout in Ubuntu.
+
+```sh
+go test ./...
+go test -race ./internal/...
+go vet ./...
+go test ./internal/analysis ./internal/tshark -run '^$' -bench 'DNS|ParsePacketBytes|ProcessPacket$' -benchmem
+```
+
+## Architecture review at baseline
+
+| Current path | Finding | Design consequence |
+| --- | --- | --- |
+| [Session runner](../internal/session/run.go) → [TShark adapter](../internal/tshark/monitor.go) | One capture stream, 17 positional fields, strict column count, first occurrence only. The 2,048-byte snapshot and disabled reassembly limit coverage. | Keep one stream. Select a passive DNS field layout and its parser together. Preserve the original layout for other sessions. Test both with trailing empty fields. |
+| [PacketData](../internal/models/packet_data.go) | One hostname survives in SNI, DNS, HTTP priority order. DNS direction and result are absent. | Retain the legacy hostname. Carry explicit field provenance and independent optional DNS metadata for passive analysis. |
+| [TrafficStats](../internal/analysis/stats.go) | Source labels are inferred from ports. A 2,048-entry nonblocking channel feeds a worker with two receive paths. The UI log retains 50 observations. The session map keeps the first entry per name. | Process both worker paths through one helper. Use a separate window for analytics. Neither existing collection can supply window totals. |
+| [Intervals](../internal/analysis/intervals.go) | The history buffer has 120 slots and is optional. | Live five-minute analytics need independent state even with history disabled. |
+| [Table](../internal/tui/tables.go) and [controls](../internal/tui/update.go) | Rows group by name and source. Window selection currently belongs to Overview. | Group by normalized name, retain source counts and give Domains its own window selection. |
+
+## Measurement contract
+
+Use capture timestamps for event times and elapsed durations. Accept a standard
+single-question unicast DNS message on UDP or TCP port 53 when its header and
+question are decoded. Count only the first decoded message per frame. Exclude
+local discovery protocols from DNS health. Do not infer lookups from SNI,
+HTTP, encrypted DNS connections or port numbers alone.
+
+The adapter needs the question name, question type and class, question count,
+transaction ID, opcode, query/response flag, truncation flag and response code.
+Use a presence indicator for optional values because ID and response code zero
+are valid. The offline fixture verifies field names and encodings with TShark. Invalid optional DNS data increments a skipped counter without
+discarding valid traffic totals. Never retain scanner-backed byte slices.
+
+| Display | Definition within the selected window |
+| --- | --- |
+| DNS queries | Accepted requests including retries. Group types by numeric code with labels for common values. |
+| Responses | Accepted replies including unmatched replies. Bucket by header response code. Count truncated replies separately as a subset. |
+| DNS error rate | Replies with nonzero header code divided by all accepted replies. Show NXDOMAIN separately. A missing name can be expected. NOERROR does not guarantee an answer record. |
+| Average RTT | Sum of eligible round-trip durations divided by matched sample count, attributed to reply time. Display the sample count in details. |
+| Seen | One observation per accepted DNS request or observed SNI or HTTP hostname field. A reply echoing the question adds no observation. |
+| Unique domains | Distinct retained observed names across sources, lowercased with one trailing dot removed. Keep subdomains distinct. Exclude empty names. |
+
+Use **—** for an undefined ratio, missing sample or DNS columns on a name
+seen only via SNI/HTTP. A measured zero remains zero. If no DNS messages
+appear, show “No DNS observed” alongside the domain table. Never infer a
+website visit, resolver outage or healthy connection from missing data.
+
+### Matching and limits
+
+1. Match on transport, client and resolver IP/port pairs, transaction ID,
+   normalized question name, type and class. Reverse endpoints for replies.
+2. Hold a request for five seconds inclusive. A repeated pending key counts
+   as another query. Mark the key ambiguous until five seconds after the last
+   request and omit RTT for that exchange. Consume a match once. Unmatched,
+   late, duplicate or negative-time replies cannot contribute RTT.
+3. Count expired pending keys as unanswered observations at expiry. Keep
+   these separate from response errors. Capture loss can explain them.
+   Discard unresolved keys at shutdown without manufacturing timeouts.
+4. Start with 16,384 pending keys, 16,384 names and 65,536 sparse name/second
+   records as independent caps. Expire old data first. At capacity skip new
+   detail, continue global counters, and flag partial results. Eviction or a
+   failed insertion must never count as a timeout. Bound type and code bins
+   with an Other bucket. Benchmark these provisional limits in milestone 2.
+
+### Data flow and snapshots
+
+Enable analytics explicitly for passive live sessions before capture starts.
+The analysis worker owns updates. Use a 300-slot global ring of one-second
+buckets and sparse per-name buckets. At second T include seconds T−N+1
+through T for N = 10, 60 or 300. Advance on idle ticks as well as packets.
+Reject stale events outside retention and protect newer slots from reuse.
+Pending matches survive display-window changes. A reply can match a request
+just outside the visible window.
+
+Expose an immutable snapshot containing window bounds, global counters,
+distributions, quality flags and rows with name, source counts, last seen,
+query count, RTT sum and sample count. Copy under a short lock and perform
+sorting and rendering outside it. Snapshot on UI refresh, never per packet.
+Mark affected windows partial on analysis drops, parse loss or skipped DNS
+detail. Keep packet accounting independent and drain the worker on close.
+
+## One dashboard
+
+Example for a 60-second window with four queries and four replies, one NXDOMAIN.
+
+```text
+4 Domains                                              60s
+Queries 4    Unique 3    Avg RTT 18 ms    DNS errors 25%
+Types  A 3  AAAA 1          Replies  NOERROR 3  NXDOMAIN 1
+
+Name                 Sources    Seen    DNS Q    RTT    Last
+app.example          DNS SNI       4        3   16ms      2s
+missing.example      DNS           1        1   24ms      5s
+cached.example       SNI           1        —      —      8s
+```
+
+Keep the table dominant. At 80×24 use compact distributions. At 48×15
+retain a one-line health summary, name, source and last seen. Move hidden
+metrics to Enter details. Use text labels even when color is available.
+
+- **w** cycles 10 s, 60 s (default), 5 min independently of Overview.
+  **f** expands the table. **Esc** returns to the dashboard.
+- **s** cycles last seen, observations, query count and average RTT, descending
+  with missing values last and hostname as a stable tie-breaker.
+- **/** searches rows. **d** and **l** retain reverse and local visibility
+  controls. Filters affect the table only. Label the summary as all traffic.
+- **Enter** shows source counts, types, response codes and RTT sample count
+  for the selected name. Keep selection by name across refreshes.
+- **r** switches to the recent 50-entry chronological log, explicitly labeled
+  separately from the window. **Space** freezes the visible snapshot while
+  collection continues. Do not refresh frozen data when changing views.
+
+## Delivery and acceptance
+
+**Milestone 2 — analyzer (implemented).** Use synthetic offline fixtures and a controlled
+clock. Verify the passive and legacy field layouts, IPv4 and IPv6, UDP and
+TCP, malformed metadata, absent DNS, zero IDs and unknown types. Exercise
+both worker paths, saturation, shutdown and race checks. Compare allocations
+and throughput with the existing parser and analysis benchmarks.
+
+| Fixture | Expected result |
+| --- | --- |
+| One A query, its NOERROR reply 12 ms later and SNI for the same mixed-case name | One row, two observations, one query, one response, 12 ms RTT, 0% errors |
+| SNI only | One row, zero global queries, undefined error rate and RTT |
+| Two requests with the same key followed by one NXDOMAIN | Two queries, one reply, 100% nonzero codes, no RTT sample |
+| Two clients reuse the same ID for the same name | Independent matches and durations |
+| Reply arrives after six seconds | One expired key, one unmatched reply, no RTT sample |
+| 51 distinct requests in one second | 51 rows, 50 raw entries, no silent clipping of totals |
+| Idle for 10 seconds after a burst | Burst leaves the 10-second view and remains in the 60-second view |
+| Detail cap reached | Partial indicator, global query totals continue, no synthetic errors |
+
+**Milestone 3 — UI.** Test the example above, narrow layouts, search, sorting,
+freeze, raw view, selection stability and tab shortcuts. Verify that history
+disabled still allows analytics and that no new names enter SQLite. Run
+`go test ./...` and `go test -race ./internal/...` in Ubuntu with the project
+[build prerequisites](../README.md#requirements). Use offline fixtures only.
+
+**Later milestones.** Design aggregate history, alerts and report extensions
+separately. Keep domain persistence opt-in. Defer TTL distributions and
+percentiles until their sample semantics and memory costs are tested.
