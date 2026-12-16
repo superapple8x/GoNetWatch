@@ -1,6 +1,6 @@
 # DNS analytics in Domains
 
-Milestone 5 · Passive DNS health alerts implemented · Baseline `8fbfa17`
+Milestone 6 · Passive DNS reports implemented · Baseline `8fbfa17`
 
 Keep **4 Domains** as the single place to answer two questions. Which names
 appeared recently? Did the observed DNS requests receive timely answers?
@@ -175,7 +175,7 @@ SQLite schema 3 adds a nullable `dns` column to `traffic_samples` in a
 transaction. NULL preserves the distinction between unavailable history
 and an observed idle interval (`{}`). Read-only opens do not migrate older
 databases. The same transaction saves traffic and DNS. Pruning and deletion
-remove both together. Report and CLI formats remain unchanged.
+remove both together. The history CLI format remains unchanged.
 
 The [review page](../internal/tui/dns_review.go) divides query counts by
 recorded duration, sums RTT before dividing by matched samples, and divides
@@ -200,6 +200,30 @@ require the same sample floor for recovery as for triggering. Timeout
 recovery needs at least one matched reply and SERVFAIL recovery needs a
 reply. Neither condition can clear on a fully silent window.
 
-**Later milestones.** Design report extensions
-separately. Keep domain persistence opt-in. Defer TTL distributions and
-percentiles until their sample semantics and memory costs are tested.
+## Milestone 6 — exports
+
+The [exporter](../internal/reporting/dns.go) summarizes recorded intervals.
+Missing DNS intervals do not increase the duration denominator. Partial
+coverage is flagged. The HTML plots preserve peaks per time slice and show
+gaps for undefined values. The incident count covers the exported alert log.
+
+In JSON, `DNS.DurationNS` is the covered duration. `QueriesPerSecond`,
+`MeanRTTMS` and `ErrorPercent` are weighted session statistics. The raw
+`Queries`, `Responses`, `Errors`, `Unanswered`, `Skipped`, `Samples` and summed
+`RTT` counters also appear in `Intervals[].DNS`. Distributions are optional.
+
+| Distribution array | Bin order | CSV fields |
+| --- | --- | --- |
+| Types | Other, A, AAAA, HTTPS, MX, TXT | `dns_type_*` |
+| Codes | Header RCODE 0 through 15 in numeric order | `dns_rcode_*` |
+| Latency | Up to 10, 50, 100, 250 ms, then above 250 ms | `dns_rtt_le10ms` through `dns_rtt_gt250ms` |
+
+Each matched exchange contributes to one latency bin. Upper bounds are
+inclusive. DNS alert names in `dns_alerts_opened` and `dns_alerts_recovered`
+are pipe-separated and appear on the corresponding recorded second.
+Use JSON for exact timestamps and incidents outside the CSV timeline.
+
+The added counters use the existing schema 3 payload. No hostnames are
+stored. Recordings made before these bins existed retain their measured
+totals without inferred distributions. With history off, exit exports
+use the same bounded interval buffer as the traffic timeline.

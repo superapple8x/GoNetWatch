@@ -389,6 +389,23 @@ a report only when `--output` is supplied.
 | JSON | Session metadata, totals, settings, protocol counts, `Intervals` and `Alerts`. `DurationNS` is nanoseconds. |
 | CSV | One row per interval with UTC start, duration in nanoseconds, byte counts, packet counts, health deltas, completeness and status. |
 
+### DNS exports
+
+Passive sessions with recorded DNS samples include the following additions.
+
+- **HTML** shows DNS health, query volume, mean RTT and error-rate timelines
+  as offline SVG charts. New recordings include query type, response code
+  and matched-latency distributions. The alert log lists incident recoveries.
+- **JSON** includes a top-level `DNS` summary and per-interval `DNS` objects.
+  `RTT` is the total matched time in nanoseconds. Undefined averages are null.
+- **CSV** appends `dns_` fields to the original 11 columns. Counts, rates,
+  distribution bins and incident transitions share the traffic interval.
+  Blank measurements mean unavailable. A measured zero is written as zero.
+
+Rates use recorded duration, mean RTT uses matched replies, and error
+percentage uses observed replies. Old sessions without DNS samples keep
+the previous layout. See the [field reference](docs/dns-analytics.md#milestone-6--exports).
+
 Interactive exit reports can also include live talker, port and domain
 details. With storage disabled, the export timeline covers at most the last
 300 intervals and alert history the latest 4,096 events. Session counters

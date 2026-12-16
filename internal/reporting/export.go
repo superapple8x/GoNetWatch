@@ -48,7 +48,10 @@ func Save(s storage.Snapshot, format, dir, path string) (string, error) {
 	chownFileToSudoUser(f)
 	switch format {
 	case "json":
-		err = json.NewEncoder(f).Encode(s)
+		err = json.NewEncoder(f).Encode(struct {
+			storage.Snapshot
+			DNS *dnsSummary `json:",omitempty"`
+		}{s, summarizeDNS(s)})
 	case "csv":
 		err = writeCSV(f, s)
 	case "html":
@@ -90,12 +93,28 @@ func chownToSudoUser(path string) {
 
 func writeCSV(w io.Writer, s storage.Snapshot) error {
 	c := csv.NewWriter(w)
-	if err := c.Write([]string{"session_id", "start_utc", "duration_ns", "total_bytes", "download_bytes", "upload_bytes", "packets", "parse_errors", "analysis_drops", "incomplete", "status"}); err != nil {
+	header := []string{"session_id", "start_utc", "duration_ns", "total_bytes", "download_bytes", "upload_bytes", "packets", "parse_errors", "analysis_drops", "incomplete", "status"}
+	var dnsWidth int
+	var events map[int64]dnsEvents
+	if summarizeDNS(s) != nil {
+		extra := dnsHeaders()
+		dnsWidth = len(extra)
+		header = append(header, extra...)
+		header = append(header, "dns_alerts_opened", "dns_alerts_recovered")
+		events = dnsTransitions(s)
+	}
+	if err := c.Write(header); err != nil {
 		return err
 	}
 	num := func(n int64) string { return strconv.FormatInt(n, 10) }
 	for _, r := range s.Intervals {
-		if err := c.Write([]string{num(s.ID), r.Start.UTC().Format(time.RFC3339Nano), num(r.DurationNS), num(r.Bytes), num(r.Download), num(r.Upload), num(r.Packets), num(r.ParseErrors), num(r.AnalysisDrops), strconv.FormatBool(s.Incomplete), s.Status}); err != nil {
+		record := []string{num(s.ID), r.Start.UTC().Format(time.RFC3339Nano), num(r.DurationNS), num(r.Bytes), num(r.Download), num(r.Upload), num(r.Packets), num(r.ParseErrors), num(r.AnalysisDrops), strconv.FormatBool(s.Incomplete), s.Status}
+		if dnsWidth > 0 {
+			record = append(record, dnsCells(r, dnsWidth)...)
+			event := events[int64(r.Start.Sub(s.Start)/time.Second)]
+			record = append(record, strings.Join(event.opened, "|"), strings.Join(event.recovered, "|"))
+		}
+		if err := c.Write(record); err != nil {
 			return err
 		}
 	}

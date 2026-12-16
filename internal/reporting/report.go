@@ -73,6 +73,8 @@ type alertRow struct {
 
 // reportData is the template model. SVG fields are pre-escaped template.HTML.
 type reportData struct {
+	DNS                        *dnsSummary
+	DNSTrends                  []trend
 	Session                    storage.Summary
 	Trends                     []trend
 	Archived                   bool
@@ -151,6 +153,10 @@ func renderHTML(w io.Writer, s storage.Snapshot) error {
 	data.Session = s.Summary
 	data.Archived = s.Domains == nil && s.Ports == nil && s.Talkers == nil
 	data.Trends = trends(s)
+	data.DNS = summarizeDNS(s)
+	if data.DNS != nil {
+		data.DNSTrends = dnsTrends(s, data.DNS)
+	}
 	tmpl, err := template.New("report").Parse(reportTemplate)
 	if err != nil {
 		return fmt.Errorf("failed to parse report template: %v", err)
@@ -509,8 +515,8 @@ const reportTemplate = `<!DOCTYPE html>
 body{margin:0;background:var(--bg);color:var(--text);font-family:var(--sans);line-height:1.5}
 .wrap{max-width:1120px;margin:0 auto;padding:28px 20px 64px}
 header.hero{background:linear-gradient(135deg,#241d4e,#101527 60%);border:1px solid var(--border);border-radius:14px;padding:26px 26px 20px;margin-bottom:22px}
-header.hero h1{margin:0 0 6px;font-size:26px;letter-spacing:.2px}
-.sub{color:var(--muted);margin:2px 0;font-size:14px}
+header.hero h1{color:#e8eaf0;margin:0 0 6px;font-size:26px;letter-spacing:.2px}
+.sub{color:#bcc5d9;margin:2px 0;font-size:14px}
 .sub .mono{font-family:var(--mono)}
 .kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin:18px 0 4px}
 .kpi{background:var(--card);border:1px solid var(--border);border-radius:10px;padding:12px 14px}
@@ -520,6 +526,12 @@ header.hero h1{margin:0 0 6px;font-size:26px;letter-spacing:.2px}
 section.card{background:var(--bg-soft);border:1px solid var(--border);border-radius:12px;padding:18px;margin-top:16px}
 section.card h2{margin:0 0 4px;font-size:17px}
 section.card p.desc{margin:0 0 12px;color:var(--muted);font-size:13px}
+.dns-split{display:grid;grid-template-columns:repeat(auto-fit,minmax(225px,1fr));gap:22px;margin:16px 0}
+.dns-split h3{font-size:14px;margin-bottom:10px}
+.dns-split progress{display:block;width:100%;height:7px;margin:4px 0 10px;accent-color:var(--accent)}
+.dns-label{display:flex;justify-content:space-between;gap:6px;font-size:13px}
+.dns-trend{margin:18px 0}
+.dns-trend svg{display:block;background:rgba(128,144,180,.06);margin-top:6px}
 .grid2{display:grid;grid-template-columns:1fr 1fr;gap:16px}
 @media(max-width:860px){.grid2{grid-template-columns:1fr}}
 table{width:100%;border-collapse:collapse;font-size:13.5px}
@@ -560,6 +572,7 @@ footer{margin-top:22px;color:var(--faint);font-size:12.5px;text-align:center}
 a{color:var(--blue)}
 @media print{
   body{background:#fff;color:#111}
+  header.hero h1,header.hero .sub{color:#111}
   header.hero{background:#fff;color:#111;border-color:#ccc}
   section.card{background:#fff;border-color:#ccc;break-inside:avoid}
   .kpi{background:#fff;border-color:#ccc}
@@ -592,6 +605,32 @@ a{color:var(--blue)}
 <h2>Traffic timeline</h2>
 <p class="desc">{{.StartStr}} → {{.EndStr}} · Peaks per time slice. Each row has its own scale. Averages cover recorded intervals.</p>
 {{range .Trends}}<p>{{.Name}} · peak {{.Peak}} · average {{.Average}}</p>{{.SVG}}{{end}}
+</section>
+{{end}}
+
+{{with .DNS}}
+<section class="card">
+  <h2>DNS health <span class="mode-badge">Passive · {{.Intervals}} intervals</span></h2>
+  {{if .Partial}}<p><strong>Partial DNS data.</strong> Totals cover available samples only.</p>{{end}}
+  <div class="kpis">
+    <div class="kpi"><div class="k">Queries</div><div class="v">{{.Queries}}</div><div class="s">{{.Rate}} recorded</div></div>
+    <div class="kpi"><div class="k">Mean RTT</div><div class="v">{{.Mean}}</div><div class="s">{{.Samples}} matched replies</div></div>
+    <div class="kpi"><div class="k">Error rate</div><div class="v">{{.ErrorRate}}</div><div class="s">{{.Errors}} of {{.Responses}} replies</div></div>
+    <div class="kpi"><div class="k">Unanswered</div><div class="v">{{.Unanswered}}</div><div class="s">{{.Skipped}} skipped messages</div></div>
+    <div class="kpi"><div class="k">DNS incidents</div><div class="v">{{.Incidents}}</div><div class="s">In the alert log</div></div>
+  </div>
+  {{if .Distribution}}
+  <div class="dns-split">
+    {{range .Groups}}<div><h3>{{.Title}}</h3>{{range .Rows}}
+    <div class="dns-label"><span>{{.Label}}</span><span class="mono">{{.Count}} · {{printf "%.1f" .Percent}}%</span></div>
+    <progress aria-label="{{.Label}}" max="100" value="{{.Percent}}"></progress>
+    {{end}}</div>{{end}}
+  </div>
+  {{else if or .Queries .Responses}}<p class="desc">Distribution details unavailable for this recording.</p>
+  {{else}}<p class="desc">No standard DNS queries or replies observed.</p>{{end}}
+  <p class="desc">{{$.StartStr}} → {{$.EndStr}} · Peaks per time slice, independently scaled. Gaps indicate unavailable measurements.</p>
+  {{range $.DNSTrends}}<div class="dns-trend"><div class="dns-label"><strong>{{.Name}}</strong><span>Peak {{.Peak}} · Average {{.Average}}</span></div>{{.SVG}}</div>{{end}}
+  <p class="desc">Errors include NXDOMAIN. Unanswered queries are counted separately. A dash means no measurement was available.</p>
 </section>
 {{end}}
 
@@ -666,7 +705,7 @@ a{color:var(--blue)}
 
 <section class="card">
   <h2>Security alerts ({{.AlertCount}})</h2>
-  <p class="desc">Newest first. Critical = broadcast storm / possible DoS; Warning = plaintext protocol.</p>
+  <p class="desc">Newest first. Critical events include broadcast storms and possible DoS. Warnings include DNS health issues and plaintext protocols.</p>
   {{if .HasAlerts}}
   <table>
     <thead><tr><th>Time</th><th>Severity</th><th>Type</th><th>Source</th><th>Message</th></tr></thead>

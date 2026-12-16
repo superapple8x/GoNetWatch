@@ -219,7 +219,7 @@ func (d *dnsAnalyzer) observe(p models.PacketData, s *TrafficStats) {
 			}
 		}
 	}
-	d.history.record(p.Timestamp, DNSHistory{Queries: delta.Queries, Responses: delta.Responses, Errors: delta.Errors, Samples: delta.Samples, RTT: delta.RTT})
+	d.history.recordMessage(p.Timestamp, delta, m.Type, m.Code)
 	b.add(delta)
 	if r != nil {
 		r.add(delta)

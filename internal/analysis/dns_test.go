@@ -178,3 +178,21 @@ func BenchmarkDNSAnalysis(b *testing.B) {
 		s.analyzeNames(r)
 	}
 }
+
+func TestDNSReportLatencyBins(t *testing.T) {
+	start := time.Unix(123456, 0)
+	h := dnsRecorder{start: start}
+	for _, ms := range []time.Duration{0, 10, 11, 50, 51, 100, 101, 250, 251, 5000} {
+		h.recordMessage(start, DNSCounts{Responses: 1, Samples: 1, RTT: ms * time.Millisecond}, 1, 0)
+	}
+	d := h.slots[0].Distribution
+	if d == nil || d.Latency != [5]int64{2, 2, 2, 2, 2} || d.Codes[0] != 10 {
+		t.Fatal(d)
+	}
+	var sum DNSHistory
+	sum.Add(h.slots[0])
+	sum.Add(h.slots[0])
+	if sum.Distribution.Codes[0] != 20 || d.Codes[0] != 10 {
+		t.Fatal("aggregate aliases source")
+	}
+}

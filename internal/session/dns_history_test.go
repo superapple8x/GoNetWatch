@@ -56,6 +56,9 @@ func TestDNSHistoryReopen(t *testing.T) {
 			t.Fatal("missing passive sample")
 		}
 	}
+	if q, r := rows[0].DNS.Distribution, rows[1].DNS.Distribution; q == nil || r == nil || q.Types[1] != 1 || r.Codes[3] != 1 || r.Latency[1] != 1 {
+		t.Fatal("missing DNS distribution after database reopen", q, r)
+	}
 	if rows[0].DNS.Queries != 1 || rows[0].DNS.Responses != 0 || rows[1].DNS.Responses != 1 || rows[1].DNS.Errors != 1 || rows[1].DNS.Samples != 1 || rows[1].DNS.RTT != 20*time.Millisecond || rows[2].DNS.Queries != 1 || rows[3].DNS.Skipped != 1 || !rows[3].DNS.Partial || rows[4].DNS.Queries != 0 || rows[7].DNS.Unanswered != 1 || rows[7].DurationNS != 500000000 {
 		t.Fatal("wrong history measurements", rows)
 	}

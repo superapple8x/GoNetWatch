@@ -11,7 +11,7 @@ const bufferSeconds = 120
 
 // Interval keeps integer counters so reports can aggregate without rounding rates.
 type Interval struct {
-	DNS                              *DNSHistory `json:"-"`
+	DNS                              *DNSHistory `json:",omitempty"`
 	Start                            time.Time
 	DurationNS                       int64
 	Bytes, Download, Upload, Packets int64
