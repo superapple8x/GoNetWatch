@@ -519,27 +519,9 @@ context before acting.
 
 ## Architecture
 
-```text
-TShark (selected interface)
-   │  tab-separated fields (time, length, IPs, ports, SNI/DNS/HTTP, MAC)
-   ▼
-reader / parser ──► TrafficStats (fast path)
-                         │
-                         ├─► 250 ms rate windows + 5 min history
-                         ├─► analysis worker ──► domains + anomaly detector
-                         └─► recorder ──► SQLite ──► history / HTML / JSON / CSV
-                         │
-                         ▼
-                  Bubble Tea dashboard
-```
-
-MITM runs in parallel:
-
-```text
-ARP/NDP spoofer ◄── liveness supervisor ──► TrafficStats last-seen
-   │                    │
-   └── pcap injection   └── active ARP probes / gateway heal
-```
+<p align="center">
+  <img src="docs/architecture.png" alt="GoNetWatch architecture diagram" width="900">
+</p>
 
 ## Project layout
 
@@ -559,7 +541,7 @@ GoNetWatch/
 │   ├── supervisor/          # MITM target liveness and pause/resume
 │   ├── tshark/              # TShark process and TSV parser
 │   └── tui/                 # tabbed launcher, recording, review and live dashboard
-├── docs/screenshots/        # dashboard screenshots used by this README
+├── docs/                    # architecture diagram, design notes, and README screenshots
 ├── legacy/                  # early prototypes
 └── project idea/            # design notes
 ```
