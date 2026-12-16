@@ -212,7 +212,7 @@ func (s *Store) Save(m Summary, b analysis.Batch) error {
 	for _, r := range b.Rows {
 		// NULL means unavailable. An empty object is an observed idle interval.
 		var dns any
-		if r.DNS != nil && m.Target == "" {
+		if r.DNS != nil {
 			dns = "{}"
 			if *r.DNS != (analysis.DNSHistory{}) {
 				raw, e := json.Marshal(r.DNS)

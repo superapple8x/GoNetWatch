@@ -86,6 +86,9 @@ func (m AnalysisModel) dnsHealth(w int) []string {
 		return []string{fmt.Sprintf("Q %d  Names %d  RTT %s  Err %s", c.Queries, len(x.Rows), rtt, rate)}
 	}
 	label := "DNS health · all traffic"
+	if m.mitmTarget != "" {
+		label = "DNS health · target traffic"
+	}
 	status := fmt.Sprintf("%d replies  ·  %d unanswered", c.Responses, c.Unanswered)
 	lines := []string{split(text.Bold(true).Render(label), dim.Render(status), w)}
 	headers, values, trends := "", "", ""

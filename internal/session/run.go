@@ -92,13 +92,13 @@ func Run(parent context.Context, m Monitor) (*storage.Snapshot, error) {
 		}
 	}
 	stats := analysis.NewWithConfig(m.Options.Detector())
-	capture := tshark.Capture
-	if m.Target == "" && m.TargetMAC == "" {
-		stats.EnableDNS()
-		stats.EnableDNSHistory()
-		capture = tshark.CapturePassive
-	}
+	stats.EnableDNS()
+	stats.EnableDNSHistory()
+	capture := tshark.CaptureWithDNS
 	stats.SetLocalIPs(localIPs(m.Target))
+	if m.Target != "" {
+		stats.ScopeDNSToLocalIPs()
+	}
 	stats.EnableHistory()
 	r := recorder{store: store, stats: stats, meta: storage.Summary{Interface: m.Interface, Target: m.Target, Start: stats.GetStartTime().UTC(), Options: m.Options}}
 	if store != nil {
@@ -138,7 +138,7 @@ func Run(parent context.Context, m Monitor) (*storage.Snapshot, error) {
 		ticker := time.NewTicker(time.Duration(m.Options.Storage.FlushSeconds) * time.Second)
 		defer ticker.Stop()
 		var dnsTick <-chan time.Time
-		if m.Target == "" && m.TargetMAC == "" && m.Options.Alerts.DNS.Enabled {
+		if m.Options.Alerts.DNS.Enabled {
 			dnsTimer := time.NewTicker(time.Second)
 			defer dnsTimer.Stop()
 			dnsTick = dnsTimer.C

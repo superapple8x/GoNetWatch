@@ -72,7 +72,7 @@ func TestOfflineDNSFields(t *testing.T) {
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatal(string(out), err)
 		}
-		args := passiveArgs("unused", "")
+		args := dnsCaptureArgs("unused", "")
 		for i, arg := range args {
 			if arg == "-T" {
 				args = append([]string{"-n", "-r", file}, args[i:]...)
@@ -86,6 +86,19 @@ func TestOfflineDNSFields(t *testing.T) {
 		p, err := parseLayout(bytes.TrimRight(out, "\r\n"), nil, nil, nil, true)
 		if err != nil || p.DNS == nil || p.DNS.Response != reply || p.DNS.Name != "app.example" || reply && p.DNS.Code != 3 {
 			t.Fatalf("%q %+v %v", out, p.DNS, err)
+		}
+	}
+}
+
+func TestDNSCaptureArgsFilter(t *testing.T) {
+	args := dnsCaptureArgs("eth0", "not ether src aa:bb:cc:dd:ee:ff")
+	if len(args) < 2 || args[len(args)-2] != "-f" || args[len(args)-1] != "not ether src aa:bb:cc:dd:ee:ff" {
+		t.Fatalf("expected trailing -f filter, got %v", args)
+	}
+	joined := strings.Join(args, " ")
+	for _, field := range dnsFields {
+		if !strings.Contains(joined, field) {
+			t.Errorf("missing DNS field %q in %v", field, args)
 		}
 	}
 }

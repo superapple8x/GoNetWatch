@@ -436,7 +436,7 @@ func (a *launcher) form() []choice {
 		case 3:
 			rows = append(rows, toggle("Adaptive baseline", &p.Alerts.Adaptive), number("Source limit (pps)", &p.Alerts.Source), number("Broadcasts per sec", &p.Alerts.Broadcast), number("Baseline (s)", &p.Alerts.Baseline), number("Cooldown (s)", &p.Alerts.Cooldown))
 			d := &p.Alerts.DNS
-			rows = append(rows, toggle("Passive DNS alerts", &d.Enabled))
+			rows = append(rows, toggle("DNS alerts", &d.Enabled))
 			if d.Enabled {
 				rows = append(rows,
 					number("DNS mean RTT (ms)", &d.LatencyMS),

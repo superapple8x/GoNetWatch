@@ -196,3 +196,68 @@ func TestDNSReportLatencyBins(t *testing.T) {
 		t.Fatal("aggregate aliases source")
 	}
 }
+
+func TestScopeDNSToLocalIPs(t *testing.T) {
+	s := NewTrafficStats()
+	s.EnableDNS()
+	s.SetLocalIPs([]string{"192.168.100.241"})
+	s.ScopeDNSToLocalIPs()
+	now := time.Unix(1700000100, 0)
+
+	// Host-owned one-sided DNS reply (query was filtered by "not ether src HostMAC"),
+	// host-owned SNI, and invalid DNS packet must not enter target DNS analytics.
+	s.ProcessPacket(models.PacketData{
+		Timestamp: now, Protocol: "UDP", SrcIP: "192.168.100.1", DstIP: "192.168.100.209",
+		SrcPort: 53, DstPort: 50000, Length: 96, Hostname: "host-only.example",
+		DNS: &models.DNSMessage{Name: "host-only.example", ID: 9, Type: 1, Class: 1, Response: true, Code: 3},
+	})
+	s.ProcessPacket(models.PacketData{
+		Timestamp: now, Protocol: "TCP", SrcIP: "192.168.100.209", DstIP: "93.184.216.34",
+		SrcPort: 50001, DstPort: 443, Length: 120, SNI: "host-sni.example", Hostname: "host-sni.example",
+	})
+	s.ProcessPacket(models.PacketData{
+		Timestamp: now, Protocol: "UDP", SrcIP: "192.168.100.1", DstIP: "192.168.100.209",
+		SrcPort: 53, DstPort: 50002, Length: 40, DNSInvalid: true,
+	})
+
+	// Target IPv4 query + reply.
+	q4 := models.PacketData{
+		Timestamp: now, Protocol: "UDP", SrcIP: "192.168.100.241", DstIP: "1.1.1.1",
+		SrcPort: 40000, DstPort: 53, Length: 80, Hostname: "target4.example",
+		DNS: &models.DNSMessage{Name: "target4.example", ID: 1, Type: 1, Class: 1},
+	}
+	r4 := q4
+	r4.Timestamp = now.Add(10 * time.Millisecond)
+	r4.SrcIP, r4.DstIP = r4.DstIP, r4.SrcIP
+	r4.SrcPort, r4.DstPort = r4.DstPort, r4.SrcPort
+	r4.DNS = &models.DNSMessage{Name: "target4.example", ID: 1, Type: 1, Class: 1, Response: true}
+	s.ProcessPacket(q4)
+	s.ProcessPacket(r4)
+
+	// Dynamically learned target IPv6 query + reply.
+	s.AddLocalIP("2001:db8::241")
+	q6 := models.PacketData{
+		Timestamp: now.Add(20 * time.Millisecond), Protocol: "UDP", SrcIP: "2001:db8::241", DstIP: "2606:4700::1",
+		SrcPort: 40001, DstPort: 53, Length: 88, Hostname: "target6.example",
+		DNS: &models.DNSMessage{Name: "target6.example", ID: 2, Type: 28, Class: 1},
+	}
+	r6 := q6
+	r6.Timestamp = now.Add(40 * time.Millisecond)
+	r6.SrcIP, r6.DstIP = r6.DstIP, r6.SrcIP
+	r6.SrcPort, r6.DstPort = r6.DstPort, r6.SrcPort
+	r6.DNS = &models.DNSMessage{Name: "target6.example", ID: 2, Type: 28, Class: 1, Response: true}
+	s.ProcessPacket(q6)
+	s.ProcessPacket(r6)
+
+	s.Close()
+	if s.GetTotalPackets() != 7 {
+		t.Fatalf("expected all 7 packets counted in traffic totals, got %d", s.GetTotalPackets())
+	}
+	x := s.DNSWindow(now, 60)
+	if x.Queries != 2 || x.Responses != 2 || x.Errors != 0 || x.Samples != 2 || x.RTT != 30*time.Millisecond || x.Skipped != 0 || x.Partial {
+		t.Fatalf("host DNS leaked into target-scoped snapshot: %+v", x)
+	}
+	if len(x.Rows) != 2 || x.Rows["target4.example"].Queries != 1 || x.Rows["target6.example"].Queries != 1 {
+		t.Fatalf("unexpected target-scoped rows: %+v", x.Rows)
+	}
+}

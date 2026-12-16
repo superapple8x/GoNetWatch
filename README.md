@@ -239,7 +239,7 @@ Five views:
 | **Overview** | Headline rates, sparklines, bandwidth graph, top sources, protocol mix, recent events |
 | **Traffic** | Top 100 sources by sent bytes, current two-way rate, share, sortable and filterable |
 | **Protocols** | Transport protocol distribution and top service ports; unknown ports collapsed |
-| **Domains** | Passive DNS health, query types, response codes and grouped DNS/SNI/HTTP names |
+| **Domains** | DNS health, query types, response codes and grouped DNS/SNI/HTTP names |
 | **Alerts** | Recent anomaly and target-liveness events, newest first |
 
 ### Controls
@@ -248,8 +248,8 @@ Five views:
 |---|---|
 | `1`–`5`, Tab, ←/→ | Switch view |
 | `g` | Graph: local down/up, all frames, packet rate |
-| `w` | Time span for Overview or passive Domains independently (10 s, 1 min, 5 min) |
-| `f` | Expand the graph or passive Domains table; `Esc` returns |
+| `w` | Time span for Overview or Domains independently (10 s, 1 min, 5 min) |
+| `f` | Expand the graph or Domains table; `Esc` returns |
 | `m` | Toggle one-second smoothing |
 | `Space` | Freeze/resume the display; capture and analysis continue |
 | ↑/↓ or `j`/`k`, PgUp/PgDn | Select rows or page |
@@ -257,7 +257,7 @@ Five views:
 | `Enter` | Row details, or expand/collapse a port group |
 | `Esc` | Clear selection/filter or leave expanded graph |
 | `/` then Enter | Filter the current list; `Esc` clears |
-| `s` | Traffic sort by sent bytes or IP. Passive Domains sort by last seen, observations, DNS queries or average RTT |
+| `s` | Traffic sort by sent bytes or IP. Domains sort by last seen, observations, DNS queries or average RTT |
 | `a` | Traffic: active (non-zero rate) sources only |
 | `o` | Protocols: expand unknown ports |
 | `r` | Domains: raw recent log, including repeated entries |
@@ -457,9 +457,9 @@ sudo -u gonetwatch /usr/local/bin/gonetwatch sessions --db /var/lib/gonetwatch/h
 | `TARGET_OFFLINE` | MITM target failed liveness checks and spoofing paused |
 | `TARGET_RECONNECTED` | MITM target returned and spoofing resumed |
 
-### Passive DNS health alerts
+### DNS health alerts
 
-Open **Settings → Alerts → Passive DNS alerts** to change these defaults.
+Open **Settings → Alerts → DNS alerts** to change these defaults.
 Press **5** during live monitoring to view alerts. With history enabled,
 open the saved session’s **Incidents** section to review recoveries.
 

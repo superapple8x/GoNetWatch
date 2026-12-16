@@ -33,9 +33,6 @@ func dnsRates(d *analysis.DNSHistory, ns int64) [3]*float64 {
 // Only count the interval durations represented by the export. In particular,
 // no-history exports can contain just the most recent 300 intervals.
 func summarizeDNS(s storage.Snapshot) *dnsSummary {
-	if s.Target != "" {
-		return nil
-	}
 	var out dnsSummary
 	completeDistributions := true
 	for _, r := range s.Intervals {

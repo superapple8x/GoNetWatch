@@ -44,10 +44,16 @@ func exportDNS(t *testing.T, s storage.Snapshot, format string) string {
 func TestDNSReports(t *testing.T) {
 	s := dnsFixture()
 	html := exportDNS(t, s, "html")
-	for _, want := range []string{"DNS health", "32.50 ms", "25.00%", "2.00/s", "Peak 4.00/s", "Query types", "AAAA", "NXDOMAIN", "Matched RTT", "DNS_FAILURE_SPIKE", "Recovered", "aria-label=\"Mean RTT\""} {
+	for _, want := range []string{"DNS health", "Passive · 2 intervals", "32.50 ms", "25.00%", "2.00/s", "Peak 4.00/s", "Query types", "AAAA", "NXDOMAIN", "Matched RTT", "DNS_FAILURE_SPIKE", "Recovered", "aria-label=\"Mean RTT\""} {
 		if !strings.Contains(html, want) {
 			t.Errorf("missing %q", want)
 		}
+	}
+	mitm := s
+	mitm.Target = "192.168.1.50"
+	mitmHTML := exportDNS(t, mitm, "html")
+	if !strings.Contains(mitmHTML, "MITM · 2 intervals") {
+		t.Errorf("expected MITM badge in DNS health section")
 	}
 	if strings.Contains(html, "ZgotmplZ") || strings.Contains(html, "Partial DNS data") {
 		t.Fatal("invalid HTML template or coverage")

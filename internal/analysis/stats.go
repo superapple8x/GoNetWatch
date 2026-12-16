@@ -47,6 +47,7 @@ type TrafficStats struct {
 	localIPs          map[string]bool
 	localIPOrder      []string // insertion order for bounded eviction
 	localTarget       string   // canonical liveness IP when localIPs describes one host
+	dnsTargetOnly     bool     // restrict DNS/domain analytics to localIPs (MITM target)
 	parseErrors       atomic.Uint64
 	analysisDrops     atomic.Uint64
 	workerDone        chan struct{}
@@ -125,6 +126,13 @@ func (s *TrafficStats) ProcessPacket(pkt models.PacketData) {
 	s.recordRate(pkt, dir)
 	if s.recorder != nil {
 		s.recordInterval(pkt, dir)
+	}
+	if s.dnsTargetOnly && dir == dirNone && !(pkt.SrcIP != "" && s.localIPs[pkt.SrcIP]) {
+		pkt.DNS = nil
+		pkt.DNSInvalid = false
+		pkt.SNI = ""
+		pkt.HTTPHost = ""
+		pkt.Hostname = ""
 	}
 
 	// Update target-liveness tracking.

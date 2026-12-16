@@ -10,17 +10,20 @@ import (
 
 var dnsFields = [...]string{"dns.id", "dns.flags.response", "dns.flags.opcode", "dns.flags.truncated", "dns.flags.rcode", "dns.count.queries", "dns.qry.type", "dns.qry.class"}
 
-func passiveArgs(iface, filter string) []string {
-	args := captureArgs(iface, filter)
+func dnsCaptureArgs(iface, filter string) []string {
+	args := captureArgs(iface, "")
 	for _, f := range dnsFields {
 		args = append(args, "-e", f)
+	}
+	if filter != "" {
+		args = append(args, "-f", filter)
 	}
 	return args
 }
 
-// CapturePassive pairs the extended layout with its decoder.
-func CapturePassive(ctx context.Context, iface, filter string, accept func(models.PacketData), rejected func()) error {
-	return streamLayout(ctx, exec.CommandContext(ctx, "tshark", passiveArgs(iface, filter)...), accept, rejected, true)
+// CaptureWithDNS pairs the extended DNS field layout with its decoder.
+func CaptureWithDNS(ctx context.Context, iface, filter string, accept func(models.PacketData), rejected func()) error {
+	return streamLayout(ctx, exec.CommandContext(ctx, "tshark", dnsCaptureArgs(iface, filter)...), accept, rejected, true)
 }
 
 func decodeDNS(name string, f [][]byte) *models.DNSMessage {

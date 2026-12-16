@@ -70,9 +70,19 @@ type dnsAnalyzer struct {
 	deadlines requestHeap
 }
 
-// EnableDNS must be called before the first packet of a passive session.
+// EnableDNS must be called before the first packet of a capture session.
 func (s *TrafficStats) EnableDNS() {
 	s.dns = &dnsAnalyzer{refs: make(map[string]int), pending: make(map[question]*request)}
+}
+
+// ScopeDNSToLocalIPs restricts DNS and domain observation to packets whose
+// source or destination belongs to localIPs. MITM sessions use this so
+// one-sided inbound replies addressed to the MITM host (whose outbound queries
+// are excluded by "not ether src <HostMAC>") do not skew target DNS metrics.
+func (s *TrafficStats) ScopeDNSToLocalIPs() {
+	s.mu.Lock()
+	s.dnsTargetOnly = true
+	s.mu.Unlock()
 }
 
 func (s *TrafficStats) analyzeNames(p models.PacketData) {

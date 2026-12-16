@@ -161,9 +161,9 @@ func TestMITMTargetDirection(t *testing.T) {
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	script := `#!/bin/sh
 ts=$(date +%s.%N)
-printf '%s\t1000\t198.51.100.10\t192.168.100.240\t443\t54321\t\t\t\t\t\taa:bb:cc:dd:ee:ff\t\t\t\t\tbb:bb:bb:bb:bb:bb\n' "$ts"
-printf '%s\t400\t192.168.100.240\t198.51.100.10\t54321\t443\t\t\t\t\t\taa:bb:cc:dd:ee:ff\t\t\t\t\taa:bb:cc:dd:ee:ff\n' "$ts"
-printf '%s\t250\t198.51.100.20\t198.51.100.30\t80\t50000\t\t\t\t\t\taa:bb:cc:dd:ee:ff\t\t\t\t\tcc:cc:cc:cc:cc:cc\n' "$ts"
+printf '%s\t1000\t198.51.100.10\t192.168.100.240\t443\t54321\t\t\t\t\t\taa:bb:cc:dd:ee:ff\t\t\t\t\tbb:bb:bb:bb:bb:bb\t\t\t\t\t\t\t\t\n' "$ts"
+printf '%s\t400\t192.168.100.240\t198.51.100.10\t54321\t443\t\t\t\t\t\taa:bb:cc:dd:ee:ff\t\t\t\t\taa:bb:cc:dd:ee:ff\t\t\t\t\t\t\t\t\n' "$ts"
+printf '%s\t250\t198.51.100.20\t198.51.100.30\t80\t50000\t\t\t\t\t\taa:bb:cc:dd:ee:ff\t\t\t\t\tcc:cc:cc:cc:cc:cc\t\t\t\t\t\t\t\t\n' "$ts"
 exec /bin/sleep 30
 `
 	if err := os.WriteFile(filepath.Join(dir, "tshark"), []byte(script), 0700); err != nil {
@@ -226,11 +226,11 @@ func TestMITMTargetIPv6Learning(t *testing.T) {
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	script := `#!/bin/sh
 ts=$(date +%s.%N)
-printf '%s\t500\t\t\t443\t54321\t\t\t\t\t\taa:bb:cc:dd:ee:01\t\t\t2606:4700::1\t2001:db8::abcd\t11:22:33:44:55:66\n' "$ts"
+printf '%s\t500\t\t\t443\t54321\t\t\t\t\t\taa:bb:cc:dd:ee:01\t\t\t2606:4700::1\t2001:db8::abcd\t11:22:33:44:55:66\t\t\t\t\t\t\t\t\n' "$ts"
 sleep 0.4
-printf '%s\t900\t\t\t54321\t443\t\t\t\t\t\t11:22:33:44:55:66\t\t\t2001:db8::abcd\t2606:4700::1\taa:bb:cc:dd:ee:01\n' "$ts"
-printf '%s\t1200\t\t\t443\t54321\t\t\t\t\t\taa:bb:cc:dd:ee:01\t\t\t2606:4700::1\t2001:db8::abcd\t11:22:33:44:55:66\n' "$ts"
-printf '%s\t100\t\t\t\t\t5353\t5353\t\t\t\t33:33:00:00:00:fb\t\t\tfe80::1234\tff02::fb\taa:bb:cc:dd:ee:01\n' "$ts"
+printf '%s\t900\t\t\t54321\t443\t\t\t\t\t\t11:22:33:44:55:66\t\t\t2001:db8::abcd\t2606:4700::1\taa:bb:cc:dd:ee:01\t\t\t\t\t\t\t\t\n' "$ts"
+printf '%s\t1200\t\t\t443\t54321\t\t\t\t\t\taa:bb:cc:dd:ee:01\t\t\t2606:4700::1\t2001:db8::abcd\t11:22:33:44:55:66\t\t\t\t\t\t\t\t\n' "$ts"
+printf '%s\t100\t\t\t\t\t5353\t5353\t\t\t\t33:33:00:00:00:fb\t\t\tfe80::1234\tff02::fb\taa:bb:cc:dd:ee:01\t\t\t\t\t\t\t\t\n' "$ts"
 exec /bin/sleep 30
 `
 	if err := os.WriteFile(filepath.Join(dir, "tshark"), []byte(script), 0700); err != nil {
@@ -394,5 +394,91 @@ func TestMITMTargetPersistedAndOnStart(t *testing.T) {
 	loaded, err := db.Load(snap.ID)
 	if err != nil || loaded.Target != "192.168.100.240" {
 		t.Fatalf("stored target = %q, err = %v", loaded.Target, err)
+	}
+}
+
+func TestMITMDNSAnalytics(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	// Emit a target DNS query + matching reply (15ms later) and 3 SERVFAIL replies
+	// to verify live DNS window, SQLite DNS history, and DNS alerts in MITM mode.
+	script := `#!/bin/sh
+t0=$(date +%s.%N)
+t1=$(awk -v t="$t0" 'BEGIN { printf "%.9f", t + 0.015 }')
+t2=$(awk -v t="$t0" 'BEGIN { printf "%.9f", t + 0.020 }')
+t3=$(awk -v t="$t0" 'BEGIN { printf "%.9f", t + 0.025 }')
+t4=$(awk -v t="$t0" 'BEGIN { printf "%.9f", t + 0.030 }')
+printf '%s\t90\t192.168.100.240\t1.1.1.1\t\t\t40000\t53\tmitm-app.example\t\t\t11:22:33:44:55:66\t\t\t\t\taa:bb:cc:dd:ee:01\t0x0001\tFalse\t0\tFalse\t\t1\t1\t0x0001\n' "$t0"
+printf '%s\t120\t1.1.1.1\t192.168.100.240\t\t\t53\t40000\tmitm-app.example\t\t\taa:bb:cc:dd:ee:01\t\t\t\t\t11:22:33:44:55:66\t0x0001\tTrue\t0\tFalse\t0\t1\t1\t0x0001\n' "$t1"
+printf '%s\t120\t1.1.1.1\t192.168.100.240\t\t\t53\t40001\tfail.example\t\t\taa:bb:cc:dd:ee:01\t\t\t\t\t11:22:33:44:55:66\t0x0002\tTrue\t0\tFalse\t2\t1\t1\t0x0001\n' "$t2"
+printf '%s\t120\t1.1.1.1\t192.168.100.240\t\t\t53\t40002\tfail.example\t\t\taa:bb:cc:dd:ee:01\t\t\t\t\t11:22:33:44:55:66\t0x0003\tTrue\t0\tFalse\t2\t1\t1\t0x0001\n' "$t3"
+printf '%s\t120\t1.1.1.1\t192.168.100.240\t\t\t53\t40003\tfail.example\t\t\taa:bb:cc:dd:ee:01\t\t\t\t\t11:22:33:44:55:66\t0x0004\tTrue\t0\tFalse\t2\t1\t1\t0x0001\n' "$t4"
+printf '%s\t120\t192.168.100.1\t192.168.100.209\t\t\t53\t50000\thost-leak.example\t\t\t00:11:22:33:44:55\t\t\t\t\t11:22:33:44:55:66\t0x0099\tTrue\t0\tFalse\t3\t1\t1\t0x0001\n' "$t4"
+printf '%s\t120\t192.168.100.209\t93.184.216.34\t50001\t443\t\t\t\thost-sni.example\t\t11:22:33:44:55:66\t\t\t\t\t00:11:22:33:44:55\t\t\t\t\t\t\t\t\n' "$t4"
+exec /bin/sleep 30
+`
+	if err := os.WriteFile(filepath.Join(dir, "tshark"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	dbPath := filepath.Join(dir, "mitm-dns.db")
+	var liveDNS analysis.DNSSnapshot
+	snap, err := Run(context.Background(), Monitor{
+		Interface: "fixture",
+		Filter:    "not ether src 00:11:22:33:44:55",
+		Target:    "192.168.100.240",
+		TargetMAC: "aa:bb:cc:dd:ee:01",
+		DB:        dbPath,
+		Options:   config.Default(),
+		Export:    true,
+		Display: func(ctx context.Context, stats *analysis.TrafficStats) (bool, error) {
+			deadline := time.Now().Add(4 * time.Second)
+			for time.Now().Before(deadline) {
+				liveDNS = stats.DNSWindow(time.Now(), 60)
+				if liveDNS.Queries >= 1 && liveDNS.Responses >= 4 && len(stats.GetAllAlerts()) >= 1 {
+					return false, nil
+				}
+				time.Sleep(50 * time.Millisecond)
+			}
+			return false, fmt.Errorf("timed out waiting for MITM DNS window/alerts: %+v alerts=%+v", liveDNS, stats.GetAllAlerts())
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if liveDNS.Queries != 1 || liveDNS.Responses != 4 || liveDNS.Samples != 1 || liveDNS.RTT.Round(time.Millisecond) != 15*time.Millisecond {
+		t.Fatalf("unexpected live MITM DNS snapshot: %+v", liveDNS)
+	}
+	if _, ok := liveDNS.Rows["mitm-app.example"]; !ok {
+		t.Fatalf("missing mitm-app.example in live DNS rows: %+v", liveDNS.Rows)
+	}
+	if _, leaked := liveDNS.Rows["host-leak.example"]; leaked {
+		t.Fatalf("MITM host DNS reply leaked into target rows: %+v", liveDNS.Rows)
+	}
+	if _, leaked := liveDNS.Rows["host-sni.example"]; leaked {
+		t.Fatalf("MITM host SNI leaked into target rows: %+v", liveDNS.Rows)
+	}
+	var totalQ, totalR int64
+	for _, iv := range snap.Intervals {
+		if iv.DNS == nil {
+			t.Fatalf("expected non-nil DNS history in MITM interval: %+v", iv)
+		}
+		totalQ += iv.DNS.Queries
+		totalR += iv.DNS.Responses
+	}
+	if totalQ != 1 || totalR != 4 {
+		t.Fatalf("stored MITM DNS totals = (queries=%d, responses=%d), want (1, 4)", totalQ, totalR)
+	}
+	hasServfailAlert := false
+	for _, a := range snap.Alerts {
+		if a.Type == analysis.AnomalyDNSServfail {
+			hasServfailAlert = true
+		}
+	}
+	if !hasServfailAlert {
+		t.Fatalf("expected DNS_SERVFAIL_SPIKE alert in MITM mode, got %+v", snap.Alerts)
+	}
+	rawDB, err := os.ReadFile(dbPath)
+	if err != nil || bytes.Contains(rawDB, []byte("mitm-app.example")) {
+		t.Fatalf("expected aggregate-only SQLite DB in MITM mode, err=%v", err)
 	}
 }

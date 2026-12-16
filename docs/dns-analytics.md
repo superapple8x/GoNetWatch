@@ -1,19 +1,22 @@
 # DNS analytics in Domains
 
-Milestone 6 · Passive DNS reports implemented · Baseline `8fbfa17`
+Milestone 6 · DNS analytics and reports implemented (passive + MITM) · Baseline `8fbfa17`
 
 Keep **4 Domains** as the single place to answer two questions. Which names
 appeared recently? Did the observed DNS requests receive timely answers?
 For example, a TLS connection can expose a hostname even when the DNS lookup
 was cached. Show that hostname with an SNI badge and blank DNS measurements.
 
-Start with live passive sessions. Keep the current capture permissions, five
-tabs, existing behavior in other modes, and existing export formats. No active
-lookups, device profiling, third-party enrichment or stored hostname logs.
-The [engine](../internal/analysis/dns.go) runs in passive sessions. The
-combined [Domains dashboard](../internal/tui/domains.go) uses rolling snapshots.
-The raw view retains the 50-entry log. In passive mode that log uses
-explicit field sources and omits question names echoed by DNS replies.
+Run in live passive and MITM sessions. Keep the current capture permissions,
+five tabs, and existing export formats. No active lookups, device profiling,
+third-party enrichment or stored hostname logs.
+The [engine](../internal/analysis/dns.go) runs in both passive and MITM
+sessions; MITM sessions call `ScopeDNSToLocalIPs()` so one-sided inbound DNS
+replies addressed to the MITM host (whose outbound queries are filtered by
+`not ether src <HostMAC>`) do not skew target DNS metrics. The combined
+[Domains dashboard](../internal/tui/domains.go) uses rolling snapshots.
+The raw view retains the 50-entry log using explicit field sources and omits
+question names echoed by DNS replies.
 
 Call `stats.DNSWindow(now, seconds)` for an independent snapshot. The
 window includes the current second. Its end timestamp is exclusive.
@@ -91,7 +94,8 @@ website visit, resolver outage or healthy connection from missing data.
 
 ### Data flow and snapshots
 
-Enable analytics explicitly for passive live sessions before capture starts.
+Enable analytics explicitly before capture starts, and call
+`ScopeDNSToLocalIPs()` in MITM sessions.
 The analysis worker owns updates. Use a 300-slot global ring of one-second
 buckets and sparse per-name buckets. At second T include seconds T−N+1
 through T for N = 10, 60 or 300. Advance on idle ticks as well as packets.
@@ -192,7 +196,7 @@ the last completed second. It does not force an incident to recover.
 The first seconds of a session use the available observations. A rule
 can trigger as soon as its absolute count or sample minimum is met.
 
-See [the alert defaults](../README.md#passive-dns-health-alerts). The
+See [the alert defaults](../README.md#dns-health-alerts). The
 cooldown starts when a warning opens. A sustained breach does not repeat.
 An episode that clears and recurs during cooldown can open again if it
 still exceeds the threshold at cooldown expiry. Latency and error rate

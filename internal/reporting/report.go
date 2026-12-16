@@ -610,7 +610,7 @@ a{color:var(--blue)}
 
 {{with .DNS}}
 <section class="card">
-  <h2>DNS health <span class="mode-badge">Passive · {{.Intervals}} intervals</span></h2>
+  <h2>DNS health <span class="mode-badge">{{if $.MitmTarget}}MITM{{else}}Passive{{end}} · {{.Intervals}} intervals</span></h2>
   {{if .Partial}}<p><strong>Partial DNS data.</strong> Totals cover available samples only.</p>{{end}}
   <div class="kpis">
     <div class="kpi"><div class="k">Queries</div><div class="v">{{.Queries}}</div><div class="s">{{.Rate}} recorded</div></div>

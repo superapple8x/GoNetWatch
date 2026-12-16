@@ -14,7 +14,7 @@ const (
 	dnsAlertSeconds                = 10
 )
 
-// DNSAlertConfig applies to the entire passive interface, never individual names.
+// DNSAlertConfig applies to the captured traffic on the session interface, never individual names.
 type DNSAlertConfig struct {
 	Enabled        bool `json:"enabled"`
 	LatencyMS      int  `json:"latency_ms"`
