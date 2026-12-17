@@ -2,8 +2,8 @@ package tshark
 
 import (
 	"context"
+	"math"
 	"os/exec"
-	"strconv"
 
 	"gonetwatch/internal/models"
 )
@@ -27,21 +27,24 @@ func CaptureWithDNS(ctx context.Context, iface, filter string, accept func(model
 }
 
 func decodeDNS(name string, f [][]byte) *models.DNSMessage {
-	if name == "" || string(f[2]) != "0" || string(f[5]) != "1" {
+	if name == "" || len(f[2]) != 1 || f[2][0] != '0' || len(f[5]) != 1 || f[5][0] != '1' {
 		return nil
 	}
-	id, e1 := strconv.ParseUint(string(f[0]), 0, 16)
-	reply, e2 := strconv.ParseBool(string(f[1]))
-	tc, e3 := strconv.ParseBool(string(f[3]))
-	typ, e4 := strconv.ParseUint(string(f[6]), 0, 16)
-	class, e5 := strconv.ParseUint(string(f[7]), 0, 16)
-	if e1 != nil || e2 != nil || e3 != nil || e4 != nil || e5 != nil {
+	if len(f[1]) == 0 || len(f[3]) == 0 {
+		return nil
+	}
+	id, e1 := parseHexOrDecUintBytes(f[0], math.MaxUint16)
+	reply, ok2 := parseBoolFlag(f[1])
+	tc, ok3 := parseBoolFlag(f[3])
+	typ, e4 := parseHexOrDecUintBytes(f[6], math.MaxUint16)
+	class, e5 := parseHexOrDecUintBytes(f[7], math.MaxUint16)
+	if e1 != nil || !ok2 || !ok3 || e4 != nil || e5 != nil {
 		return nil
 	}
 	var code uint64
 	if reply {
 		var err error
-		code, err = strconv.ParseUint(string(f[4]), 0, 4)
+		code, err = parseHexOrDecUintBytes(f[4], 15)
 		if err != nil {
 			return nil
 		}

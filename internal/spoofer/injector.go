@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"net/netip"
 	"strings"
 	"sync"
 	"time"
@@ -73,9 +74,9 @@ type Engine struct {
 	handle          *pcap.Handle
 	stopChan        chan struct{}
 	isRunning       bool
-	targetIP6       map[string]struct{} // global/ULA target addresses poisoned at the gateway
-	targetIP6Order  []string            // LRU order for targetIP6
-	targetLinkLocal net.IP              // target's fe80:: address, learned from capture
+	targetIP6       map[netip.Addr]struct{} // global/ULA target addresses poisoned at the gateway
+	targetIP6Order  []netip.Addr            // LRU order for targetIP6
+	targetLinkLocal net.IP                  // target's fe80:: address, learned from capture
 }
 
 // NewEngine initializes the spoofing engine by resolving MAC addresses.
@@ -150,38 +151,38 @@ func (e *Engine) TargetIPv6Count() int {
 // so subsequent target-side advertisements can be unicast. It reports whether
 // the address was newly learned. Safe for concurrent use.
 func (e *Engine) ObserveTargetIPv6(ipStr string) bool {
-	ip := net.ParseIP(strings.TrimSpace(ipStr))
-	if ip == nil || ip.To4() != nil {
+	addr, err := netip.ParseAddr(strings.TrimSpace(ipStr))
+	if err != nil || !addr.Is6() || addr.Is4In6() {
 		return false
 	}
-	ip = ip.To16()
+	addr = addr.WithZone("")
+	raw := addr.As16()
 
 	e.mu.Lock()
 	if e.GatewayIPv6 == nil {
 		e.mu.Unlock()
 		return false
 	}
-	if ip.IsLinkLocalUnicast() {
+	if addr.IsLinkLocalUnicast() {
 		isNew := e.targetLinkLocal == nil
-		e.targetLinkLocal = append(net.IP(nil), ip...)
+		e.targetLinkLocal = append(net.IP(nil), raw[:]...)
 		e.mu.Unlock()
 		if isNew {
-			log.Printf("NDP: learned target link-local %s", ip)
+			log.Printf("NDP: learned target link-local %s", addr)
 		}
 		return isNew
 	}
 	// IsGlobalUnicast also covers ULA (fc00::/7) and excludes multicast.
-	if !ip.IsGlobalUnicast() {
+	if !addr.IsGlobalUnicast() {
 		e.mu.Unlock()
 		return false
 	}
 
-	key := ip.String()
-	if _, ok := e.targetIP6[key]; ok {
+	if _, ok := e.targetIP6[addr]; ok {
 		for i, v := range e.targetIP6Order {
-			if v == key {
+			if v == addr {
 				copy(e.targetIP6Order[i:], e.targetIP6Order[i+1:])
-				e.targetIP6Order[len(e.targetIP6Order)-1] = key
+				e.targetIP6Order[len(e.targetIP6Order)-1] = addr
 				break
 			}
 		}
@@ -189,28 +190,29 @@ func (e *Engine) ObserveTargetIPv6(ipStr string) bool {
 		return false
 	}
 	if e.targetIP6 == nil {
-		e.targetIP6 = make(map[string]struct{}, maxTargetIPv6)
+		e.targetIP6 = make(map[netip.Addr]struct{}, maxTargetIPv6)
 	}
-	evicted := ""
+	var evicted netip.Addr
 	if len(e.targetIP6) >= maxTargetIPv6 {
 		evicted = e.targetIP6Order[0]
 		delete(e.targetIP6, evicted)
 		e.targetIP6Order = e.targetIP6Order[1:]
 	}
-	e.targetIP6[key] = struct{}{}
-	e.targetIP6Order = append(e.targetIP6Order, key)
+	e.targetIP6[addr] = struct{}{}
+	e.targetIP6Order = append(e.targetIP6Order, addr)
 
 	gatewayIPv6 := append(net.IP(nil), e.GatewayIPv6...)
 	gatewayMAC := append(net.HardwareAddr(nil), e.GatewayMAC...)
 	hostMAC := append(net.HardwareAddr(nil), e.HostMAC...)
 	e.mu.Unlock()
 
-	log.Printf("NDP: learning target IPv6 %s", ip)
-	if evicted != "" {
+	log.Printf("NDP: learning target IPv6 %s", addr)
+	if evicted.IsValid() {
 		// Restore the evicted address to the real target so its traffic does
 		// not stay black-holed after the bounded LRU drops it.
 		e.sendGatewayHeal(evicted)
 	}
+	ip := net.IP(raw[:])
 	_ = e.sendNA(hostMAC, gatewayMAC, hostMAC, ip, gatewayIPv6, ip, naFlagSolicited|naFlagOverride)
 	return true
 }
@@ -231,9 +233,8 @@ func (e *Engine) sendNA(ethSrc, dstMAC, tlla net.HardwareAddr, srcIP, dstIP, tar
 	return handle.WritePacketData(frame[:])
 }
 
-func (e *Engine) sendGatewayHeal(ipStr string) {
-	ip := net.ParseIP(ipStr)
-	if ip == nil {
+func (e *Engine) sendGatewayHeal(addr netip.Addr) {
+	if !addr.IsValid() {
 		return
 	}
 	e.mu.RLock()
@@ -245,6 +246,8 @@ func (e *Engine) sendGatewayHeal(ipStr string) {
 	if gatewayIPv6 == nil || gatewayMAC == nil || targetMAC == nil || hostMAC == nil {
 		return
 	}
+	raw := addr.As16()
+	ip := net.IP(raw[:])
 	_ = e.sendNA(hostMAC, gatewayMAC, targetMAC, ip, gatewayIPv6, ip, naFlagSolicited|naFlagOverride)
 }
 
@@ -359,12 +362,12 @@ func (e *Engine) UpdateTargetMAC(mac net.HardwareAddr) {
 	e.mu.Lock()
 	oldMAC := e.TargetMAC
 	changed := oldMAC != nil && !bytes.Equal(oldMAC, macCopy)
-	var oldTargets []string
+	var oldTargets []netip.Addr
 	var oldGatewayIPv6 net.IP
 	var oldGatewayMAC net.HardwareAddr
 	hostMAC := e.HostMAC
 	if changed {
-		oldTargets = append([]string(nil), e.targetIP6Order...)
+		oldTargets = append([]netip.Addr(nil), e.targetIP6Order...)
 		oldGatewayIPv6 = e.GatewayIPv6
 		oldGatewayMAC = e.GatewayMAC
 		e.targetLinkLocal = nil
@@ -378,11 +381,12 @@ func (e *Engine) UpdateTargetMAC(mac net.HardwareAddr) {
 		return
 	}
 	log.Printf("NDP: target MAC changed, resetting learned IPv6 state")
-	for _, ipStr := range oldTargets {
-		ip := net.ParseIP(ipStr)
-		if ip == nil || hostMAC == nil || oldGatewayIPv6 == nil || oldGatewayMAC == nil {
+	for _, addr := range oldTargets {
+		if !addr.IsValid() || hostMAC == nil || oldGatewayIPv6 == nil || oldGatewayMAC == nil {
 			continue
 		}
+		raw := addr.As16()
+		ip := net.IP(raw[:])
 		_ = e.sendNA(hostMAC, oldGatewayMAC, oldMAC, ip, oldGatewayIPv6, ip, naFlagSolicited|naFlagOverride)
 	}
 }
@@ -437,7 +441,7 @@ func (e *Engine) healNDP() {
 	gatewayMAC := e.GatewayMAC
 	targetMAC := e.TargetMAC
 	targetLinkLocal := e.targetLinkLocal
-	targets := append([]string(nil), e.targetIP6Order...)
+	targets := append([]netip.Addr(nil), e.targetIP6Order...)
 	e.mu.RUnlock()
 
 	if hostMAC == nil || gatewayIPv6 == nil || gatewayMAC == nil || targetMAC == nil {
@@ -452,11 +456,12 @@ func (e *Engine) healNDP() {
 	// TLLA carries the real router MAC while the frame itself is sourced by
 	// HostMAC, so the capture filter ignores this corrective burst.
 	_ = e.sendNA(hostMAC, targetMAC, gatewayMAC, gatewayIPv6, dst, gatewayIPv6, flags)
-	for _, ipStr := range targets {
-		ip := net.ParseIP(ipStr)
-		if ip == nil {
+	for _, addr := range targets {
+		if !addr.IsValid() {
 			continue
 		}
+		raw := addr.As16()
+		ip := net.IP(raw[:])
 		_ = e.sendNA(hostMAC, gatewayMAC, targetMAC, ip, gatewayIPv6, ip, naFlagSolicited|naFlagOverride)
 	}
 }
@@ -470,7 +475,7 @@ func (e *Engine) sendSpoofPackets() error {
 	gatewayMAC := e.GatewayMAC
 	gatewayIPv6 := e.GatewayIPv6
 	targetLinkLocal := e.targetLinkLocal
-	targets := append([]string(nil), e.targetIP6Order...)
+	targets := append([]netip.Addr(nil), e.targetIP6Order...)
 	e.mu.RUnlock()
 
 	// Tell Target that WE are the Gateway
@@ -503,11 +508,12 @@ func (e *Engine) sendSpoofPackets() error {
 	}
 
 	// Tell Gateway that WE are each learned target IPv6 address.
-	for _, ipStr := range targets {
-		ip := net.ParseIP(ipStr)
-		if ip == nil {
+	for _, addr := range targets {
+		if !addr.IsValid() {
 			continue
 		}
+		raw := addr.As16()
+		ip := net.IP(raw[:])
 		if err := e.sendNA(hostMAC, gatewayMAC, hostMAC, ip, gatewayIPv6, ip, naFlagSolicited|naFlagOverride); err != nil {
 			return err
 		}

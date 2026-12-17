@@ -44,10 +44,15 @@ type Snapshot struct {
 }
 
 type Store struct {
-	db      *sql.DB
-	lock    *os.File
-	writer  bool
-	version int
+	db              *sql.DB
+	lock            *os.File
+	writer          bool
+	version         int
+	sampleStmt      *sql.Stmt
+	incidentStmt    *sql.Stmt
+	deviceStmt      *sql.Stmt
+	sessionStmt     *sql.Stmt
+	sessionMetaStmt *sql.Stmt
 }
 
 const schema = `
@@ -190,15 +195,57 @@ COMMIT;`); err != nil {
 		if err != nil {
 			return nil, err
 		}
+		if err = s.prepareWriteStmts(); err != nil {
+			return nil, err
+		}
 	}
 	ok = true
 	return s, nil
 }
 
+func (s *Store) prepareWriteStmts() error {
+	var err error
+	if s.sampleStmt, err = s.db.Prepare("INSERT INTO traffic_samples VALUES(?,?,?,?,?,?,?,?,?,?)"); err != nil {
+		return err
+	}
+	if s.incidentStmt, err = s.db.Prepare("INSERT OR REPLACE INTO incidents VALUES(?,?,?)"); err != nil {
+		return err
+	}
+	if s.deviceStmt, err = s.db.Prepare(`INSERT INTO devices(
+		session_id,device_key,mac,ip,ips,hostname,vendor_class,os_family,base_family,
+		device_class,client,confidence,ja4,ja3,evidence,randomized_mac,is_router,conflict,
+		min_ttl,max_ttl,first_ns,last_ns,bytes,packets
+	) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+	ON CONFLICT(session_id,device_key) DO UPDATE SET
+		mac=excluded.mac, ip=excluded.ip, ips=excluded.ips, hostname=excluded.hostname,
+		vendor_class=excluded.vendor_class, os_family=excluded.os_family, base_family=excluded.base_family,
+		device_class=excluded.device_class, client=excluded.client, confidence=excluded.confidence,
+		ja4=excluded.ja4, ja3=excluded.ja3, evidence=excluded.evidence,
+		randomized_mac=excluded.randomized_mac, is_router=excluded.is_router, conflict=excluded.conflict,
+		min_ttl=excluded.min_ttl, max_ttl=excluded.max_ttl, first_ns=excluded.first_ns,
+		last_ns=excluded.last_ns, bytes=excluded.bytes, packets=excluded.packets`); err != nil {
+		return err
+	}
+	if s.sessionStmt, err = s.db.Prepare(`UPDATE sessions SET end_ns=?,status=?,bytes=?,packets=?,parse_errors=?,analysis_drops=?,
+		unplaced=?,missing=?,incomplete=?,protocols=? WHERE id=?`); err != nil {
+		return err
+	}
+	if s.sessionMetaStmt, err = s.db.Prepare(`UPDATE sessions SET end_ns=?,status=?,bytes=?,packets=?,parse_errors=?,analysis_drops=?,
+		unplaced=?,missing=?,incomplete=?,protocols=?,devices_meta=? WHERE id=?`); err != nil {
+		return err
+	}
+	return nil
+}
+
 func (s *Store) Close() error {
 	var err error
+	for _, st := range []*sql.Stmt{s.sampleStmt, s.incidentStmt, s.deviceStmt, s.sessionStmt, s.sessionMetaStmt} {
+		if st != nil {
+			err = errors.Join(err, st.Close())
+		}
+	}
 	if s.db != nil {
-		err = s.db.Close()
+		err = errors.Join(err, s.db.Close())
 	}
 	return errors.Join(err, s.lock.Close())
 }
@@ -242,54 +289,42 @@ func (s *Store) Save(m Summary, b analysis.Batch) error {
 		return err
 	}
 	defer tx.Rollback()
-	stmt, err := tx.Prepare("INSERT INTO traffic_samples VALUES(?,?,?,?,?,?,?,?,?,?)")
-	if err != nil {
-		return err
-	}
-	defer stmt.Close()
-	for _, r := range b.Rows {
-		// NULL means unavailable. An empty object is an observed idle interval.
-		var dns any
-		if r.DNS != nil {
-			dns = "{}"
-			if *r.DNS != (analysis.DNSHistory{}) {
-				raw, e := json.Marshal(r.DNS)
-				if e != nil {
-					return e
+	if len(b.Rows) > 0 {
+		stmt := tx.Stmt(s.sampleStmt)
+		defer stmt.Close()
+		for _, r := range b.Rows {
+			// NULL means unavailable. An empty object is an observed idle interval.
+			var dns any
+			if r.DNS != nil {
+				dns = "{}"
+				if *r.DNS != (analysis.DNSHistory{}) {
+					raw, e := json.Marshal(r.DNS)
+					if e != nil {
+						return e
+					}
+					dns = string(raw)
 				}
-				dns = string(raw)
+			}
+			if _, err = stmt.Exec(m.ID, r.Start.UnixNano(), r.DurationNS, r.Bytes, r.Download, r.Upload, r.Packets, r.ParseErrors, r.AnalysisDrops, dns); err != nil {
+				return err
 			}
 		}
-		if _, err = stmt.Exec(m.ID, r.Start.UnixNano(), r.DurationNS, r.Bytes, r.Download, r.Upload, r.Packets, r.ParseErrors, r.AnalysisDrops, dns); err != nil {
-			return err
-		}
 	}
-	for _, a := range b.Changes {
-		data, err := json.Marshal(a)
-		if err != nil {
-			return err
-		}
-		if _, err = tx.Exec("INSERT OR REPLACE INTO incidents VALUES(?,?,?)", m.ID, a.ID, string(data)); err != nil {
-			return err
+	if len(b.Changes) > 0 {
+		incStmt := tx.Stmt(s.incidentStmt)
+		defer incStmt.Close()
+		for _, a := range b.Changes {
+			data, err := json.Marshal(a)
+			if err != nil {
+				return err
+			}
+			if _, err = incStmt.Exec(m.ID, a.ID, string(data)); err != nil {
+				return err
+			}
 		}
 	}
 	if len(b.Devices) > 0 {
-		devStmt, err := tx.Prepare(`INSERT INTO devices(
-			session_id,device_key,mac,ip,ips,hostname,vendor_class,os_family,base_family,
-			device_class,client,confidence,ja4,ja3,evidence,randomized_mac,is_router,conflict,
-			min_ttl,max_ttl,first_ns,last_ns,bytes,packets
-		) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-		ON CONFLICT(session_id,device_key) DO UPDATE SET
-			mac=excluded.mac, ip=excluded.ip, ips=excluded.ips, hostname=excluded.hostname,
-			vendor_class=excluded.vendor_class, os_family=excluded.os_family, base_family=excluded.base_family,
-			device_class=excluded.device_class, client=excluded.client, confidence=excluded.confidence,
-			ja4=excluded.ja4, ja3=excluded.ja3, evidence=excluded.evidence,
-			randomized_mac=excluded.randomized_mac, is_router=excluded.is_router, conflict=excluded.conflict,
-			min_ttl=excluded.min_ttl, max_ttl=excluded.max_ttl, first_ns=excluded.first_ns,
-			last_ns=excluded.last_ns, bytes=excluded.bytes, packets=excluded.packets`)
-		if err != nil {
-			return err
-		}
+		devStmt := tx.Stmt(s.deviceStmt)
 		defer devStmt.Close()
 		for _, d := range b.Devices {
 			key := d.MAC
@@ -334,13 +369,15 @@ func (s *Store) Save(m Summary, b analysis.Batch) error {
 		if err != nil {
 			return err
 		}
-		_, err = tx.Exec(`UPDATE sessions SET end_ns=?,status=?,bytes=?,packets=?,parse_errors=?,analysis_drops=?,
-			unplaced=?,missing=?,incomplete=?,protocols=?,devices_meta=? WHERE id=?`,
+		metaStmt := tx.Stmt(s.sessionMetaStmt)
+		defer metaStmt.Close()
+		_, err = metaStmt.Exec(
 			m.End.UnixNano(), m.Status, m.Bytes, m.Packets, m.ParseErrors, m.AnalysisDrops,
 			m.UnplacedPackets, m.MissingIntervals, m.Incomplete, string(protocols), string(metaJSON), m.ID)
 	} else {
-		_, err = tx.Exec(`UPDATE sessions SET end_ns=?,status=?,bytes=?,packets=?,parse_errors=?,analysis_drops=?,
-			unplaced=?,missing=?,incomplete=?,protocols=? WHERE id=?`,
+		sessStmt := tx.Stmt(s.sessionStmt)
+		defer sessStmt.Close()
+		_, err = sessStmt.Exec(
 			m.End.UnixNano(), m.Status, m.Bytes, m.Packets, m.ParseErrors, m.AnalysisDrops,
 			m.UnplacedPackets, m.MissingIntervals, m.Incomplete, string(protocols), m.ID)
 	}

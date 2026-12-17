@@ -554,6 +554,61 @@ func TestFingerprintOSEndpointRefinesAndroidAndMDNS(t *testing.T) {
 	}
 }
 
+func TestDrainDirtyDevicesThrottlesCounterOnlyFlushes(t *testing.T) {
+	s := newTestFPStats("10.0.0.0/24")
+	s.EnableHistory()
+	defer s.Close()
+	start := s.GetStartTime()
+
+	// Initial packet creates the device -> flushed immediately on first checkpoint.
+	s.fp.observe(models.PacketData{
+		Timestamp: start.Add(time.Second),
+		SrcIP:     "10.0.0.5",
+		SrcMAC:    "00:11:22:33:44:05",
+		Protocol:  "TCP",
+		Length:    100,
+		TTL:       64,
+	}, false, s)
+	b1 := s.Drain(start.Add(5*time.Second), false)
+	if len(b1.Devices) != 1 || b1.Devices[0].Bytes != 100 {
+		t.Fatalf("first checkpoint should flush new device, got %+v", b1.Devices)
+	}
+
+	// Counter-only packet within counterFlushInterval -> skipped on intermediate checkpoint.
+	s.fp.observe(models.PacketData{
+		Timestamp: start.Add(6 * time.Second),
+		SrcIP:     "10.0.0.5",
+		SrcMAC:    "00:11:22:33:44:05",
+		Protocol:  "TCP",
+		Length:    200,
+		TTL:       64,
+	}, false, s)
+	b2 := s.Drain(start.Add(10*time.Second), false)
+	if len(b2.Devices) != 0 {
+		t.Fatalf("counter-only update should be throttled at t+10s, got %+v", b2.Devices)
+	}
+
+	// Once counterFlushInterval elapses -> counter update flushes.
+	b3 := s.Drain(start.Add(35*time.Second), false)
+	if len(b3.Devices) != 1 || b3.Devices[0].Bytes != 300 || b3.Devices[0].Packets != 2 {
+		t.Fatalf("counter update should flush at t+35s, got %+v", b3.Devices)
+	}
+
+	// Another counter-only packet -> flushed immediately on final shutdown.
+	s.fp.observe(models.PacketData{
+		Timestamp: start.Add(36 * time.Second),
+		SrcIP:     "10.0.0.5",
+		SrcMAC:    "00:11:22:33:44:05",
+		Protocol:  "TCP",
+		Length:    400,
+		TTL:       64,
+	}, false, s)
+	b4 := s.Drain(start.Add(37*time.Second), true)
+	if len(b4.Devices) != 1 || b4.Devices[0].Bytes != 700 || b4.Devices[0].Packets != 3 {
+		t.Fatalf("final drain must flush all dirty counters, got %+v", b4.Devices)
+	}
+}
+
 func BenchmarkFingerprintObserve(b *testing.B) {
 	s := newTestFPStats("10.0.0.0/24")
 	defer s.Close()

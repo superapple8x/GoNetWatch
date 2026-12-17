@@ -21,6 +21,7 @@ const (
 	maxDeviceJA4             = 8
 	maxDeviceJA3             = 8
 	maxDeviceNames           = 32
+	counterFlushInterval     = 30 * time.Second
 )
 
 var ipv4Broadcast = netip.AddrFrom4([4]byte{255, 255, 255, 255})
@@ -155,11 +156,13 @@ type fingerprintAnalyzer struct {
 	targetOnly   bool
 	targetMAC    string
 
-	devices      map[string]*deviceRecord
-	ipBindings   map[string]*ipBinding
-	ipClasses    map[string]ipClass
-	dirty        map[string]struct{}
-	familyCounts map[string]int
+	devices          map[string]*deviceRecord
+	ipBindings       map[string]*ipBinding
+	ipClasses        map[string]ipClass
+	dirtyProfile     map[string]struct{}
+	dirtyCounters    map[string]struct{}
+	lastCounterFlush time.Time
+	familyCounts     map[string]int
 
 	ipOnly  bool
 	partial bool
@@ -198,14 +201,16 @@ func (s *TrafficStats) EnableFingerprints(localSubnets []netip.Prefix) {
 		}
 	}
 	s.fp = &fingerprintAnalyzer{
-		start:        s.startTime,
-		localSubnets: prefixes,
-		ipv4Subnets:  v4Subnets,
-		devices:      make(map[string]*deviceRecord, 64),
-		ipBindings:   make(map[string]*ipBinding, 64),
-		ipClasses:    make(map[string]ipClass, 128),
-		dirty:        make(map[string]struct{}, 64),
-		familyCounts: make(map[string]int, 8),
+		start:            s.startTime,
+		localSubnets:     prefixes,
+		ipv4Subnets:      v4Subnets,
+		devices:          make(map[string]*deviceRecord, 64),
+		ipBindings:       make(map[string]*ipBinding, 64),
+		ipClasses:        make(map[string]ipClass, 128),
+		dirtyProfile:     make(map[string]struct{}, 64),
+		dirtyCounters:    make(map[string]struct{}, 64),
+		lastCounterFlush: s.startTime,
+		familyCounts:     make(map[string]int, 8),
 	}
 }
 
@@ -415,11 +420,16 @@ func (f *fingerprintAnalyzer) observeLocked(pkt models.PacketData, srcLocal bool
 				return alerts
 			}
 		}
+		wasRouter := rec.isRouter
 		rec.isRouter = true
 		rec.lastSeen = maxTime(rec.lastSeen, ts)
 		rec.bytes += int64(pkt.Length)
 		rec.packets++
-		f.dirty[key] = struct{}{}
+		if created || !wasRouter {
+			f.dirtyProfile[key] = struct{}{}
+		} else {
+			f.dirtyCounters[key] = struct{}{}
+		}
 		if created && !f.targetOnly && devCfg.Enabled && ts.Sub(f.start) >= time.Duration(devCfg.WarmupSeconds)*time.Second {
 			alerts = append(alerts, pendingDevAlert{
 				kind:     AnomalyDeviceNew,
@@ -446,19 +456,27 @@ func (f *fingerprintAnalyzer) observeLocked(pkt models.PacketData, srcLocal bool
 	rec.bytes += int64(pkt.Length)
 	rec.packets++
 
+	metadataChanged := created
 	// Bind confirmed on-link IP (skipping 0.0.0.0, ::, broadcast, multicast).
 	if onLinkIP {
-		rec.ip = pkt.SrcIP
-		rec.addIP(pkt.SrcIP)
+		if rec.ip != pkt.SrcIP {
+			rec.ip = pkt.SrcIP
+			metadataChanged = true
+		}
+		if rec.addIP(pkt.SrcIP) {
+			metadataChanged = true
+		}
 	}
 
 	// Record TTL range for on-link packets.
 	if pkt.TTL > 0 {
 		if rec.minTTL == 0 || pkt.TTL < rec.minTTL {
 			rec.minTTL = pkt.TTL
+			metadataChanged = true
 		}
 		if pkt.TTL > rec.maxTTL {
 			rec.maxTTL = pkt.TTL
+			metadataChanged = true
 		}
 	}
 
@@ -490,7 +508,10 @@ func (f *fingerprintAnalyzer) observeLocked(pkt models.PacketData, srcLocal bool
 					cooldown: time.Duration(devCfg.StackCooldownSeconds) * time.Second,
 				})
 			}
-			rec.stackKey = m.sigHash
+			if rec.stackKey != m.sigHash {
+				rec.stackKey = m.sigHash
+				metadataChanged = true
+			}
 		}
 		if m.matched {
 			weight := 30
@@ -518,11 +539,14 @@ func (f *fingerprintAnalyzer) observeLocked(pkt models.PacketData, srcLocal bool
 
 		// Client DHCP only (option 53 in {1,3,4,7,8} + valid chaddr).
 		if dhcpClient {
-			if fp.DHCPHostname != "" {
-				rec.addName(fp.DHCPHostname, true)
+			if fp.DHCPHostname != "" && rec.addName(fp.DHCPHostname, true) {
+				metadataChanged = true
 			}
 			if fp.DHCPVendorClass != "" {
-				rec.vendorClass = fp.DHCPVendorClass
+				if rec.vendorClass != fp.DHCPVendorClass {
+					rec.vendorClass = fp.DHCPVendorClass
+					metadataChanged = true
+				}
 				if ev, ok := classifyDHCPVendorClass(fp.DHCPVendorClass); ok {
 					if !rec.hasDHCP || rec.dhcpEv != ev {
 						rec.hasDHCP = true
@@ -534,13 +558,15 @@ func (f *fingerprintAnalyzer) observeLocked(pkt models.PacketData, srcLocal bool
 		}
 
 		// NBNS broadcast name (identity only, never an OS claim).
-		if fp.NBNSName != "" {
-			rec.addName(fp.NBNSName, false)
+		if fp.NBNSName != "" && rec.addName(fp.NBNSName, false) {
+			metadataChanged = true
 		}
 
 		// TLS JA4 (primary) and JA3 (secondary reference metadata).
 		if fp.JA4 != "" {
-			rec.addJA4(fp.JA4)
+			if rec.addJA4(fp.JA4) {
+				metadataChanged = true
+			}
 			if jm := classifyTLSJA4(fp.JA4); jm.matched {
 				if !rec.hasJA4 || rec.ja4Match != jm {
 					rec.hasJA4 = true
@@ -549,8 +575,8 @@ func (f *fingerprintAnalyzer) observeLocked(pkt models.PacketData, srcLocal bool
 				}
 			}
 		}
-		if fp.JA3 != "" {
-			rec.addJA3(fp.JA3)
+		if fp.JA3 != "" && rec.addJA3(fp.JA3) {
+			metadataChanged = true
 		}
 
 		// HTTP User-Agent.
@@ -577,6 +603,7 @@ func (f *fingerprintAnalyzer) observeLocked(pkt models.PacketData, srcLocal bool
 	}
 
 	if profileChanged || len(rec.evidence) == 0 {
+		metadataChanged = true
 		oldBase := rec.baseFamily
 		rec.recomputeProfile()
 		if rec.baseFamily != oldBase {
@@ -619,7 +646,11 @@ func (f *fingerprintAnalyzer) observeLocked(pkt models.PacketData, srcLocal bool
 			cooldown: time.Duration(devCfg.ConflictCooldownSecs) * time.Second,
 		})
 	}
-	f.dirty[key] = struct{}{}
+	if metadataChanged {
+		f.dirtyProfile[key] = struct{}{}
+	} else {
+		f.dirtyCounters[key] = struct{}{}
+	}
 	return alerts
 }
 
@@ -663,47 +694,57 @@ func (f *fingerprintAnalyzer) recordIPBindingLocked(ip, mac string) string {
 	return ""
 }
 
-func (r *deviceRecord) addIP(ip string) {
+func (r *deviceRecord) addIP(ip string) bool {
 	if slices.Contains(r.ips, ip) {
-		return
+		return false
 	}
 	if len(r.ips) < maxDeviceIPs {
 		r.ips = append(r.ips, ip)
+		return true
 	}
+	return false
 }
 
-func (r *deviceRecord) addName(name string, preferPrimary bool) {
+func (r *deviceRecord) addName(name string, preferPrimary bool) bool {
 	name = strings.TrimSpace(name)
 	if name == "" {
-		return
+		return false
 	}
-	if preferPrimary || r.hostname == "" {
+	changed := false
+	if (preferPrimary || r.hostname == "") && r.hostname != name {
 		r.hostname = name
+		changed = true
 	}
 	if slices.Contains(r.names, name) {
-		return
+		return changed
 	}
 	if len(r.names) < maxDeviceNames {
 		r.names = append(r.names, name)
+		return true
 	}
+	return changed
 }
 
-func (r *deviceRecord) addJA4(ja4 string) {
+func (r *deviceRecord) addJA4(ja4 string) bool {
 	if slices.Contains(r.ja4s, ja4) {
-		return
+		return false
 	}
 	if len(r.ja4s) < maxDeviceJA4 {
 		r.ja4s = append(r.ja4s, ja4)
+		return true
 	}
+	return false
 }
 
-func (r *deviceRecord) addJA3(ja3 string) {
+func (r *deviceRecord) addJA3(ja3 string) bool {
 	if slices.Contains(r.ja3s, ja3) {
-		return
+		return false
 	}
 	if len(r.ja3s) < maxDeviceJA3 {
 		r.ja3s = append(r.ja3s, ja3)
+		return true
 	}
+	return false
 }
 
 func (r *deviceRecord) recomputeProfile() {
@@ -953,9 +994,16 @@ func (s *TrafficStats) LatestMACForIP(ip string) (string, bool) {
 	return "", false
 }
 
-// DrainDirtyDevices returns devices created or updated since the previous drain
-// along with current session fingerprint metadata, clearing the dirty set.
+// DrainDirtyDevices returns all devices created or updated since the previous
+// drain along with current session fingerprint metadata, clearing both dirty sets.
 func (s *TrafficStats) DrainDirtyDevices() ([]Device, FingerprintMeta) {
+	return s.drainDirtyDevices(time.Now(), true)
+}
+
+// drainDirtyDevices always flushes profile/identity changes immediately, while
+// throttling pure byte/packet counter updates to counterFlushInterval on
+// periodic checkpoints (and always flushing everything on final shutdown).
+func (s *TrafficStats) drainDirtyDevices(now time.Time, final bool) ([]Device, FingerprintMeta) {
 	f := s.fp
 	if f == nil {
 		return nil, FingerprintMeta{}
@@ -968,16 +1016,31 @@ func (s *TrafficStats) DrainDirtyDevices() ([]Device, FingerprintMeta) {
 		Skipped: f.skipped + f.dropped.Load(),
 		IPOnly:  f.ipOnly,
 	}
-	if len(f.dirty) == 0 {
+	flushCounters := final || now.Sub(f.lastCounterFlush) >= counterFlushInterval
+	if len(f.dirtyProfile) == 0 && (!flushCounters || len(f.dirtyCounters) == 0) {
 		return nil, meta
 	}
-	out := make([]Device, 0, len(f.dirty))
-	for key := range f.dirty {
+	capHint := len(f.dirtyProfile)
+	if flushCounters {
+		capHint += len(f.dirtyCounters)
+	}
+	out := make([]Device, 0, capHint)
+	for key := range f.dirtyProfile {
 		if rec, ok := f.devices[key]; ok {
 			out = append(out, rec.snapshot())
 		}
+		delete(f.dirtyCounters, key)
 	}
-	clear(f.dirty)
+	clear(f.dirtyProfile)
+	if flushCounters {
+		for key := range f.dirtyCounters {
+			if rec, ok := f.devices[key]; ok {
+				out = append(out, rec.snapshot())
+			}
+		}
+		clear(f.dirtyCounters)
+		f.lastCounterFlush = now
+	}
 	return out, meta
 }
 

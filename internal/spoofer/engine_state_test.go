@@ -2,6 +2,7 @@ package spoofer
 
 import (
 	"net"
+	"net/netip"
 	"testing"
 )
 
@@ -45,11 +46,12 @@ func TestHealGatewayNoHandle(t *testing.T) {
 func TestEngineUpdateTargetMACResetsIPv6(t *testing.T) {
 	first, _ := net.ParseMAC("aa:bb:cc:dd:ee:01")
 	second, _ := net.ParseMAC("aa:bb:cc:dd:ee:02")
+	addr := netip.MustParseAddr("2001:db8::abcd")
 	e := &Engine{
 		GatewayIPv6:     net.ParseIP("fe80::1"),
 		targetLinkLocal: net.ParseIP("fe80::abcd"),
-		targetIP6:       map[string]struct{}{"2001:db8::abcd": {}},
-		targetIP6Order:  []string{"2001:db8::abcd"},
+		targetIP6:       map[netip.Addr]struct{}{addr: {}},
+		targetIP6Order:  []netip.Addr{addr},
 		stopChan:        make(chan struct{}),
 	}
 	e.UpdateTargetMAC(first)

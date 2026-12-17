@@ -175,7 +175,7 @@ func (s *TrafficStats) Drain(end time.Time, final bool) Batch {
 	}
 	ad.mu.Unlock()
 	if s.fp != nil {
-		devs, meta := s.DrainDirtyDevices()
+		devs, meta := s.drainDirtyDevices(end, final)
 		b.Devices = devs
 		b.DevicesMeta = &meta
 	}

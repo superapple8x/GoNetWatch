@@ -148,6 +148,8 @@ func GenerateSessionReportWithMeta(stats *analysis.TrafficStats, meta SessionMet
 	return Save(snap, format, "reports", "")
 }
 
+var parsedReportTemplate = template.Must(template.New("report").Parse(reportTemplate))
+
 func renderHTML(w io.Writer, s storage.Snapshot) error {
 	meta := SessionMeta{Interface: s.Interface, MitmTarget: s.Target, StartTime: s.Start, EndTime: s.End}
 	duration := s.End.Sub(s.Start).Seconds()
@@ -164,11 +166,7 @@ func renderHTML(w io.Writer, s storage.Snapshot) error {
 		data.DNSTrends = dnsTrends(s, data.DNS)
 	}
 	data.Devices = summarizeDevices(s)
-	tmpl, err := template.New("report").Parse(reportTemplate)
-	if err != nil {
-		return fmt.Errorf("failed to parse report template: %v", err)
-	}
-	return tmpl.Execute(w, data)
+	return parsedReportTemplate.Execute(w, data)
 }
 
 func buildReportData(meta SessionMeta, start, end, now time.Time, fileStamp string, durationSecs float64, totalBytes, totalPackets int64, domains []analysis.DomainEntry, alerts []analysis.Alert, talkers []analysis.IPStat, protocols []analysis.ProtocolStat, ports []analysis.PortStat) reportData {
