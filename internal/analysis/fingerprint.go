@@ -232,13 +232,6 @@ func (f *fingerprintAnalyzer) recordLoss() {
 	f.dropped.Add(1)
 }
 
-func (s *TrafficStats) analyzeFingerprint(pkt models.PacketData, srcLocal bool) {
-	if s.fp == nil {
-		return
-	}
-	s.fp.observe(pkt, srcLocal, s)
-}
-
 func (s *TrafficStats) analyzeFingerprintBatch(items []analysisItem) {
 	if s.fp == nil || len(items) == 0 {
 		return

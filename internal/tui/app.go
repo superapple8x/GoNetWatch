@@ -30,7 +30,7 @@ type launcher struct {
 	width, height, tab      int
 	path, override          string
 	setupOnly, launch, help bool
-	live                    setupModel
+	live                    liveConfig
 	prefs                   Settings
 	category                int
 	fields                  [5]int
@@ -52,8 +52,7 @@ func newLauncher(devices []device, s Settings) *launcher {
 	if len(devices) == 0 {
 		devices = []device{{detail: "No capture interfaces available"}}
 	}
-	live := newSetup(devices, s)
-	live.tabbed = true
+	live := newLiveConfig(devices, s)
 	a := &launcher{
 		live:  live,
 		prefs: live.settings,
@@ -210,7 +209,6 @@ func (a *launcher) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch m := msg.(type) {
 	case tea.WindowSizeMsg:
 		a.width, a.height = m.Width, m.Height
-		a.live.width, a.live.height = m.Width, m.Height
 		if a.mitm.picker {
 			a.mitm.clampPicker(m.Height)
 		}
@@ -312,9 +310,7 @@ func (a *launcher) savePreferences(fromLive bool) tea.Cmd {
 		a.prefs.RefreshMS, a.prefs.Report, a.prefs.Storage.Enabled = s.RefreshMS, s.Report, s.Storage.Enabled
 	} else {
 		old := a.live.settings
-		a.live = newSetup(a.live.devices, s)
-		a.live.tabbed = true
-		a.live.width, a.live.height = a.width, a.height
+		a.live = newLiveConfig(a.live.devices, s)
 		if old.Interface != s.Interface {
 			a.rec.iface = a.live.index
 		}

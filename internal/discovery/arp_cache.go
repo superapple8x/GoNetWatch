@@ -8,6 +8,8 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+
+	"gonetwatch/internal/arpcap"
 )
 
 // arpCachePath is a variable so tests can supply a fixture instead of reading /proc.
@@ -54,26 +56,10 @@ func parseARPCache(r io.Reader, iface string) []Host {
 			continue
 		}
 		mac, err := net.ParseMAC(f[3])
-		if err != nil || !isValidUnicastMAC(mac) {
+		if err != nil || !arpcap.IsValidUnicastMAC(mac) {
 			continue
 		}
 		hosts = append(hosts, Host{IP: ip, MAC: mac})
 	}
 	return hosts
-}
-
-func isValidUnicastMAC(mac []byte) bool {
-	if len(mac) != 6 {
-		return false
-	}
-	// Reject multicast/broadcast (LSB of first octet = 1).
-	if mac[0]&1 != 0 {
-		return false
-	}
-	for _, b := range mac {
-		if b != 0 {
-			return true
-		}
-	}
-	return false
 }

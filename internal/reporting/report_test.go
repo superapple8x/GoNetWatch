@@ -3,11 +3,38 @@ package reporting
 import (
 	"gonetwatch/internal/analysis"
 	"gonetwatch/internal/models"
+	"gonetwatch/internal/storage"
 	"os"
 	"strings"
 	"testing"
 	"time"
 )
+
+func generateTestReport(stats *analysis.TrafficStats, meta SessionMeta, format string) (string, error) {
+	now := time.Now()
+	end := meta.EndTime
+	if end.IsZero() {
+		end = now
+	}
+	start := meta.StartTime
+	if start.IsZero() {
+		start = stats.GetStartTime()
+	}
+	if start.IsZero() {
+		start = end
+	}
+	if end.Before(start) {
+		end, start = start, end
+	}
+	m := storage.Summary{Interface: meta.Interface, Target: meta.MitmTarget, Start: start, End: end, Status: "complete", Bytes: stats.GetTotalDataTransferred(), Packets: stats.GetTotalPackets(), Protocols: stats.GetProtocolStats()}
+	m.ParseErrors, m.AnalysisDrops = stats.LossCounts()
+	snap := storage.Snapshot{Summary: m, Domains: stats.GetAllDomains(), Talkers: stats.GetTopTalkers(10), Ports: stats.GetTopPorts(10), Alerts: stats.GetAllAlerts()}
+	if fp := stats.FingerprintSnapshot(end); fp.Devices != nil {
+		snap.Devices = fp.Devices
+		snap.DevicesMeta = &analysis.FingerprintMeta{Partial: fp.Partial, Skipped: fp.Skipped, IPOnly: fp.IPOnly}
+	}
+	return Save(snap, format, "reports", "")
+}
 
 func TestGenerateSessionReport(t *testing.T) {
 	// Setup mock stats
@@ -36,7 +63,7 @@ func TestGenerateSessionReport(t *testing.T) {
 	stats.Close()
 
 	// Generate report
-	filename, err := GenerateSessionReport(stats, "html")
+	filename, err := generateTestReport(stats, SessionMeta{}, "html")
 	if err != nil {
 		t.Fatalf("Failed to generate report: %v", err)
 	}
@@ -78,7 +105,7 @@ func TestReportReadableFormatting(t *testing.T) {
 	stats.Close()
 
 	meta := SessionMeta{Interface: "eth0", MitmTarget: "10.0.0.1", StartTime: time.Now().Add(-90 * time.Second), EndTime: time.Now()}
-	filename, err := GenerateSessionReportWithMeta(stats, meta, "html")
+	filename, err := generateTestReport(stats, meta, "html")
 	if err != nil {
 		t.Fatalf("GenerateSessionReportWithMeta: %v", err)
 	}
@@ -125,7 +152,7 @@ func TestReportEscapesHTML(t *testing.T) {
 	stats.ProcessPacket(models.PacketData{SrcIP: "10.0.0.9", DstIP: "1.1.1.1", Length: 100, Protocol: "TCP", DstPort: 443, Hostname: evil})
 	stats.Close()
 
-	filename, err := GenerateSessionReport(stats, "html")
+	filename, err := generateTestReport(stats, SessionMeta{}, "html")
 	if err != nil {
 		t.Fatalf("generate: %v", err)
 	}
@@ -143,7 +170,7 @@ func TestReportEscapesHTML(t *testing.T) {
 func TestReportEmptyState(t *testing.T) {
 	stats := analysis.NewTrafficStats()
 	stats.Close()
-	filename, err := GenerateSessionReport(stats, "html")
+	filename, err := generateTestReport(stats, SessionMeta{}, "html")
 	if err != nil {
 		t.Fatalf("generate: %v", err)
 	}
@@ -185,7 +212,7 @@ func TestReportAlertSeverityClassesMatchLabels(t *testing.T) {
 	stats.ReportTargetOffline("10.0.0.50", 20*time.Second)
 	stats.Close()
 
-	filename, err := GenerateSessionReport(stats, "html")
+	filename, err := generateTestReport(stats, SessionMeta{}, "html")
 	if err != nil {
 		t.Fatalf("generate: %v", err)
 	}

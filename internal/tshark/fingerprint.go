@@ -74,11 +74,7 @@ func fingerprintCaptureArgs(iface, filter string) []string {
 
 // CaptureWithFingerprints pairs the passive DNS + fingerprint field layout with its decoder.
 func CaptureWithFingerprints(ctx context.Context, iface, filter string, accept func(models.PacketData), rejected func()) error {
-	mode := layoutFingerprint
-	if iface == "any" {
-		mode = layoutFingerprintAny
-	}
-	return streamMode(ctx, exec.CommandContext(ctx, "tshark", fingerprintCaptureArgs(iface, filter)...), accept, rejected, mode)
+	return stream(ctx, exec.CommandContext(ctx, "tshark", fingerprintCaptureArgs(iface, filter)...), accept, rejected, iface == "any")
 }
 
 func parseFingerprintPacket(line []byte, ips, hosts, macs, fps *stringInterner, withSLL bool) (models.PacketData, error) {
@@ -116,7 +112,7 @@ func parseFingerprintPacket(line []byte, ips, hosts, macs, fps *stringInterner, 
 		columns[totalCols-1] = rest
 	}
 
-	p, err := decodeBaseFields(columns[:fpScalarStart], ips, hosts, macs, true)
+	p, err := decodeBaseFields(columns[:fpScalarStart], ips, hosts, macs)
 	if err != nil {
 		return p, err
 	}

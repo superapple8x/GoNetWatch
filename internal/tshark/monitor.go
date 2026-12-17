@@ -36,10 +36,6 @@ var tsharkPrefs = [...]string{
 }
 
 const (
-	// Cap captured bytes per frame to avoid copying 16-64 KiB GRO/TSO super-frames
-	// while keeping standard MTU payloads (DNS, HTTP Host, TLS ClientHello SNI) intact.
-	// frame.len still reports the original wire length.
-	captureSnapLen = "2048"
 	// Enlarge the kernel capture ring buffer (MiB) to absorb traffic bursts.
 	captureBufferMiB = "8"
 	// Periodically reset TShark's epan session state so long runs stay memory-bounded.
@@ -58,10 +54,6 @@ var (
 		1_000_000, 10_000_000, 100_000_000, 1_000_000_000,
 	}
 )
-
-func captureArgs(iface, filter string) []string {
-	return captureArgsWithSnapLen(iface, filter, captureSnapLen)
-}
 
 func captureArgsWithSnapLen(iface, filter, snapLen string) []string {
 	args := make([]string, 0, 14+len(tsharkPrefs)*2+len(fields)*2+2)
@@ -85,11 +77,6 @@ func captureArgsWithSnapLen(iface, filter, snapLen string) []string {
 		args = append(args, "-f", filter)
 	}
 	return args
-}
-
-// Capture runs until cancellation or failure. The callback receives only valid frames.
-func Capture(ctx context.Context, iface, filter string, accept func(models.PacketData), rejected func()) error {
-	return stream(ctx, exec.CommandContext(ctx, "tshark", captureArgs(iface, filter)...), accept, rejected)
 }
 
 // Keep diagnostics bounded even for long sessions with repeated warnings.
@@ -138,28 +125,7 @@ func (si *stringInterner) getLower(b []byte) string {
 	return si.get(b)
 }
 
-type captureLayout uint8
-
-const (
-	layoutLegacy captureLayout = iota
-	layoutDNS
-	layoutFingerprint    // 17 base + 8 DNS + 6 L3/L4 scalars + 8 rare = 39 fields
-	layoutFingerprintAny // 39 + sll.src.eth before rare tail = 40 fields
-)
-
-func stream(ctx context.Context, cmd *exec.Cmd, accept func(models.PacketData), rejected func()) error {
-	return streamMode(ctx, cmd, accept, rejected, layoutLegacy)
-}
-
-func streamLayout(ctx context.Context, cmd *exec.Cmd, accept func(models.PacketData), rejected func(), passive bool) error {
-	mode := layoutLegacy
-	if passive {
-		mode = layoutDNS
-	}
-	return streamMode(ctx, cmd, accept, rejected, mode)
-}
-
-func streamMode(ctx context.Context, cmd *exec.Cmd, accept func(models.PacketData), rejected func(), mode captureLayout) error {
+func stream(ctx context.Context, cmd *exec.Cmd, accept func(models.PacketData), rejected func(), withSLL bool) error {
 	var stderr diagnostics
 	cmd.Stderr = &stderr
 	out, err := cmd.StdoutPipe()
@@ -176,7 +142,7 @@ func streamMode(ctx context.Context, cmd *exec.Cmd, accept func(models.PacketDat
 		if ctx.Err() != nil {
 			break
 		}
-		pkt, err := parseMode(scanner.Bytes(), &ips, &hosts, &macs, &fps, mode)
+		pkt, err := parseFingerprintPacket(scanner.Bytes(), &ips, &hosts, &macs, &fps, withSLL)
 		if err != nil {
 			rejected()
 			continue
@@ -200,52 +166,7 @@ func streamMode(ctx context.Context, cmd *exec.Cmd, accept func(models.PacketDat
 	}
 }
 
-func parseMode(line []byte, ips, hosts, macs, fps *stringInterner, mode captureLayout) (models.PacketData, error) {
-	switch mode {
-	case layoutLegacy:
-		return parseLayout(line, ips, hosts, macs, false)
-	case layoutDNS:
-		return parseLayout(line, ips, hosts, macs, true)
-	case layoutFingerprint:
-		return parseFingerprintPacket(line, ips, hosts, macs, fps, false)
-	case layoutFingerprintAny:
-		return parseFingerprintPacket(line, ips, hosts, macs, fps, true)
-	default:
-		return models.PacketData{}, fmt.Errorf("unknown capture layout: %d", mode)
-	}
-}
-
-func parsePacket(line string) (models.PacketData, error) {
-	return parsePacketBytes([]byte(line), nil, nil, nil)
-}
-
-func parsePacketBytes(line []byte, ips, hosts, macs *stringInterner) (models.PacketData, error) {
-	return parseLayout(line, ips, hosts, macs, false)
-}
-
-func parseLayout(line []byte, ips, hosts, macs *stringInterner, passive bool) (models.PacketData, error) {
-	var columns [len(fields) + len(dnsFields)][]byte
-	f := columns[:len(fields)]
-	if passive {
-		f = columns[:]
-	}
-	rest := line
-	for i := 0; i < len(f)-1; i++ {
-		idx := bytes.IndexByte(rest, '\t')
-		if idx < 0 {
-			return models.PacketData{}, fmt.Errorf("unexpected field count: %d", i+1)
-		}
-		f[i] = rest[:idx]
-		rest = rest[idx+1:]
-	}
-	if bytes.IndexByte(rest, '\t') >= 0 {
-		return models.PacketData{}, fmt.Errorf("unexpected field count: >%d", len(f))
-	}
-	f[len(f)-1] = rest
-	return decodeBaseFields(f, ips, hosts, macs, passive)
-}
-
-func decodeBaseFields(f [][]byte, ips, hosts, macs *stringInterner, withDNS bool) (models.PacketData, error) {
+func decodeBaseFields(f [][]byte, ips, hosts, macs *stringInterner) (models.PacketData, error) {
 	var p models.PacketData
 
 	// Avoid float64 rounding of fractional epoch seconds.
@@ -316,12 +237,10 @@ func decodeBaseFields(f [][]byte, ips, hosts, macs *stringInterner, withDNS bool
 	if p.Hostname == "" {
 		p.Hostname = http
 	}
-	if withDNS {
-		p.SNI, p.HTTPHost = sni, http
-		if (p.SrcPort == 53 || p.DstPort == 53) && (question != "" || len(f[len(fields)]) > 0) {
-			p.DNS = decodeDNS(question, f[len(fields):len(fields)+len(dnsFields)])
-			p.DNSInvalid = p.DNS == nil
-		}
+	p.SNI, p.HTTPHost = sni, http
+	if (p.SrcPort == 53 || p.DstPort == 53) && (question != "" || len(f[len(fields)]) > 0) {
+		p.DNS = decodeDNS(question, f[len(fields):len(fields)+len(dnsFields)])
+		p.DNSInvalid = p.DNS == nil
 	}
 	p.IsBroadcast = isBroadcastMAC(f[11])
 	return p, nil

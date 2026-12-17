@@ -149,19 +149,6 @@ func (f *ForwardingState) Restore() {
 	f.settings = nil
 }
 
-// EnableIPForwarding is the legacy IPv4-only helper.
-func EnableIPForwarding() error {
-	return writeSysctl(procSysPath(ipv4ForwardRel), "1")
-}
-
-// DisableIPForwarding is the legacy IPv4-only helper.
-func DisableIPForwarding() error {
-	if runtime.GOOS != "linux" {
-		return nil // No-op for non-Linux to avoid errors on cleanup.
-	}
-	return writeSysctl(procSysPath(ipv4ForwardRel), "0")
-}
-
 // installIP6tablesRedirectDrop blocks locally generated ICMPv6 Redirect (137)
 // frames on iface. Linux has no sysctl to disable them, and forwarding a packet
 // back out the receiving interface makes the kernel tell the target that the

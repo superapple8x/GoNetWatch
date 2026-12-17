@@ -22,8 +22,8 @@ func TestPassiveLayout(t *testing.T) {
 		{"multi", sample + strings.Replace(questionFields, "\t1\t1", "\t2\t1", 1), true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			buf := []byte(tc.line)
-			p, err := parseLayout(buf, nil, nil, nil, true)
+			buf := []byte(tc.line + emptyFPTail)
+			p, err := parseFingerprintPacket(buf, nil, nil, nil, nil, false)
 			clear(buf)
 			if err != nil || p.DNSInvalid != tc.invalid || (p.DNS == nil) != tc.invalid || p.Length == 0 {
 				t.Fatalf("%+v %v", p, err)
@@ -40,15 +40,12 @@ func TestPassiveLayout(t *testing.T) {
 			}
 		})
 	}
-	if _, err := parsePacket(sample + questionFields); err == nil {
-		t.Fatal("extended row accepted as legacy")
-	}
-	if _, err := parseLayout([]byte(sample), nil, nil, nil, true); err == nil {
+	if _, err := parseFingerprintPacket([]byte(sample), nil, nil, nil, nil, false); err == nil {
 		t.Fatal("short passive row")
 	}
 	line := strings.Replace(sample, "example.org", "\tsite.example", 1)
 	line = strings.Replace(line, "site.example\t\t", "site.example\t", 1)
-	p, err := parseLayout([]byte(line+strings.Repeat("\t", len(dnsFields))), nil, nil, nil, true)
+	p, err := parseFingerprintPacket([]byte(line+emptyDNSAndTail), nil, nil, nil, nil, false)
 	if err != nil || p.SNI != "site.example" || p.DNS != nil || p.DNSInvalid {
 		t.Fatal(p, err)
 	}
@@ -72,7 +69,7 @@ func TestOfflineDNSFields(t *testing.T) {
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatal(string(out), err)
 		}
-		args := dnsCaptureArgs("unused", "")
+		args := fingerprintCaptureArgs("unused", "")
 		for i, arg := range args {
 			if arg == "-T" {
 				args = append([]string{"-n", "-r", file}, args[i:]...)
@@ -83,7 +80,7 @@ func TestOfflineDNSFields(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		p, err := parseLayout(bytes.TrimRight(out, "\r\n"), nil, nil, nil, true)
+		p, err := parseFingerprintPacket(bytes.TrimRight(out, "\r\n"), nil, nil, nil, nil, false)
 		if err != nil || p.DNS == nil || p.DNS.Response != reply || p.DNS.Name != "app.example" || reply && p.DNS.Code != 3 {
 			t.Fatalf("%q %+v %v", out, p.DNS, err)
 		}
@@ -91,7 +88,7 @@ func TestOfflineDNSFields(t *testing.T) {
 }
 
 func TestDNSCaptureArgsFilter(t *testing.T) {
-	args := dnsCaptureArgs("eth0", "not ether src aa:bb:cc:dd:ee:ff")
+	args := fingerprintCaptureArgs("eth0", "not ether src aa:bb:cc:dd:ee:ff")
 	if len(args) < 2 || args[len(args)-2] != "-f" || args[len(args)-1] != "not ether src aa:bb:cc:dd:ee:ff" {
 		t.Fatalf("expected trailing -f filter, got %v", args)
 	}
@@ -104,10 +101,10 @@ func TestDNSCaptureArgsFilter(t *testing.T) {
 }
 
 func BenchmarkPassiveDNS(b *testing.B) {
-	buf := []byte(sample + questionFields)
-	var ips, hosts, macs stringInterner
+	buf := []byte(sample + questionFields + emptyFPTail)
+	var ips, hosts, macs, fps stringInterner
 	for b.Loop() {
-		if _, err := parseLayout(buf, &ips, &hosts, &macs, true); err != nil {
+		if _, err := parseFingerprintPacket(buf, &ips, &hosts, &macs, &fps, false); err != nil {
 			b.Fatal(err)
 		}
 	}

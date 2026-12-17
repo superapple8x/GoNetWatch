@@ -115,39 +115,6 @@ type reportData struct {
 	HasAlerts                  bool
 }
 
-// GenerateSessionReport generates a report of the session's activity.
-// It derives session timing from stats and the current time.
-func GenerateSessionReport(stats *analysis.TrafficStats, format string) (string, error) {
-	return GenerateSessionReportWithMeta(stats, SessionMeta{}, format)
-}
-
-// GenerateSessionReportWithMeta generates the report with explicit session context.
-func GenerateSessionReportWithMeta(stats *analysis.TrafficStats, meta SessionMeta, format string) (string, error) {
-	now := time.Now()
-	end := meta.EndTime
-	if end.IsZero() {
-		end = now
-	}
-	start := meta.StartTime
-	if start.IsZero() {
-		start = stats.GetStartTime()
-	}
-	if start.IsZero() {
-		start = end
-	}
-	if end.Before(start) {
-		end, start = start, end
-	}
-	m := storage.Summary{Interface: meta.Interface, Target: meta.MitmTarget, Start: start, End: end, Status: "complete", Bytes: stats.GetTotalDataTransferred(), Packets: stats.GetTotalPackets(), Protocols: stats.GetProtocolStats()}
-	m.ParseErrors, m.AnalysisDrops = stats.LossCounts()
-	snap := storage.Snapshot{Summary: m, Domains: stats.GetAllDomains(), Talkers: stats.GetTopTalkers(10), Ports: stats.GetTopPorts(10), Alerts: stats.GetAllAlerts()}
-	if fp := stats.FingerprintSnapshot(end); fp.Devices != nil {
-		snap.Devices = fp.Devices
-		snap.DevicesMeta = &analysis.FingerprintMeta{Partial: fp.Partial, Skipped: fp.Skipped, IPOnly: fp.IPOnly}
-	}
-	return Save(snap, format, "reports", "")
-}
-
 var parsedReportTemplate = template.Must(template.New("report").Parse(reportTemplate))
 
 func renderHTML(w io.Writer, s storage.Snapshot) error {

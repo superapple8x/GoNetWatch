@@ -2,12 +2,13 @@ package spoofer
 
 import (
 	"bytes"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"time"
+
+	"gonetwatch/internal/arpcap"
 
 	"github.com/google/gopacket"
 	"github.com/google/gopacket/layers"
@@ -17,10 +18,8 @@ import (
 const (
 	resolverPollTimeout   = 50 * time.Millisecond
 	resolverRetryInterval = 400 * time.Millisecond
-	// ARP frames are 42-60 bytes (64 with 802.1Q VLAN); 128 B avoids 64 KiB kernel copies.
-	arpSnapLen        = 128
-	resolverBufSize   = 256 * 1024
-	staleReplySlack   = 5 * time.Millisecond
+	resolverBufSize       = 256 * 1024
+	staleReplySlack       = 5 * time.Millisecond
 )
 
 var (
@@ -38,39 +37,7 @@ type arpHandle interface {
 }
 
 func openARPResolverHandle(interfaceName string) (*pcap.Handle, error) {
-	inactive, err := pcap.NewInactiveHandle(interfaceName)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create pcap handle: %w", err)
-	}
-	defer inactive.CleanUp()
-
-	if err := inactive.SetSnapLen(arpSnapLen); err != nil {
-		return nil, fmt.Errorf("failed to set snaplen: %w", err)
-	}
-	if err := inactive.SetPromisc(true); err != nil {
-		return nil, fmt.Errorf("failed to set promiscuous mode: %w", err)
-	}
-	if err := inactive.SetTimeout(resolverPollTimeout); err != nil {
-		return nil, fmt.Errorf("failed to set read timeout: %w", err)
-	}
-	if err := inactive.SetBufferSize(resolverBufSize); err != nil {
-		return nil, fmt.Errorf("failed to set buffer size: %w", err)
-	}
-	// Immediate mode ensures Linux libpcap (TPACKET_V3) delivers ARP replies
-	// as soon as they arrive instead of buffering them in kernel ring blocks.
-	if err := inactive.SetImmediateMode(true); err != nil {
-		return nil, fmt.Errorf("failed to enable immediate mode: %w", err)
-	}
-
-	handle, err := inactive.Activate()
-	if err != nil {
-		return nil, fmt.Errorf("failed to open handle: %w", err)
-	}
-	if err := handle.SetBPFFilter("arp"); err != nil {
-		handle.Close()
-		return nil, fmt.Errorf("failed to set BPF filter: %w", err)
-	}
-	return handle, nil
+	return arpcap.OpenHandle(interfaceName, true, resolverBufSize, resolverPollTimeout)
 }
 
 func interfaceIPv4Identity(interfaceName string) (net.HardwareAddr, net.IP, error) {
@@ -249,47 +216,13 @@ func resolveMACWithHandle(
 // (supporting an optional 802.1Q VLAN tag) to avoid per-packet gopacket
 // allocations; non-Ethernet link types fall back to gopacket.
 func extractARPReplyMAC(data []byte, linkType layers.LinkType, targetIP4 net.IP) net.HardwareAddr {
-	if linkType == layers.LinkTypeEthernet {
-		off := 14
-		if len(data) < 42 {
-			return nil
-		}
-		ethType := binary.BigEndian.Uint16(data[12:14])
-		if ethType == 0x8100 { // 802.1Q VLAN
-			if len(data) < 46 {
-				return nil
-			}
-			ethType = binary.BigEndian.Uint16(data[16:18])
-			off = 18
-		}
-		if ethType != 0x0806 {
-			return nil
-		}
-		arp := data[off:]
-		if binary.BigEndian.Uint16(arp[0:2]) != 1 || // Ethernet
-			binary.BigEndian.Uint16(arp[2:4]) != 0x0800 || // IPv4
-			arp[4] != 6 || arp[5] != 4 ||
-			binary.BigEndian.Uint16(arp[6:8]) != 2 { // ARPReply
-			return nil
-		}
-		if !bytes.Equal(arp[14:18], targetIP4) {
-			return nil
-		}
-		mac := make(net.HardwareAddr, 6)
-		copy(mac, arp[8:14])
-		return mac
+	op, spa, sha, ok := arpcap.ParseFrame(data, linkType)
+	if !ok || op != arpcap.OpReply || !bytes.Equal(spa, targetIP4) {
+		return nil
 	}
-
-	packet := gopacket.NewPacket(data, linkType, gopacket.NoCopy)
-	if arpLayer := packet.Layer(layers.LayerTypeARP); arpLayer != nil {
-		arpPacket := arpLayer.(*layers.ARP)
-		if arpPacket.Operation == layers.ARPReply &&
-			len(arpPacket.SourceHwAddress) == 6 &&
-			bytes.Equal(arpPacket.SourceProtAddress, targetIP4) {
-			return net.HardwareAddr(append([]byte(nil), arpPacket.SourceHwAddress...))
-		}
-	}
-	return nil
+	mac := make(net.HardwareAddr, 6)
+	copy(mac, sha)
+	return mac
 }
 
 func serializeARPRequest(srcMAC net.HardwareAddr, srcIP, targetIP net.IP) ([]byte, error) {

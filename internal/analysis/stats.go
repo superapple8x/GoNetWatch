@@ -468,20 +468,6 @@ func (s *TrafficStats) metricsAtOpts(now time.Time, includeHistory, includeIPs b
 	return metrics
 }
 
-// GetRates (Deprecated) returns global rates. kept for backward compatibility if needed,
-// but GetMetrics is preferred.
-func (s *TrafficStats) GetRates() (float64, float64) {
-	m := s.GetMetrics()
-	return m.GlobalBps, m.GlobalPps
-}
-
-// GetBandwidth returns the current bandwidth in bits per second.
-// Deprecated: Use GetMetrics instead.
-func (s *TrafficStats) GetBandwidth() float64 {
-	m := s.GetMetrics()
-	return m.GlobalBps
-}
-
 func ipBetter(a, b IPStat) bool {
 	if a.Bytes == b.Bytes {
 		return a.IP < b.IP

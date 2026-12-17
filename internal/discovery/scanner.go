@@ -12,6 +12,8 @@ import (
 	"sync"
 	"time"
 
+	"gonetwatch/internal/arpcap"
+
 	"github.com/google/gopacket"
 	"github.com/google/gopacket/layers"
 	"github.com/google/gopacket/pcap"
@@ -27,9 +29,7 @@ const (
 	defaultRetryWait = 500 * time.Millisecond
 	maxRetryWait     = 1500 * time.Millisecond
 	pcapPollTimeout  = 50 * time.Millisecond
-	// ARP frames are 42-60 bytes (64 with 802.1Q VLAN); 128 B avoids 64 KiB kernel copies.
-	arpSnapLen    = 128
-	arpBufferSize = 512 * 1024
+	arpBufferSize    = 512 * 1024
 )
 
 // ScanConfig controls the scanning behavior.
@@ -105,40 +105,7 @@ type arpTransport interface {
 }
 
 func openARPHandle(interfaceName string, promisc bool) (*pcap.Handle, error) {
-	inactive, err := pcap.NewInactiveHandle(interfaceName)
-	if err != nil {
-		return nil, fmt.Errorf("could not create pcap handle: %w", err)
-	}
-	defer inactive.CleanUp()
-
-	if err := inactive.SetSnapLen(arpSnapLen); err != nil {
-		return nil, fmt.Errorf("could not set snaplen: %w", err)
-	}
-	if err := inactive.SetPromisc(promisc); err != nil {
-		return nil, fmt.Errorf("could not set promiscuous mode: %w", err)
-	}
-	if err := inactive.SetTimeout(pcapPollTimeout); err != nil {
-		return nil, fmt.Errorf("could not set read timeout: %w", err)
-	}
-	if err := inactive.SetBufferSize(arpBufferSize); err != nil {
-		return nil, fmt.Errorf("could not set buffer size: %w", err)
-	}
-	// Immediate mode ensures Linux libpcap (TPACKET_V3) delivers ARP replies
-	// as soon as they arrive instead of buffering them until the block fills
-	// or a long timeout expires.
-	if err := inactive.SetImmediateMode(true); err != nil {
-		return nil, fmt.Errorf("could not enable immediate mode: %w", err)
-	}
-
-	handle, err := inactive.Activate()
-	if err != nil {
-		return nil, fmt.Errorf("could not open handle: %w", err)
-	}
-	if err := handle.SetBPFFilter("arp"); err != nil {
-		handle.Close()
-		return nil, fmt.Errorf("could not set BPF filter: %w", err)
-	}
-	return handle, nil
+	return arpcap.OpenHandle(interfaceName, promisc, arpBufferSize, pcapPollTimeout)
 }
 
 // Scan performs an ARP scan on the specified interface to discover hosts.
@@ -551,53 +518,14 @@ func initARPRequestTemplate(frame *[60]byte, srcMAC net.HardwareAddr, srcIP4 net
 // the common Ethernet path (including 802.1Q). RFC 5227 ARP probes (0.0.0.0)
 // and invalid/multicast sender MACs are ignored.
 func parseARPHost(data []byte, linkType layers.LinkType) (srcIP, srcMAC []byte, ok bool) {
-	if linkType == layers.LinkTypeEthernet {
-		off := 14
-		if len(data) < 42 {
-			return nil, nil, false
-		}
-		ethType := binary.BigEndian.Uint16(data[12:14])
-		if ethType == 0x8100 { // 802.1Q VLAN
-			if len(data) < 46 {
-				return nil, nil, false
-			}
-			ethType = binary.BigEndian.Uint16(data[16:18])
-			off = 18
-		}
-		if ethType != 0x0806 {
-			return nil, nil, false
-		}
-		arp := data[off:]
-		op := binary.BigEndian.Uint16(arp[6:8])
-		if binary.BigEndian.Uint16(arp[0:2]) != 1 ||
-			binary.BigEndian.Uint16(arp[2:4]) != 0x0800 ||
-			arp[4] != 6 || arp[5] != 4 ||
-			(op != 1 && op != 2) {
-			return nil, nil, false
-		}
-		spa := arp[14:18]
-		sha := arp[8:14]
-		if (spa[0]|spa[1]|spa[2]|spa[3]) == 0 || !isValidUnicastMAC(sha) {
-			return nil, nil, false
-		}
-		return spa, sha, true
-	}
-
-	packet := gopacket.NewPacket(data, linkType, gopacket.NoCopy)
-	arpLayer := packet.Layer(layers.LayerTypeARP)
-	if arpLayer == nil {
+	op, spa, sha, ok := arpcap.ParseFrame(data, linkType)
+	if !ok || (op != arpcap.OpRequest && op != arpcap.OpReply) {
 		return nil, nil, false
 	}
-	arp := arpLayer.(*layers.ARP)
-	if (arp.Operation != layers.ARPRequest && arp.Operation != layers.ARPReply) ||
-		len(arp.SourceProtAddress) != 4 || len(arp.SourceHwAddress) != 6 {
+	if (spa[0]|spa[1]|spa[2]|spa[3]) == 0 || !arpcap.IsValidUnicastMAC(sha) {
 		return nil, nil, false
 	}
-	spa := arp.SourceProtAddress
-	if (spa[0]|spa[1]|spa[2]|spa[3]) == 0 || !isValidUnicastMAC(arp.SourceHwAddress) {
-		return nil, nil, false
-	}
-	return spa, arp.SourceHwAddress, true
+	return spa, sha, true
 }
 
 func filterKnownHosts(hosts []Host, localIPU32 uint32, localNet *net.IPNet) []Host {
@@ -608,7 +536,7 @@ func filterKnownHosts(hosts []Host, localIPU32 uint32, localNet *net.IPNet) []Ho
 	out := make([]Host, 0, len(hosts))
 	for _, h := range hosts {
 		ip4 := h.IP.To4()
-		if ip4 == nil || !isValidUnicastMAC(h.MAC) || !localNet.Contains(ip4) {
+		if ip4 == nil || !arpcap.IsValidUnicastMAC(h.MAC) || !localNet.Contains(ip4) {
 			continue
 		}
 		key := binary.BigEndian.Uint32(ip4)
