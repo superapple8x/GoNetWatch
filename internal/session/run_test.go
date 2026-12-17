@@ -182,7 +182,7 @@ exec /bin/sleep 30
 		Display: func(ctx context.Context, stats *analysis.TrafficStats) (bool, error) {
 			deadline := time.Now().Add(3 * time.Second)
 			for time.Now().Before(deadline) {
-				if stats.GetTotalPackets() >= 3 {
+				if stats.GetTotalPackets() >= 2 {
 					downTotal, upTotal = stats.DirectionTotals()
 					liveMetrics = stats.GetMetrics()
 					if liveMetrics.DownloadBps > 0 && liveMetrics.UploadBps > 0 {
@@ -199,6 +199,14 @@ exec /bin/sleep 30
 	}
 	if downTotal != 1000 || upTotal != 400 {
 		t.Fatalf("DirectionTotals = (%d, %d), want (1000, 400)", downTotal, upTotal)
+	}
+	if snap.Packets != 2 || snap.Bytes != 1400 {
+		t.Fatalf("snapshot totals = (pkts=%d, bytes=%d), want (2, 1400)", snap.Packets, snap.Bytes)
+	}
+	for _, tk := range snap.Talkers {
+		if tk.IP == "198.51.100.20" {
+			t.Fatalf("unrelated host leaked into MITM talkers: %+v", snap.Talkers)
+		}
 	}
 	if liveMetrics.DownloadBps <= 0 || liveMetrics.UploadBps <= 0 {
 		t.Fatalf("expected non-zero target DownloadBps and UploadBps, got %+v", liveMetrics)
@@ -239,7 +247,6 @@ exec /bin/sleep 30
 
 	var mu sync.Mutex
 	var observed []string
-	downlinkOnly := false
 	opts := config.Default()
 	opts.Storage.Enabled = false
 	var down, up int64
@@ -255,16 +262,18 @@ exec /bin/sleep 30
 		},
 		Export: true,
 		Display: func(ctx context.Context, stats *analysis.TrafficStats) (bool, error) {
+			// Verify the initial downlink-only unlearned IPv6 frame neither
+			// marks the target alive nor inflates target packet counts.
+			time.Sleep(150 * time.Millisecond)
+			if _, ok := stats.GetLastSeen(target); ok {
+				return false, fmt.Errorf("downlink-only IPv6 frame marked target alive")
+			}
+			if got := stats.GetTotalPackets(); got != 0 {
+				return false, fmt.Errorf("downlink-only unlearned IPv6 frame counted: pkts=%d", got)
+			}
 			deadline := time.Now().Add(3 * time.Second)
 			for time.Now().Before(deadline) {
-				total := stats.GetTotalPackets()
-				if total >= 1 && !downlinkOnly {
-					if _, ok := stats.GetLastSeen(target); ok {
-						return false, fmt.Errorf("downlink-only IPv6 frame marked target alive")
-					}
-					downlinkOnly = true
-				}
-				if total >= 4 {
+				if stats.GetTotalPackets() >= 3 {
 					down, up = stats.DirectionTotals()
 					if idle := stats.GetIdleDuration(target); idle > 5*time.Second {
 						return false, fmt.Errorf("IPv6 traffic did not refresh target liveness: idle=%v", idle)
@@ -286,6 +295,9 @@ exec /bin/sleep 30
 	}
 	if down != 1200 || up != 1000 {
 		t.Fatalf("DirectionTotals = (%d, %d), want (1200, 1000)", down, up)
+	}
+	if snap.Packets != 3 || snap.Bytes != 2200 {
+		t.Fatalf("snapshot totals = (pkts=%d, bytes=%d), want (3, 2200)", snap.Packets, snap.Bytes)
 	}
 	mu.Lock()
 	defer mu.Unlock()

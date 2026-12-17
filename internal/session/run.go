@@ -120,6 +120,7 @@ func Run(parent context.Context, m Monitor) (*storage.Snapshot, error) {
 	capture := tshark.CaptureWithFingerprints
 	stats.SetLocalIPs(localIPs(m.Target))
 	if m.Target != "" {
+		stats.ScopeTrafficToTarget(m.TargetMAC)
 		stats.ScopeDNSToLocalIPs()
 		stats.ScopeFingerprintsToTarget(m.TargetMAC)
 	}

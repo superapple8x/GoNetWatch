@@ -260,3 +260,87 @@ func TestRingBuffersWrapAndRecover(t *testing.T) {
 		t.Fatalf("recent ring wrap order wrong: len=%d firstID=%d lastID=%d", len(recent), recent[0].ID, recent[len(recent)-1].ID)
 	}
 }
+
+func TestScopeTrafficToTarget(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.Fixed = true
+	cfg.DoSThreshold = 3
+	s := NewWithConfig(cfg)
+	s.EnableHistory()
+	s.SetLocalIPs([]string{"192.168.100.18"})
+	s.ScopeTrafficToTarget("AA:BB:CC:DD:EE:01")
+	start := s.GetStartTime()
+
+	// Inbound IPv6 download addressed to the MITM host (not the target) — arrives
+	// from gateway MAC so it passes "not ether src <HostMAC>" and previously
+	// polluted talkers, totals, ports, protocols, and DoS alerts.
+	for i := range 10 {
+		s.ProcessPacket(models.PacketData{
+			Timestamp: start.Add(time.Duration(i) * time.Millisecond),
+			SrcIP:     "2a06:98c1:3108::6812:299e",
+			DstIP:     "2001:db8::95",
+			SrcMAC:    "11:22:33:44:55:66",
+			SrcPort:   443,
+			DstPort:   55000,
+			Protocol:  "TCP",
+			Length:    1500,
+		})
+	}
+
+	// Target IPv4 download + upload + target-MAC DHCP broadcast.
+	s.ProcessPacket(models.PacketData{
+		Timestamp: start.Add(20 * time.Millisecond),
+		SrcIP:     "142.251.154.120",
+		DstIP:     "192.168.100.18",
+		SrcMAC:    "11:22:33:44:55:66",
+		SrcPort:   443,
+		DstPort:   51234,
+		Protocol:  "TCP",
+		Length:    1000,
+	})
+	s.ProcessPacket(models.PacketData{
+		Timestamp: start.Add(25 * time.Millisecond),
+		SrcIP:     "192.168.100.18",
+		DstIP:     "142.251.154.120",
+		SrcMAC:    "aa:bb:cc:dd:ee:01",
+		SrcPort:   51234,
+		DstPort:   443,
+		Protocol:  "TCP",
+		Length:    400,
+	})
+	s.ProcessPacket(models.PacketData{
+		Timestamp: start.Add(30 * time.Millisecond),
+		SrcIP:     "0.0.0.0",
+		DstIP:     "255.255.255.255",
+		SrcMAC:    "aa:bb:cc:dd:ee:01",
+		SrcPort:   68,
+		DstPort:   67,
+		Protocol:  "UDP",
+		Length:    320,
+	})
+	s.Close()
+
+	if got := s.GetTotalPackets(); got != 3 {
+		t.Fatalf("TotalPackets = %d, want 3", got)
+	}
+	if got := s.GetTotalDataTransferred(); got != 1720 {
+		t.Fatalf("TotalBytes = %d, want 1720", got)
+	}
+	down, up := s.DirectionTotals()
+	if down != 1000 || up != 400 {
+		t.Fatalf("DirectionTotals = (%d, %d), want (1000, 400)", down, up)
+	}
+	for _, tk := range s.GetTopTalkers(10) {
+		if tk.IP == "2a06:98c1:3108::6812:299e" {
+			t.Fatalf("MITM host download leaked into TopTalkers: %+v", s.GetTopTalkers(10))
+		}
+	}
+	for _, p := range s.GetTopPorts(10) {
+		if p.Port == 55000 {
+			t.Fatalf("MITM host download port leaked into TopPorts: %+v", s.GetTopPorts(10))
+		}
+	}
+	if alerts := s.GetAllAlerts(); len(alerts) != 0 {
+		t.Fatalf("MITM host download triggered false alerts: %+v", alerts)
+	}
+}

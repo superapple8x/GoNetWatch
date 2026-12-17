@@ -3,6 +3,7 @@ package analysis
 import (
 	"gonetwatch/internal/models"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -52,6 +53,8 @@ type TrafficStats struct {
 	localIPs          map[string]bool
 	localIPOrder      []string // insertion order for bounded eviction
 	localTarget       string   // canonical liveness IP when localIPs describes one host
+	trafficTargetOnly bool     // restrict all traffic stats/alerts to MITM target
+	targetMAC         string   // lowercase target MAC for L2/non-IP target frames
 	dnsTargetOnly     bool     // restrict DNS/domain analytics to localIPs (MITM target)
 	parseErrors       atomic.Uint64
 	analysisDrops     atomic.Uint64
@@ -117,10 +120,36 @@ func NewWithConfig(cfg Config) *TrafficStats {
 	return s
 }
 
+// ScopeTrafficToTarget restricts all traffic counters, talkers, ports,
+// protocols, intervals, and alerts to packets involving the MITM target
+// (matching localIPs or targetMAC). Call before capture starts.
+func (s *TrafficStats) ScopeTrafficToTarget(targetMAC string) {
+	s.mu.Lock()
+	s.trafficTargetOnly = true
+	s.targetMAC = strings.ToLower(strings.TrimSpace(targetMAC))
+	s.mu.Unlock()
+}
+
+func (s *TrafficStats) isTargetPacketLocked(pkt models.PacketData, dir trafficDir, srcLocal bool) bool {
+	if dir != dirNone || srcLocal {
+		return true
+	}
+	if s.targetMAC != "" && pkt.SrcMAC == s.targetMAC {
+		return true
+	}
+	return false
+}
+
 // ProcessPacket updates stats with a new packet.
 // This is the "Fast Path" - keep it lightweight!
 func (s *TrafficStats) ProcessPacket(pkt models.PacketData) {
 	s.mu.Lock()
+
+	dir, srcLocal := s.directionLocked(pkt.SrcIP, pkt.DstIP)
+	if s.trafficTargetOnly && !s.isTargetPacketLocked(pkt, dir, srcLocal) {
+		s.mu.Unlock()
+		return
+	}
 
 	now := time.Now()
 	s.totalBytes.Add(int64(pkt.Length))
@@ -128,7 +157,6 @@ func (s *TrafficStats) ProcessPacket(pkt models.PacketData) {
 	if pkt.Timestamp.IsZero() {
 		pkt.Timestamp = now
 	}
-	dir, srcLocal := s.directionLocked(pkt.SrcIP, pkt.DstIP)
 	s.recordRate(pkt, dir)
 	if s.recorder != nil {
 		s.recordInterval(pkt, dir)
