@@ -1,17 +1,28 @@
 # GoNetWatch
 
-**Monitor Linux network traffic from the terminal, live or unattended.**
-GoNetWatch uses [TShark](https://www.wireshark.org/docs/man-pages/tshark.html)
-to capture traffic and SQLite to save one-second summaries. Reopen a session
-to inspect a bandwidth spike, check for recording gaps, or export the data.
+**An interactive Linux network monitoring TUI (Terminal User Interface) built with Go and [Bubble Tea](https://github.com/charmbracelet/bubbletea).**
+GoNetWatch captures live traffic with [TShark](https://www.wireshark.org/docs/man-pages/tshark.html),
+renders real-time Braille bandwidth graphs, passive device fingerprints, DNS health analytics,
+and anomaly alerts in the terminal, and saves one-second summaries to local SQLite for
+interactive session review or HTML/JSON/CSV export.
 
-[Install](#installation) · [Quick start](#quick-start) · [Controls](#controls) ·
-[History](#history) · [Reports](#reports) · [systemd](#running-under-systemd) ·
-[GPL-2.0-only](LICENSE)
+**Platform:** Linux · **Language:** Go · **UI:** Bubble Tea / Lip Gloss · **License:** [GPL-2.0-only](LICENSE)
 
-<p align="center">
-  <img src="docs/screenshots/overview.png" alt="GoNetWatch overview dashboard" width="900">
-</p>
+[Features](#features) · [Screenshots](#screenshots) · [Installation](#installation) ·
+[Quick start](#quick-start) · [Controls](#controls) · [History](#history) ·
+[Reports](#reports) · [systemd](#running-under-systemd)
+
+![GoNetWatch TUI overview dashboard screenshot](docs/screenshots/overview.png)
+
+## Features
+
+- **Keyboard-driven TUI** with a 5-tab launcher (*Live Monitor*, *Record*, *History*, *Export*, *Settings*) and 5 live dashboard views (*Overview*, *Devices / Traffic*, *Protocols*, *Domains*, *Alerts*), adaptable down to 48×15 terminals.
+- **Live Braille traffic graphs** tracking local download/upload throughput, total frames, and packet rates with selectable 10 s / 1 min / 5 min spans, 1 s smoothing, pause/freeze, and full-screen expansion.
+- **Passive on-link device fingerprinting** keying hosts by MAC address with OS family inference, confidence scores, DHCP/NBNS hostnames, JA4/JA3 signatures, and router/randomized-MAC badges.
+- **DNS analytics & domain visibility** combining DNS, TLS SNI, and HTTP hostnames with QPS, matched RTT, error-rate sparklines, response-code breakdowns, and cross-session comparison.
+- **Real-time anomaly & DNS health alerts** covering adaptive packet-rate spikes, broadcast storms, plaintext protocols, DNS latency/failure/timeout spikes, and device identity or stack changes.
+- **Local SQLite session history & review** storing one-second interval summaries, device inventories, and incidents with interactive zoom/pan review and offline HTML, JSON, and CSV exports.
+- **Optional MITM & headless modes** supporting dual-stack IPv4/IPv6 single-target inspection (with target liveness supervision) as well as unattended `--headless` and `systemd` recording.
 
 ## Choose a workflow
 
@@ -28,30 +39,26 @@ observed on-link device fingerprints (including DHCP/NBNS hostnames, MACs, and O
 and incident details for seven days by default; everything stays local on disk and raw frames
 and domain logs never enter the database. Use `--no-history` for a one-off live session without persistence.
 
-### Dashboard
+## Screenshots
 
-| Devices | Protocols |
+| Devices tab | Protocols tab |
 |:---:|:---:|
-| <img src="docs/screenshots/devices.png" alt="Devices tab" width="440"> | <img src="docs/screenshots/protocols.png" alt="Protocols tab" width="440"> |
+| ![GoNetWatch TUI Devices tab screenshot](docs/screenshots/devices.png) | ![GoNetWatch TUI Protocols tab screenshot](docs/screenshots/protocols.png) |
 
-<p align="center">
-  <img src="docs/screenshots/domains.png" alt="Domains tab" width="900">
-</p>
+![GoNetWatch TUI Domains tab screenshot](docs/screenshots/domains.png)
 
 ## Requirements
 
-- Go 1.25.4 or later
-- TShark 4.x in `PATH` for live capture. Reviewing and exporting saved
-  sessions requires only the compiled binary and access to the database.
-- Linux for the full feature set, including MITM/IP forwarding
-- For interactive use: a terminal of at least **48×15** with Unicode and Braille glyphs
-- Packet-capture privileges: run with `sudo`, or configure `dumpcap` for
-  unprivileged capture. MITM always requires root.
-- Build dependencies: CGO, a C compiler and `libpcap` development headers
-  (e.g. `build-essential libpcap-dev` on Debian). The Go SQLite driver
-  bundles SQLite; no database server or `sqlite3` CLI is needed.
+- **Platform:** Linux (required for packet capture privileges, gateway detection, and MITM/IP forwarding)
+- **Go:** 1.25.4 or later
+- **Runtime:** TShark 4.x in `PATH` for live capture (reviewing and exporting saved sessions requires only the compiled binary and database access)
+- **Terminal:** Interactive TUI requires at least **48×15** cells with Unicode and Braille glyph support
+- **Privileges:** Run with `sudo`, or configure `dumpcap` for unprivileged capture (MITM always requires root)
+- **Build dependencies:** CGO, a C compiler, and `libpcap` development headers (e.g. `build-essential libpcap-dev` on Debian/Ubuntu). The Go SQLite driver bundles SQLite; no database server or `sqlite3` CLI is needed.
 
 ## Installation
+
+### Build from source (Go)
 
 ```bash
 git clone --branch master https://github.com/superapple8x/GoNetWatch.git
