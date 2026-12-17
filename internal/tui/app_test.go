@@ -427,6 +427,7 @@ func (f *fakeMITMSession) Apply(m *session.Monitor) {
 	m.TargetMAC = "11:22:33:44:55:66"
 }
 func (f *fakeMITMSession) IsPaused() bool               { return f.paused }
+func (f *fakeMITMSession) IsMismatch() bool             { return false }
 func (f *fakeMITMSession) IPv6Status() (bool, int)      { return true, 2 }
 func (f *fakeMITMSession) TargetTimeout() time.Duration { return 10 * time.Second }
 func (f *fakeMITMSession) Close()                       { f.closed = true }

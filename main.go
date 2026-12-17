@@ -221,6 +221,7 @@ func run() error {
 				model.ApplySettings(settings)
 				if mitm != nil {
 					model.SetPauseChecker(mitm.IsPaused)
+					model.SetMismatchChecker(mitm.IsMismatch)
 					model.SetIPv6Status(mitm.IPv6Status)
 				}
 				p := tea.NewProgram(model, tea.WithAltScreen(), tea.WithContext(ctx), tea.WithoutSignalHandler())

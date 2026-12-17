@@ -2,6 +2,7 @@ package analysis
 
 import (
 	"encoding/binary"
+	"fmt"
 	"net/netip"
 	"slices"
 	"sort"
@@ -90,15 +91,17 @@ type deviceRecord struct {
 	isRouter      bool
 
 	// Per-source evidence (latest winning observation per source).
-	hasDHCP  bool
-	dhcpEv   osEvidence
-	hasStack bool
-	stackEv  osEvidence
-	stackKey uint64
-	hasUA    bool
-	uaEv     osEvidence
-	hasJA4   bool
-	ja4Match ja4Match
+	hasDHCP     bool
+	dhcpEv      osEvidence
+	hasStack    bool
+	stackEv     osEvidence
+	stackKey    uint64
+	hasEndpoint bool
+	endpointEv  osEvidence
+	hasUA       bool
+	uaEv        osEvidence
+	hasJA4      bool
+	ja4Match    ja4Match
 
 	// Computed profile fields.
 	osFamily   string
@@ -182,6 +185,15 @@ func (s *TrafficStats) analyzeFingerprint(pkt models.PacketData) {
 	s.fp.observe(pkt, s)
 }
 
+type pendingDevAlert struct {
+	kind     AnomalyType
+	source   string
+	key      string
+	severity string
+	msg      string
+	cooldown time.Duration
+}
+
 func (f *fingerprintAnalyzer) observe(pkt models.PacketData, s *TrafficStats) {
 	ts := pkt.Timestamp
 	if ts.IsZero() {
@@ -216,19 +228,41 @@ func (f *fingerprintAnalyzer) observe(pkt models.PacketData, s *TrafficStats) {
 	bindableIP := srcAddrOK && isBindableIP(srcAddr, f.localSubnets)
 	onLinkIP := bindableIP && isOnLinkAddr(srcAddr, f.localSubnets)
 
+	var devCfg DeviceAlertConfig
+	if s != nil && s.anomalyDetector != nil {
+		devCfg = s.anomalyDetector.config.Devices
+	}
+	var alerts [4]pendingDevAlert
+	nAlerts := 0
+	pushAlert := func(a pendingDevAlert) {
+		if nAlerts < len(alerts) {
+			alerts[nAlerts] = a
+			nAlerts++
+		}
+	}
+
 	f.mu.Lock()
-	defer f.mu.Unlock()
 
 	// Always record confirmed on-link IP-to-MAC sightings before MITM target scoping
 	// so the MITM supervisor guard can detect if another MAC claims the target IP.
 	if effMACValid && bindableIP && (onLinkIP || (f.targetOnly && s.isLocalIP(pkt.SrcIP))) {
-		f.recordIPBindingLocked(pkt.SrcIP, effMAC)
+		if prevMAC := f.recordIPBindingLocked(pkt.SrcIP, effMAC); prevMAC != "" && !f.targetOnly && !f.ipOnly && devCfg.Enabled {
+			pushAlert(pendingDevAlert{
+				kind:     AnomalyDeviceIdentityConflict,
+				source:   pkt.SrcIP,
+				key:      "ip:" + pkt.SrcIP,
+				severity: "warning",
+				msg:      fmt.Sprintf("IP %s moved from MAC %s to %s", pkt.SrcIP, prevMAC, effMAC),
+				cooldown: time.Duration(devCfg.ConflictCooldownSecs) * time.Second,
+			})
+		}
 	}
 
 	// MITM mode: source-only target scoping (ignore gateway downlink & LAN broadcasts).
 	if f.targetOnly {
 		if f.targetMAC != "" {
 			if !effMACValid || effMAC != f.targetMAC {
+				f.mu.Unlock()
 				return
 			}
 			// Packets sourced by the target MAC itself (including global IPv6) are on-target.
@@ -237,6 +271,7 @@ func (f *fingerprintAnalyzer) observe(pkt models.PacketData, s *TrafficStats) {
 			}
 		} else {
 			if pkt.SrcIP == "" || !s.isLocalIP(pkt.SrcIP) {
+				f.mu.Unlock()
 				return
 			}
 			if bindableIP {
@@ -253,15 +288,18 @@ func (f *fingerprintAnalyzer) observe(pkt models.PacketData, s *TrafficStats) {
 		// Only enter IP-only mode if no MAC-keyed devices exist (or already in IP-only mode).
 		if len(f.devices) == 0 || f.ipOnly {
 			if !onLinkIP {
+				f.mu.Unlock()
 				return
 			}
 			f.ipOnly = true
 			key = pkt.SrcIP
 		} else {
+			f.mu.Unlock()
 			return
 		}
 	} else {
 		// Invalid/multicast/zero MAC: ignore completely.
+		f.mu.Unlock()
 		return
 	}
 
@@ -269,10 +307,12 @@ func (f *fingerprintAnalyzer) observe(pkt models.PacketData, s *TrafficStats) {
 	// router/gateway and must NEVER bind the remote IP or pollute OS/stack/TLS/UA profiles.
 	if bindableIP && !onLinkIP {
 		if f.ipOnly {
+			f.mu.Unlock()
 			return
 		}
-		rec := f.getOrCreateDeviceLocked(key, effMAC, effMACRand, ts)
+		rec, created := f.getOrCreateDeviceLocked(key, effMAC, effMACRand, ts)
 		if rec == nil {
+			f.mu.Unlock()
 			return
 		}
 		rec.isRouter = true
@@ -280,11 +320,31 @@ func (f *fingerprintAnalyzer) observe(pkt models.PacketData, s *TrafficStats) {
 		rec.bytes += int64(pkt.Length)
 		rec.packets++
 		f.dirty[key] = struct{}{}
+		if created && !f.targetOnly && devCfg.Enabled && ts.Sub(f.start) >= time.Duration(devCfg.WarmupSeconds)*time.Second {
+			pushAlert(pendingDevAlert{
+				kind:     AnomalyDeviceNew,
+				source:   effMAC,
+				key:      effMAC,
+				severity: "info",
+				msg:      fmt.Sprintf("New router device observed: %s", effMAC),
+				cooldown: time.Duration(devCfg.NewCooldownSeconds) * time.Second,
+			})
+		}
+		f.mu.Unlock()
+		for i := range nAlerts {
+			a := alerts[i]
+			s.anomalyDetector.reportDeviceAlert(a.kind, a.source, a.key, a.severity, a.msg, ts, a.cooldown)
+		}
 		return
 	}
 
-	rec := f.getOrCreateDeviceLocked(key, effMAC, effMACRand, ts)
+	rec, created := f.getOrCreateDeviceLocked(key, effMAC, effMACRand, ts)
 	if rec == nil {
+		f.mu.Unlock()
+		for i := range nAlerts {
+			a := alerts[i]
+			s.anomalyDetector.reportDeviceAlert(a.kind, a.source, a.key, a.severity, a.msg, ts, a.cooldown)
+		}
 		return
 	}
 	rec.lastSeen = maxTime(rec.lastSeen, ts)
@@ -308,6 +368,7 @@ func (f *fingerprintAnalyzer) observe(pkt models.PacketData, s *TrafficStats) {
 	}
 
 	profileChanged := false
+	wasConflict := rec.conflict
 
 	// 1. TCP initial-SYN stack classification (SYN=1, ACK=0 ONLY).
 	if pkt.IsInitialSYN() && pkt.TTL > 0 {
@@ -317,6 +378,22 @@ func (f *fingerprintAnalyzer) observe(pkt models.PacketData, s *TrafficStats) {
 		}
 		m := classifyTCPStack(pkt.TTL, pkt.DF, pkt.TCPWindow, optSummary)
 		if m.sigHash != 0 {
+			if rec.stackKey != 0 && rec.stackKey != m.sigHash && !f.targetOnly && !f.ipOnly && devCfg.Enabled {
+				oldFamily := rec.stackEv.baseFamily
+				newFamily := m.family
+				detail := "TCP stack signature changed"
+				if oldFamily != "" && newFamily != "" && oldFamily != newFamily {
+					detail = fmt.Sprintf("TCP stack changed (%s -> %s)", oldFamily, newFamily)
+				}
+				pushAlert(pendingDevAlert{
+					kind:     AnomalyDeviceStackChanged,
+					source:   effMAC,
+					key:      effMAC,
+					severity: "warning",
+					msg:      fmt.Sprintf("Device %s: %s", effMAC, detail),
+					cooldown: time.Duration(devCfg.StackCooldownSeconds) * time.Second,
+				})
+			}
 			rec.stackKey = m.sigHash
 		}
 		if m.matched {
@@ -392,21 +469,64 @@ func (f *fingerprintAnalyzer) observe(pkt models.PacketData, s *TrafficStats) {
 		}
 	}
 
+	// 3. Client-initiated OS-exclusive SNI / DNS query / mDNS endpoint refinement.
+	if name := clientEndpointName(pkt); name != "" {
+		if ev, ok := classifyOSEndpoint(name); ok {
+			if !rec.hasEndpoint || rec.endpointEv != ev {
+				rec.hasEndpoint = true
+				rec.endpointEv = ev
+				profileChanged = true
+			}
+		}
+	}
+
 	if profileChanged || len(rec.evidence) == 0 {
 		rec.recomputeProfile()
 	}
+	if created && !f.targetOnly && !f.ipOnly && devCfg.Enabled && ts.Sub(f.start) >= time.Duration(devCfg.WarmupSeconds)*time.Second {
+		label := effMAC
+		if rec.hostname != "" {
+			label = rec.hostname + " (" + effMAC + ")"
+		} else if rec.ip != "" {
+			label = rec.ip + " (" + effMAC + ")"
+		}
+		pushAlert(pendingDevAlert{
+			kind:     AnomalyDeviceNew,
+			source:   effMAC,
+			key:      effMAC,
+			severity: "info",
+			msg:      fmt.Sprintf("New device observed: %s", label),
+			cooldown: time.Duration(devCfg.NewCooldownSeconds) * time.Second,
+		})
+	}
+	if !wasConflict && rec.conflict && !f.targetOnly && !f.ipOnly && devCfg.Enabled {
+		pushAlert(pendingDevAlert{
+			kind:     AnomalyDeviceIdentityConflict,
+			source:   effMAC,
+			key:      "mac:" + effMAC,
+			severity: "warning",
+			msg:      fmt.Sprintf("Device %s has contradicting OS fingerprints (%s)", effMAC, strings.Join(rec.evidence, ", ")),
+			cooldown: time.Duration(devCfg.ConflictCooldownSecs) * time.Second,
+		})
+	}
 	f.dirty[key] = struct{}{}
+	f.mu.Unlock()
+
+	for i := range nAlerts {
+		a := alerts[i]
+		s.anomalyDetector.reportDeviceAlert(a.kind, a.source, a.key, a.severity, a.msg, ts, a.cooldown)
+	}
 }
 
-func (f *fingerprintAnalyzer) getOrCreateDeviceLocked(key, mac string, randMAC bool, ts time.Time) *deviceRecord {
+func (f *fingerprintAnalyzer) getOrCreateDeviceLocked(key, mac string, randMAC bool, ts time.Time) (*deviceRecord, bool) {
 	if rec, ok := f.devices[key]; ok {
-		return rec
+		return rec, false
 	}
 	// Refuse-at-cap (no LRU eviction): avoids DEVICE_NEW thrashing on quiet devices.
 	if len(f.devices) >= maxFingerprintDevices {
 		f.partial = true
 		f.skipped++
-		return nil
+		return nil, false
 	}
 	rec := &deviceRecord{
 		key:           key,
@@ -416,23 +536,26 @@ func (f *fingerprintAnalyzer) getOrCreateDeviceLocked(key, mac string, randMAC b
 		lastSeen:      ts,
 	}
 	f.devices[key] = rec
-	return rec
+	return rec, true
 }
 
-func (f *fingerprintAnalyzer) recordIPBindingLocked(ip, mac string) {
+func (f *fingerprintAnalyzer) recordIPBindingLocked(ip, mac string) string {
 	if b, ok := f.ipBindings[ip]; ok {
+		prev := ""
 		if b.latestMAC != "" && b.latestMAC != mac {
 			b.conflict = true
+			prev = b.latestMAC
 		}
 		b.latestMAC = mac
-		return
+		return prev
 	}
 	if len(f.ipBindings) >= maxFingerprintIPBindings {
 		f.partial = true
 		f.skipped++
-		return
+		return ""
 	}
 	f.ipBindings[ip] = &ipBinding{latestMAC: mac}
+	return ""
 }
 
 func (r *deviceRecord) addIP(ip string) {
@@ -485,6 +608,9 @@ func (r *deviceRecord) recomputeProfile() {
 	}
 	if r.hasStack {
 		sources = append(sources, r.stackEv)
+	}
+	if r.hasEndpoint {
+		sources = append(sources, r.endpointEv)
 	}
 	if r.hasUA {
 		sources = append(sources, r.uaEv)
@@ -740,6 +866,23 @@ func (s *TrafficStats) isLocalIP(ip string) bool {
 	ok := s.localIPs[ip]
 	s.mu.Unlock()
 	return ok
+}
+
+func clientEndpointName(pkt models.PacketData) string {
+	if pkt.SNI != "" {
+		return pkt.SNI
+	}
+	if pkt.HTTPHost != "" {
+		return pkt.HTTPHost
+	}
+	if pkt.DNS != nil {
+		if !pkt.DNS.Response {
+			return pkt.DNS.Name
+		}
+		return ""
+	}
+	// mDNS / non-port-53 discovery queries populate Hostname without DNS.
+	return pkt.Hostname
 }
 
 func isClientDHCPMsg(msgType uint8) bool {

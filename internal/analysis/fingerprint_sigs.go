@@ -386,6 +386,90 @@ func classifyTLSJA4(ja4 string) ja4Match {
 	return ja4Match{}
 }
 
+// classifyOSEndpoint matches strictly OS-exclusive connectivity, telemetry, push,
+// update, and mDNS service names (never generic sites like google.com or youtube.com).
+func classifyOSEndpoint(raw string) (osEvidence, bool) {
+	name := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(raw)), ".")
+	if name == "" {
+		return osEvidence{}, false
+	}
+
+	// mDNS service announcements (broadcast/multicast plane on local Wi-Fi/LAN).
+	if strings.HasSuffix(name, ".local") {
+		switch {
+		case strings.Contains(name, "_ipp._tcp"),
+			strings.Contains(name, "_ipps._tcp"),
+			strings.Contains(name, "_printer._tcp"),
+			strings.Contains(name, "_pdl-datastream._tcp"):
+			return osEvidence{baseFamily: "Embedded", label: "Embedded", class: "printer", weight: 25, source: "mDNS"}, true
+		case strings.Contains(name, "_companion-link._tcp"),
+			strings.Contains(name, "_apple-mobdev2._tcp"),
+			strings.Contains(name, "_airplay._tcp"),
+			strings.Contains(name, "_raop._tcp"):
+			return osEvidence{baseFamily: "Apple", label: "Apple", weight: 25, source: "mDNS"}, true
+		case strings.Contains(name, "_androidtvremote"):
+			return osEvidence{baseFamily: "Android", label: "Android", class: "embedded", weight: 25, source: "mDNS"}, true
+		}
+		return osEvidence{}, false
+	}
+
+	// Android-exclusive endpoints (refines Linux SYN -> Android).
+	switch {
+	case name == "android.clients.google.com",
+		name == "android.googleapis.com",
+		name == "play.googleapis.com",
+		name == "play-fe.googleapis.com",
+		name == "fcm.googleapis.com",
+		name == "mtalk.google.com",
+		strings.HasSuffix(name, "-mtalk.google.com"),
+		name == "connectivitycheck.android.com",
+		name == "connectivitycheck.gstatic.com",
+		name == "ota.googlezip.net",
+		strings.HasSuffix(name, ".samsungcloud.com"),
+		strings.HasSuffix(name, ".samsungosp.com"),
+		strings.HasSuffix(name, ".miui.com"):
+		return osEvidence{baseFamily: "Android", label: "Android", class: "phone", weight: 25, source: "SNI/DNS"}, true
+
+	// iOS-specific endpoints.
+	case name == "iosapps.itunes.apple.com",
+		name == "iphone-ld.apple.com":
+		return osEvidence{baseFamily: "iOS", label: "iOS", class: "phone", weight: 25, source: "SNI/DNS"}, true
+
+	// Apple (iOS / macOS) endpoints.
+	case name == "captive.apple.com",
+		name == "gateway.icloud.com",
+		name == "bag.itunes.apple.com",
+		name == "mesu.apple.com",
+		name == "init.itunes.apple.com",
+		strings.HasSuffix(name, ".push.apple.com"),
+		strings.HasSuffix(name, ".ls.apple.com"):
+		return osEvidence{baseFamily: "Apple", label: "Apple", weight: 25, source: "SNI/DNS"}, true
+
+	// Windows-exclusive endpoints.
+	case name == "www.msftconnecttest.com",
+		name == "www.msftncsi.com",
+		name == "dns.msftncsi.com",
+		name == "settings-win.data.microsoft.com",
+		name == "ctldl.windowsupdate.com",
+		strings.HasSuffix(name, ".windowsupdate.com"),
+		strings.HasSuffix(name, ".delivery.mp.microsoft.com"):
+		return osEvidence{baseFamily: "Windows", label: "Windows", class: "workstation", weight: 25, source: "SNI/DNS"}, true
+
+	// Desktop Linux-exclusive endpoints.
+	case name == "connectivity-check.ubuntu.com",
+		name == "nmcheck.gnome.org",
+		name == "networkcheck.kde.org",
+		name == "archive.ubuntu.com",
+		name == "security.ubuntu.com",
+		name == "deb.debian.org",
+		name == "mirrors.fedoraproject.org",
+		name == "archlinux.org":
+		return osEvidence{baseFamily: "Linux", label: "Linux", class: "workstation", weight: 25, source: "SNI/DNS"}, true
+	}
+
+	return osEvidence{}, false
+}
+
 // familiesCompatible reports whether two OS family claims describe the same OS
 // lineage (e.g. Android runs the Linux kernel; iOS and macOS share Apple's XNU stack).
 func familiesCompatible(a, b string) bool {

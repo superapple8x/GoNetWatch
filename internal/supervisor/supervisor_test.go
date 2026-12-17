@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"net/netip"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -170,4 +171,110 @@ func TestDownlinkTrickleStillPauses(t *testing.T) {
 	}()
 
 	waitFor(t, 5*time.Second, engine.IsPaused, "engine never paused despite target sourcing nothing")
+}
+
+func TestPassiveIdentityMismatchPausesActiveTarget(t *testing.T) {
+	stats := analysis.NewTrafficStats()
+	defer stats.Close()
+	stats.EnableFingerprints([]netip.Prefix{netip.MustParsePrefix("10.0.0.0/24")})
+	stats.SetLocalIPs([]string{"10.0.0.5"})
+	stats.ScopeFingerprintsToTarget("aa:bb:cc:dd:ee:01")
+
+	origMAC, _ := net.ParseMAC("aa:bb:cc:dd:ee:01")
+	engine := testEngine()
+	engine.UpdateTargetMAC(origMAC)
+
+	var mismatchSeen atomic.Bool
+	cfg := DefaultConfig()
+	cfg.TargetTimeout = time.Hour // active target: ARP probes will NEVER run
+	cfg.TickInterval = 15 * time.Millisecond
+	cfg.Probe = func(ip, iface string, timeout time.Duration) (net.HardwareAddr, error) {
+		return origMAC, nil
+	}
+	cfg.OnMismatch = func(expected, observed string) {
+		if expected == "aa:bb:cc:dd:ee:01" && observed == "00:de:ad:be:ef:02" {
+			mismatchSeen.Store(true)
+		}
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go Run(ctx, "eth0", "10.0.0.5", engine, stats, cfg)
+
+	// Stranger claims target IP while target IP is active (no silence timeout).
+	stats.ProcessPacket(models.PacketData{
+		Timestamp: time.Now(),
+		SrcIP:     "10.0.0.5",
+		DstIP:     "10.0.0.1",
+		SrcMAC:    "00:de:ad:be:ef:02",
+		Protocol:  "TCP",
+		Length:    60,
+	})
+
+	waitFor(t, 5*time.Second, func() bool { return engine.IsPaused() && mismatchSeen.Load() }, "supervisor did not pause on passive MAC mismatch")
+
+	// Continued traffic from the stranger must NOT resume spoofing or overwrite TargetMAC.
+	stats.ProcessPacket(models.PacketData{
+		Timestamp: time.Now(),
+		SrcIP:     "10.0.0.5",
+		DstIP:     "10.0.0.1",
+		SrcMAC:    "00:de:ad:be:ef:02",
+		Protocol:  "TCP",
+		Length:    60,
+	})
+	time.Sleep(80 * time.Millisecond)
+	if !engine.IsPaused() {
+		t.Fatal("supervisor resumed after sticky identity mismatch")
+	}
+	if got := engine.GetTargetMAC().String(); got != origMAC.String() {
+		t.Fatalf("TargetMAC mutated to %s, want %s", got, origMAC)
+	}
+	found := false
+	for _, a := range stats.GetAllAlerts() {
+		if a.Type == analysis.AnomalyDeviceIdentityConflict {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("expected DEVICE_IDENTITY_CONFLICT alert, got %+v", stats.GetAllAlerts())
+	}
+}
+
+func TestActiveProbeMismatchRefusesToAdoptNewMAC(t *testing.T) {
+	stats := analysis.NewTrafficStats()
+	defer stats.Close()
+
+	origMAC, _ := net.ParseMAC("aa:bb:cc:dd:ee:01")
+	newMAC, _ := net.ParseMAC("00:de:ad:be:ef:99")
+	engine := testEngine()
+	engine.UpdateTargetMAC(origMAC)
+	engine.Pause()
+
+	var mismatchSeen atomic.Bool
+	cfg := DefaultConfig()
+	cfg.TargetTimeout = 20 * time.Millisecond
+	cfg.ProbeInterval = 15 * time.Millisecond
+	cfg.ProbeTimeout = 5 * time.Millisecond
+	cfg.TickInterval = 15 * time.Millisecond
+	cfg.Probe = func(ip, iface string, timeout time.Duration) (net.HardwareAddr, error) {
+		return newMAC, nil
+	}
+	cfg.OnMismatch = func(expected, observed string) {
+		if expected == "aa:bb:cc:dd:ee:01" && observed == "00:de:ad:be:ef:99" {
+			mismatchSeen.Store(true)
+		}
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go Run(ctx, "eth0", "10.0.0.5", engine, stats, cfg)
+
+	waitFor(t, 5*time.Second, mismatchSeen.Load, "active probe mismatch was not triggered")
+	time.Sleep(60 * time.Millisecond)
+	if !engine.IsPaused() {
+		t.Fatal("engine resumed onto a different MAC")
+	}
+	if got := engine.GetTargetMAC().String(); got != origMAC.String() {
+		t.Fatalf("engine adopted stranger MAC %s, want %s", got, origMAC)
+	}
 }

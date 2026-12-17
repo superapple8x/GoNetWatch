@@ -486,6 +486,70 @@ func TestFingerprintARPProbeIPOnlyAndCapRefusal(t *testing.T) {
 	}
 }
 
+func TestFingerprintOSEndpointRefinesAndroidAndMDNS(t *testing.T) {
+	s := newTestFPStats("10.0.0.0/24")
+	start := s.GetStartTime()
+	linuxOpts, linuxLen := mustHexOpts(t, "020405b40402080a010203040000000001030307")
+
+	// Already-connected Android phone sends Linux SYN (30%) + Android SNI (+25%) -> Android 55% phone.
+	const phoneMAC = "02:aa:bb:cc:dd:55"
+	s.ProcessPacket(models.PacketData{
+		Timestamp: start,
+		SrcIP:     "10.0.0.55",
+		DstIP:     "142.250.190.46",
+		SrcMAC:    phoneMAC,
+		Protocol:  "TCP",
+		Length:    74,
+		TTL:       64,
+		DF:        true,
+		TCPFlags:  0x0002,
+		TCPWindow: 65535,
+		FP:        &models.FingerprintData{TCPOptions: linuxOpts, TCPOptionsLen: linuxLen},
+	})
+	s.ProcessPacket(models.PacketData{
+		Timestamp: start.Add(time.Second),
+		SrcIP:     "10.0.0.55",
+		DstIP:     "142.250.190.46",
+		SrcMAC:    phoneMAC,
+		Protocol:  "TCP",
+		Length:    512,
+		TTL:       64,
+		DF:        true,
+		TCPFlags:  0x0018,
+		SNI:       "mtalk.google.com",
+	})
+
+	// Printer announces itself over mDNS (_ipp._tcp.local).
+	const printerMAC = "00:11:22:33:44:77"
+	s.ProcessPacket(models.PacketData{
+		Timestamp: start.Add(2 * time.Second),
+		SrcIP:     "10.0.0.77",
+		DstIP:     "224.0.0.251",
+		SrcMAC:    printerMAC,
+		Protocol:  "UDP",
+		SrcPort:   5353,
+		DstPort:   5353,
+		Length:    120,
+		Hostname:  "_ipp._tcp.local",
+	})
+
+	s.Close()
+	snap := s.FingerprintSnapshot(start.Add(3 * time.Second))
+	byMAC := map[string]Device{}
+	for _, d := range snap.Devices {
+		byMAC[d.MAC] = d
+	}
+	phone := byMAC[phoneMAC]
+	if phone.OSFamily != "Android" || phone.BaseFamily != "Android" || phone.Class != "phone" ||
+		phone.Confidence != 55 || phone.Conflict || !slices.Contains(phone.Evidence, "SNI/DNS") {
+		t.Fatalf("expected Android phone refinement, got %+v", phone)
+	}
+	printer := byMAC[printerMAC]
+	if printer.OSFamily != "Embedded" || printer.Class != "printer" || !slices.Contains(printer.Evidence, "mDNS") {
+		t.Fatalf("expected mDNS printer classification, got %+v", printer)
+	}
+}
+
 func BenchmarkFingerprintObserve(b *testing.B) {
 	s := newTestFPStats("10.0.0.0/24")
 	defer s.Close()

@@ -175,11 +175,19 @@ func (m AnalysisModel) header(w int) []string {
 		}
 	} else if m.devices.Devices != nil {
 		if w >= 76 {
-			badge := fmt.Sprintf("PASSIVE · %d devices", len(m.devices.Devices))
+			devWord := "devices"
+			if len(m.devices.Devices) == 1 {
+				devWord = "device"
+			}
+			badge := fmt.Sprintf("PASSIVE · %d %s", len(m.devices.Devices), devWord)
 			if m.devices.IPOnly {
 				badge += " · IP-only"
-			} else if len(m.devices.Families) > 0 {
-				badge += fmt.Sprintf(" · %d families", len(m.devices.Families))
+			} else if nFam := len(m.devices.Families); nFam > 0 {
+				famWord := "families"
+				if nFam == 1 {
+					famWord = "family"
+				}
+				badge += fmt.Sprintf(" · %d %s", nFam, famWord)
 			}
 			name += "   " + accent.Render(badge)
 		} else if w >= 60 {
