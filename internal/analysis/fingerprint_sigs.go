@@ -389,7 +389,7 @@ func classifyTLSJA4(ja4 string) ja4Match {
 // classifyOSEndpoint matches strictly OS-exclusive connectivity, telemetry, push,
 // update, and mDNS service names (never generic sites like google.com or youtube.com).
 func classifyOSEndpoint(raw string) (osEvidence, bool) {
-	name := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(raw)), ".")
+	name := normalizeDomainName(strings.TrimSpace(raw))
 	if name == "" {
 		return osEvidence{}, false
 	}

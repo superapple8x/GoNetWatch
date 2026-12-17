@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"gonetwatch/internal/analysis"
 	"gonetwatch/internal/models"
+	"net/netip"
 	"testing"
 	"time"
 )
@@ -107,4 +108,73 @@ func BenchmarkCleanASCII(b *testing.B) {
 		sink = clean(sample)
 	}
 	_ = sink
+}
+
+func makeBusyFullStats() *analysis.TrafficStats {
+	s := analysis.NewTrafficStats()
+	s.SetLocalIPs([]string{"10.0.0.10"})
+	s.EnableDNS()
+	s.EnableFingerprints([]netip.Prefix{netip.MustParsePrefix("10.0.0.0/16")})
+	start := s.GetStartTime()
+	for i := range 2000 {
+		name := fmt.Sprintf("svc%d.example.org", i%400)
+		p := models.PacketData{
+			Timestamp: start.Add(time.Duration(i%4) * 250 * time.Millisecond),
+			SrcIP:     fmt.Sprintf("10.0.%d.%d", (i%500)/250, ((i%500)%250)+1),
+			DstIP:     "10.0.0.10",
+			SrcMAC:    fmt.Sprintf("00:11:22:33:%02x:%02x", (i%500)/256, (i%500)%256),
+			SrcPort:   10000 + i,
+			DstPort:   []int{443, 80, 53, 22}[i%4],
+			Protocol:  []string{"TCP", "TCP", "UDP", "TCP"}[i%4],
+			Length:    64 + (i%10)*140,
+			TTL:       64,
+			DF:        true,
+			Hostname:  name,
+		}
+		if i%4 == 0 {
+			p.SNI = name
+		}
+		s.ProcessPacket(p)
+	}
+	return s
+}
+
+func BenchmarkRefreshProtocolsWithDevices(b *testing.B) {
+	s := makeBusyFullStats()
+	defer s.Close()
+	// Wait for worker to drain initial packets.
+	for i := range 100 {
+		if len(s.FingerprintSnapshot(time.Now()).Devices) >= 500 {
+			break
+		}
+		time.Sleep(time.Millisecond)
+		_ = i
+	}
+	m := NewAnalysisModel(s, "eth0", "", 0)
+	m.tab = 2 // Protocols
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		m.refresh()
+	}
+}
+
+func BenchmarkRefreshDomainsWithDNSAndDevices(b *testing.B) {
+	s := makeBusyFullStats()
+	defer s.Close()
+	for i := range 100 {
+		if len(s.FingerprintSnapshot(time.Now()).Devices) >= 500 {
+			break
+		}
+		time.Sleep(time.Millisecond)
+		_ = i
+	}
+	m := NewAnalysisModel(s, "eth0", "", 0)
+	m.tab = 3 // Domains
+	m.dnsSpan = 2
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		m.refresh()
+	}
 }

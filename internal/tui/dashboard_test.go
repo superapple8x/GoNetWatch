@@ -240,3 +240,25 @@ func TestOverviewRecentEventsSeverityTags(t *testing.T) {
 		}
 	}
 }
+
+func TestDomainCategoryFastPath(t *testing.T) {
+	cases := map[string]string{
+		"":                     "",
+		"example.org":          "",
+		"1password.com":        "",
+		"8.8.8.8":              "",
+		"7.0.0.10.in-addr.arpa": "reverse",
+		"a.b.ip6.arpa":         "reverse",
+		"printer.local":        "local",
+		"239.255.255.250:1900": "local",
+		"224.0.0.251":          "local",
+		"fe80::1":              "local",
+		"[fe80::1]:5353":       "local",
+		"ff02::fb":             "local",
+	}
+	for input, want := range cases {
+		if got := domainCategory(input); got != want {
+			t.Errorf("domainCategory(%q) = %q, want %q", input, got, want)
+		}
+	}
+}

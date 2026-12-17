@@ -34,10 +34,14 @@ type AnalysisModel struct {
 	dns              analysis.DNSSnapshot
 	frozenDNS        [len(spans)]analysis.DNSSnapshot
 	dnsSpan, dnsSort int
+	dnsCacheSec      int64
+	dnsCacheSeq      uint64
+	dnsCacheSpan     int
 	dnsNames         []string
 	alerts           []analysis.Alert
 
 	// Passive device fingerprinting (Passive inventory / MITM target context).
+	deviceSummary   analysis.FingerprintSummary
 	devices         analysis.FingerprintSnapshot
 	deviceOrder     []int
 	deviceSort      int

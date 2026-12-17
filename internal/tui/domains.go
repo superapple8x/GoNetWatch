@@ -21,17 +21,33 @@ func (m AnalysisModel) selectedDNS() string {
 }
 
 func (m *AnalysisModel) refreshDomains() {
-	m.domainLog = m.stats.GetDomainLog()
 	now := time.Now()
 	if m.frozen {
+		m.domainLog = m.stats.GetDomainLog()
 		// Capture all three windows once so switching spans never reads live data while paused.
 		for i, seconds := range spans {
 			m.frozenDNS[i] = m.stats.DNSWindow(now, seconds)
 		}
 		m.dns = m.frozenDNS[m.dnsSpan]
-	} else {
-		m.dns = m.stats.DNSWindow(now, spans[m.dnsSpan])
+		m.dnsCacheSec = 0
+		if m.showDNS() {
+			m.orderDNS(m.selectedDNS())
+		}
+		return
 	}
+	nowSec := now.Truncate(time.Second).Unix()
+	seq := m.stats.DNSVersion()
+	if m.dns.Rows != nil && m.dnsCacheSec == nowSec && m.dnsCacheSeq == seq && m.dnsCacheSpan == m.dnsSpan {
+		if m.showDNS() && m.dnsNames == nil {
+			m.orderDNS(m.selectedDNS())
+		}
+		return
+	}
+	m.domainLog = m.stats.GetDomainLog()
+	m.dns = m.stats.DNSWindow(now, spans[m.dnsSpan])
+	m.dnsCacheSec = nowSec
+	m.dnsCacheSeq = seq
+	m.dnsCacheSpan = m.dnsSpan
 	if m.showDNS() {
 		m.orderDNS(m.selectedDNS())
 	}

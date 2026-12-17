@@ -147,16 +147,16 @@ func TestLatePacketsAndAnalysisTime(t *testing.T) {
 
 func TestAnalysisOverflowPreservesTotals(t *testing.T) {
 	s := NewTrafficStats()
-	// Block the consumer after it dequeues at most one frame.
+	// Block the consumer after it dequeues at most one batch (64 frames).
 	s.domainMu.Lock()
-	n := cap(s.analysisChan) + 2
+	n := cap(s.analysisChan) + 66
 	for range n {
 		s.ProcessPacket(models.PacketData{Length: 64, Hostname: "example.org"})
 	}
 	s.domainMu.Unlock()
 	s.Close()
 	_, dropped := s.LossCounts()
-	if dropped < 1 || dropped > 2 || s.GetTotalPackets() != int64(n) || s.GetTotalDataTransferred() != int64(n*64) {
+	if dropped < 1 || dropped > 66 || s.GetTotalPackets() != int64(n) || s.GetTotalDataTransferred() != int64(n*64) {
 		t.Fatalf("drops=%d packets=%d bytes=%d", dropped, s.GetTotalPackets(), s.GetTotalDataTransferred())
 	}
 }

@@ -173,16 +173,17 @@ func (m AnalysisModel) header(w int) []string {
 		} else {
 			name += "   " + tagStyle.Render("MITM") + dim.Render(" · ") + status
 		}
-	} else if m.devices.Devices != nil {
+	} else if m.hasDeviceInventory() {
+		devCount := m.deviceCount()
 		if w >= 76 {
 			devWord := "devices"
-			if len(m.devices.Devices) == 1 {
+			if devCount == 1 {
 				devWord = "device"
 			}
-			badge := fmt.Sprintf("PASSIVE · %d %s", len(m.devices.Devices), devWord)
-			if m.devices.IPOnly {
+			badge := fmt.Sprintf("PASSIVE · %d %s", devCount, devWord)
+			if m.deviceIPOnly() {
 				badge += " · IP-only"
-			} else if nFam := len(m.devices.Families); nFam > 0 {
+			} else if nFam := m.deviceFamilyCount(); nFam > 0 {
 				famWord := "families"
 				if nFam == 1 {
 					famWord = "family"
@@ -191,7 +192,7 @@ func (m AnalysisModel) header(w int) []string {
 			}
 			name += "   " + accent.Render(badge)
 		} else if w >= 60 {
-			name += "   " + accent.Render(fmt.Sprintf("PASSIVE · %d dev", len(m.devices.Devices)))
+			name += "   " + accent.Render(fmt.Sprintf("PASSIVE · %d dev", devCount))
 		}
 	}
 	if m.dropped+m.rejected > 0 {
@@ -204,7 +205,7 @@ func (m AnalysisModel) header(w int) []string {
 	var labels []string
 	for i, spec := range m.modeTabs() {
 		label, compact := spec.label, spec.compact
-		if spec.kind == tabDevices && m.devices.Devices == nil {
+		if spec.kind == tabDevices && !m.hasDeviceInventory() {
 			label, compact = "Traffic", "IPs"
 		}
 		t := label
@@ -248,7 +249,7 @@ func (m AnalysisModel) footer(w int) string {
 		hints = spec.short
 	}
 	if spec.kind == tabDevices && !m.showDevices() {
-		if m.devices.Devices != nil {
+		if m.hasDeviceInventory() {
 			hints = "s sort   a active   r devices"
 			if w < 75 {
 				hints = "s sort  r devs"
@@ -360,9 +361,9 @@ func (m AnalysisModel) modal() string {
 					body += "\nDHCP class    " + clean(d.VendorClass)
 				}
 			}
-		} else if m.devices.Devices != nil {
-			body += fmt.Sprintf("\nDevices       %d observed (%d families)", len(m.devices.Devices), len(m.devices.Families))
-			if m.devices.IPOnly {
+		} else if m.hasDeviceInventory() {
+			body += fmt.Sprintf("\nDevices       %d observed (%d families)", m.deviceCount(), m.deviceFamilyCount())
+			if m.deviceIPOnly() {
 				body += "\nIdentity      IP-only (no link layer)"
 			}
 		}

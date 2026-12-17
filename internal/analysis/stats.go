@@ -198,7 +198,7 @@ func (s *TrafficStats) ProcessPacket(pkt models.PacketData) {
 	default:
 		s.analysisDrops.Add(1)
 		if s.dns != nil {
-			s.dns.loss.Store(pkt.Timestamp.Unix())
+			s.dns.recordLoss(pkt.Timestamp.Unix())
 		}
 		if s.fp != nil {
 			s.fp.recordLoss()
@@ -223,7 +223,7 @@ func (s *TrafficStats) CloseAt(end time.Time) {
 func (s *TrafficStats) RecordParseError() {
 	s.parseErrors.Add(1)
 	if s.dns != nil {
-		s.dns.loss.Store(time.Now().Unix())
+		s.dns.recordLoss(time.Now().Unix())
 	}
 	if s.fp != nil {
 		s.fp.recordLoss()
@@ -253,6 +253,22 @@ func (s *TrafficStats) recordDomain(pkt models.PacketData) {
 
 func (s *TrafficStats) appendDomain(entry DomainEntry) {
 	s.domainMu.Lock()
+	s.appendDomainLocked(entry)
+	s.domainMu.Unlock()
+}
+
+func (s *TrafficStats) appendDomains(entries []DomainEntry) {
+	if len(entries) == 0 {
+		return
+	}
+	s.domainMu.Lock()
+	for _, entry := range entries {
+		s.appendDomainLocked(entry)
+	}
+	s.domainMu.Unlock()
+}
+
+func (s *TrafficStats) appendDomainLocked(entry DomainEntry) {
 	if len(s.domainLog) < s.maxDomainLog {
 		s.domainLog = append(s.domainLog, entry)
 	} else if s.maxDomainLog > 0 {
@@ -264,37 +280,42 @@ func (s *TrafficStats) appendDomain(entry DomainEntry) {
 	if _, exists := s.allDomains[entry.Hostname]; !exists && len(s.allDomains) < maxKeys {
 		s.allDomains[entry.Hostname] = entry
 	}
-	s.domainMu.Unlock()
 }
 
 // analysisWorker processes packets for Deep Inspection and Anomaly Detection.
-// Under load it drains up to 64 queued packets per AnomalyDetector lock acquisition.
+// Under load it drains up to 64 queued packets per lock acquisition across
+// DNS, fingerprinting, and anomaly detection.
 func (s *TrafficStats) analysisWorker() {
 	defer close(s.workerDone)
-	var batch [64]models.PacketData
+	var items [64]analysisItem
+	var pkts [64]models.PacketData
 	for item := range s.analysisChan {
-		s.analyzeNames(item.pkt)
-		s.analyzeFingerprint(item.pkt, item.srcLocal)
-		batch[0] = item.pkt
+		items[0] = item
+		pkts[0] = item.pkt
 		n := 1
-		for n < len(batch) {
+		for n < len(items) {
 			select {
 			case next, ok := <-s.analysisChan:
 				if !ok {
-					s.anomalyDetector.ProcessBatch(batch[:n])
+					s.processAnalysisBatch(items[:n], pkts[:n])
 					return
 				}
-				s.analyzeNames(next.pkt)
-				s.analyzeFingerprint(next.pkt, next.srcLocal)
-				batch[n] = next.pkt
+				items[n] = next
+				pkts[n] = next.pkt
 				n++
 			default:
 				goto flush
 			}
 		}
 	flush:
-		s.anomalyDetector.ProcessBatch(batch[:n])
+		s.processAnalysisBatch(items[:n], pkts[:n])
 	}
+}
+
+func (s *TrafficStats) processAnalysisBatch(items []analysisItem, pkts []models.PacketData) {
+	s.analyzeNamesBatch(pkts)
+	s.analyzeFingerprintBatch(items)
+	s.anomalyDetector.ProcessBatch(pkts)
 }
 
 const rateInterval = 250 * time.Millisecond

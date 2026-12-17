@@ -548,6 +548,10 @@ func TestFingerprintOSEndpointRefinesAndroidAndMDNS(t *testing.T) {
 	if printer.OSFamily != "Embedded" || printer.Class != "printer" || !slices.Contains(printer.Evidence, "mDNS") {
 		t.Fatalf("expected mDNS printer classification, got %+v", printer)
 	}
+	sum := s.FingerprintSummary()
+	if !sum.Enabled || sum.Count != 2 || sum.Families != 2 || sum.IPOnly {
+		t.Fatalf("unexpected FingerprintSummary: %+v", sum)
+	}
 }
 
 func BenchmarkFingerprintObserve(b *testing.B) {

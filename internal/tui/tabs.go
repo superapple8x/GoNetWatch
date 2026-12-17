@@ -52,10 +52,35 @@ func (m AnalysisModel) currentTab() tabSpec {
 	return list[m.tab]
 }
 
+func (m AnalysisModel) hasDeviceInventory() bool {
+	return m.deviceSummary.Enabled || m.devices.Devices != nil
+}
+
+func (m AnalysisModel) deviceCount() int {
+	if m.deviceSummary.Enabled {
+		return m.deviceSummary.Count
+	}
+	return len(m.devices.Devices)
+}
+
+func (m AnalysisModel) deviceFamilyCount() int {
+	if m.deviceSummary.Enabled {
+		return m.deviceSummary.Families
+	}
+	return len(m.devices.Families)
+}
+
+func (m AnalysisModel) deviceIPOnly() bool {
+	if m.deviceSummary.Enabled {
+		return m.deviceSummary.IPOnly
+	}
+	return m.devices.IPOnly
+}
+
 // showDevices reports whether tab 2 is displaying the MAC-keyed Devices inventory
 // (Passive mode with fingerprinting enabled and not toggled to Raw IPs).
 func (m AnalysisModel) showDevices() bool {
-	return !m.isMITM() && m.currentTab().kind == tabDevices && m.devices.Devices != nil && !m.devicesRaw
+	return !m.isMITM() && m.currentTab().kind == tabDevices && m.hasDeviceInventory() && !m.devicesRaw
 }
 
 // showTraffic reports whether the current tab renders the IP-keyed Traffic talkers table.

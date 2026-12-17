@@ -32,7 +32,7 @@ func (m *AnalysisModel) refreshCommon() {
 		}
 		m.targetDevice, m.hasTargetDevice = m.stats.TargetDeviceProfile()
 	} else {
-		m.devices = m.stats.FingerprintSnapshot(time.Now())
+		m.deviceSummary = m.stats.FingerprintSummary()
 	}
 }
 
@@ -54,12 +54,15 @@ func (m *AnalysisModel) refresh() {
 	switch m.currentTab().kind {
 	case tabOverview:
 		m.metrics = m.stats.GetOverviewMetrics()
-		if m.isMITM() || m.devices.Devices == nil {
+		if !m.isMITM() && m.deviceSummary.Enabled {
+			m.devices = m.stats.FingerprintSnapshot(time.Now())
+		} else {
 			m.topTalkers = m.stats.GetTopTalkers(5)
 		}
 		m.refreshProtocols()
 	case tabDevices:
 		if m.showDevices() {
+			m.devices = m.stats.FingerprintSnapshot(time.Now())
 			m.orderDevices(m.selectedDeviceKey())
 		} else {
 			m.metrics.IPBps = m.stats.GetIPBps()
@@ -87,7 +90,10 @@ func (m *AnalysisModel) refreshAll() {
 	m.portStats = m.stats.GetTopPorts(50)
 	m.refreshProtocols()
 	m.refreshDomains()
-	if !m.isMITM() && m.devices.Devices != nil {
+	if !m.isMITM() && m.deviceSummary.Enabled {
+		m.devices = m.stats.FingerprintSnapshot(time.Now())
+		m.orderDevices(m.selectedDeviceKey())
+	} else if !m.isMITM() && m.devices.Devices != nil {
 		m.orderDevices(m.selectedDeviceKey())
 	}
 }
@@ -167,10 +173,13 @@ func (m AnalysisModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.offset = 0
 			}
 		case "r", "d", "l":
-			if tabKind == tabDevices && k == "r" && m.devices.Devices != nil {
+			if tabKind == tabDevices && k == "r" && m.hasDeviceInventory() {
 				m.devicesRaw = !m.devicesRaw
 				m.offset = 0
 				if m.showDevices() {
+					if !m.frozen && m.stats != nil {
+						m.devices = m.stats.FingerprintSnapshot(time.Now())
+					}
 					m.orderDevices("")
 				} else if !m.frozen && m.stats != nil {
 					m.refresh()

@@ -62,6 +62,7 @@ type dnsAnalyzer struct {
 	history   *dnsRecorder
 	mu        sync.Mutex
 	loss      atomic.Int64
+	seq       atomic.Uint64
 	latest    int64
 	slots     [dnsRetention]dnsBucket
 	refs      map[string]int
@@ -75,6 +76,20 @@ func (s *TrafficStats) EnableDNS() {
 	s.dns = &dnsAnalyzer{refs: make(map[string]int), pending: make(map[question]*request)}
 }
 
+func (d *dnsAnalyzer) recordLoss(sec int64) {
+	d.loss.Store(sec)
+	d.seq.Add(1)
+}
+
+// DNSVersion returns a monotonically increasing revision counter that changes
+// whenever DNS/domain observations, losses, or timeout expirations mutate the window.
+func (s *TrafficStats) DNSVersion() uint64 {
+	if s.dns == nil {
+		return 0
+	}
+	return s.dns.seq.Load()
+}
+
 // ScopeDNSToLocalIPs restricts DNS and domain observation to packets whose
 // source or destination belongs to localIPs. MITM sessions use this so
 // one-sided inbound replies addressed to the MITM host (whose outbound queries
@@ -85,6 +100,10 @@ func (s *TrafficStats) ScopeDNSToLocalIPs() {
 	s.mu.Unlock()
 }
 
+func hasNameMetadata(p models.PacketData) bool {
+	return p.DNS != nil || p.DNSInvalid || p.Hostname != "" || p.SNI != "" || p.HTTPHost != ""
+}
+
 func (s *TrafficStats) analyzeNames(p models.PacketData) {
 	if s.dns == nil {
 		if p.Hostname != "" {
@@ -92,10 +111,41 @@ func (s *TrafficStats) analyzeNames(p models.PacketData) {
 		}
 		return
 	}
-	if p.DNS == nil && !p.DNSInvalid && p.Hostname == "" && p.SNI == "" && p.HTTPHost == "" {
+	if !hasNameMetadata(p) {
 		return
 	}
 	s.dns.observe(p, s)
+}
+
+func (s *TrafficStats) analyzeNamesBatch(pkts []models.PacketData) {
+	if s.dns == nil {
+		for _, p := range pkts {
+			if p.Hostname != "" {
+				s.recordDomain(p)
+			}
+		}
+		return
+	}
+	anyNames := false
+	for i := range pkts {
+		if hasNameMetadata(pkts[i]) {
+			anyNames = true
+			break
+		}
+	}
+	if !anyNames {
+		return
+	}
+	var domainsBuf [64]DomainEntry
+	domains := domainsBuf[:0]
+	s.dns.mu.Lock()
+	for i := range pkts {
+		if hasNameMetadata(pkts[i]) {
+			domains = s.dns.observeLocked(pkts[i], domains)
+		}
+	}
+	s.dns.mu.Unlock()
+	s.appendDomains(domains)
 }
 
 func (d *dnsAnalyzer) bucket(sec int64) *dnsBucket {
@@ -148,6 +198,7 @@ func (d *dnsAnalyzer) advance(now time.Time) {
 		}
 		b := d.bucket(t)
 		b.Unanswered++
+		d.seq.Add(1)
 		d.history.record(req.deadline, DNSHistory{Unanswered: 1})
 		if r := d.row(b, req.key.name); r != nil {
 			r.Unanswered++
@@ -155,26 +206,47 @@ func (d *dnsAnalyzer) advance(now time.Time) {
 	}
 }
 
+func normalizeDomainName(name string) string {
+	if len(name) == 0 {
+		return ""
+	}
+	if name[len(name)-1] == '.' {
+		name = name[:len(name)-1]
+	}
+	for i := 0; i < len(name); i++ {
+		if (name[i] >= 'A' && name[i] <= 'Z') || name[i] >= 0x80 {
+			return strings.ToLower(name)
+		}
+	}
+	return name
+}
+
 func (d *dnsAnalyzer) observe(p models.PacketData, s *TrafficStats) {
+	var domainsBuf [4]DomainEntry
 	d.mu.Lock()
-	defer d.mu.Unlock()
+	domains := d.observeLocked(p, domainsBuf[:0])
+	d.mu.Unlock()
+	s.appendDomains(domains)
+}
+
+func (d *dnsAnalyzer) observeLocked(p models.PacketData, domains []DomainEntry) []DomainEntry {
 	d.advance(p.Timestamp)
 	sec := p.Timestamp.Unix()
 	if sec <= d.latest-dnsRetention || sec < 0 {
-		return
+		return domains
 	}
 	b := d.bucket(sec)
+	d.seq.Add(1)
 	if p.DNSInvalid {
 		b.skipped++
 		d.history.record(p.Timestamp, DNSHistory{Skipped: 1, Partial: true})
 		b.partial = true
 	}
-	normalize := func(name string) string { return strings.TrimSuffix(strings.ToLower(name), ".") }
 	log := func(name, source string) *DomainStats {
 		if name == "" {
 			return nil
 		}
-		s.appendDomain(DomainEntry{Hostname: name, Timestamp: p.Timestamp, Source: source})
+		domains = append(domains, DomainEntry{Hostname: name, Timestamp: p.Timestamp, Source: source})
 		r := d.row(b, name)
 		if r != nil && r.LastSeen.Before(p.Timestamp) {
 			r.LastSeen = p.Timestamp
@@ -182,25 +254,25 @@ func (d *dnsAnalyzer) observe(p models.PacketData, s *TrafficStats) {
 		return r
 	}
 	if p.SNI != "" {
-		if r := log(normalize(p.SNI), "SNI"); r != nil {
+		if r := log(normalizeDomainName(p.SNI), "SNI"); r != nil {
 			r.SNI++
 		}
 	}
 	if p.HTTPHost != "" {
-		if r := log(normalize(p.HTTPHost), "HTTP"); r != nil {
+		if r := log(normalizeDomainName(p.HTTPHost), "HTTP"); r != nil {
 			r.HTTP++
 		}
 	}
 	m := p.DNS
 	if m == nil {
 		if !p.DNSInvalid && p.SNI == "" && p.HTTPHost == "" && p.Hostname != "" {
-			if r := log(normalize(p.Hostname), "DNS"); r != nil {
+			if r := log(normalizeDomainName(p.Hostname), "DNS"); r != nil {
 				r.Discovery++
 			}
 		}
-		return
+		return domains
 	}
-	name := normalize(m.Name)
+	name := normalizeDomainName(m.Name)
 	key := question{name, p.Protocol, p.SrcIP, p.DstIP, p.SrcPort, p.DstPort, m.ID, m.Type, m.Class}
 	var r *DomainStats
 	var delta DNSCounts
@@ -234,6 +306,7 @@ func (d *dnsAnalyzer) observe(p models.PacketData, s *TrafficStats) {
 	if r != nil {
 		r.add(delta)
 	}
+	return domains
 }
 
 func typeBin(t uint16) int {
@@ -275,10 +348,11 @@ func (s *TrafficStats) DNSWindow(now time.Time, seconds int) DNSSnapshot {
 		return DNSSnapshot{}
 	}
 	end := now.Truncate(time.Second).Add(time.Second)
-	out := DNSSnapshot{Trend: make([]DNSSecond, seconds), Start: end.Add(-time.Duration(seconds) * time.Second), End: end, Rows: make(map[string]DomainStats)}
+	out := DNSSnapshot{Trend: make([]DNSSecond, seconds), Start: end.Add(-time.Duration(seconds) * time.Second), End: end}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.advance(now)
+	out.Rows = make(map[string]DomainStats, len(d.refs))
 	loss := d.loss.Load()
 	out.Partial = loss != 0 && loss >= out.Start.Unix() && loss < end.Unix()
 	for i := range d.slots {

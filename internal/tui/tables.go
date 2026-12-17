@@ -154,15 +154,25 @@ type domainGroup struct {
 }
 
 func domainCategory(name string) string {
+	if name == "" {
+		return ""
+	}
 	switch {
 	case strings.HasSuffix(name, ".ip6.arpa"), strings.HasSuffix(name, ".in-addr.arpa"):
 		return "reverse"
 	case strings.HasSuffix(name, ".local"):
 		return "local"
 	}
+	hasColon := strings.IndexByte(name, ':') >= 0
+	first := name[0]
+	if !hasColon && (first < '0' || first > '9') {
+		return ""
+	}
 	ip, err := netip.ParseAddr(name)
-	if ap, e := netip.ParseAddrPort(name); e == nil {
-		ip, err = ap.Addr(), nil
+	if err != nil && hasColon {
+		if ap, e := netip.ParseAddrPort(name); e == nil {
+			ip, err = ap.Addr(), nil
+		}
 	}
 	if err == nil && (ip.IsMulticast() || ip.IsLinkLocalUnicast()) {
 		return "local"
@@ -378,7 +388,7 @@ func (m AnalysisModel) tableView(w, height int) []string {
 	title := m.currentTab().label
 	if m.showTraffic() {
 		title = "Traffic"
-		if kind == tabDevices && m.devices.Devices != nil {
+		if kind == tabDevices && m.hasDeviceInventory() {
 			title = "Traffic · raw IPs"
 		}
 	}

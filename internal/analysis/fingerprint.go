@@ -59,6 +59,15 @@ type FingerprintMeta struct {
 	IPOnly  bool  `json:"ip_only"`
 }
 
+// FingerprintSummary holds lightweight session device counts without cloning
+// or sorting the full device table.
+type FingerprintSummary struct {
+	Enabled  bool
+	Count    int
+	Families int
+	IPOnly   bool
+}
+
 // FingerprintSnapshot is an immutable view of observed devices for UI and reports.
 type FingerprintSnapshot struct {
 	Devices    []Device
@@ -122,16 +131,35 @@ type deviceRecord struct {
 	packets   int64
 }
 
+type ipv4Subnet struct {
+	netVal   uint32
+	mask     uint32
+	bcastVal uint32
+	hasBcast bool
+}
+
+type ipClass uint8
+
+const (
+	ipClassInvalid ipClass = iota
+	ipClassUnbindable
+	ipClassOffLink
+	ipClassOnLink
+)
+
 type fingerprintAnalyzer struct {
 	mu           sync.Mutex
 	start        time.Time
 	localSubnets []netip.Prefix
+	ipv4Subnets  []ipv4Subnet
 	targetOnly   bool
 	targetMAC    string
 
-	devices    map[string]*deviceRecord
-	ipBindings map[string]*ipBinding
-	dirty      map[string]struct{}
+	devices      map[string]*deviceRecord
+	ipBindings   map[string]*ipBinding
+	ipClasses    map[string]ipClass
+	dirty        map[string]struct{}
+	familyCounts map[string]int
 
 	ipOnly  bool
 	partial bool
@@ -146,17 +174,38 @@ type fingerprintAnalyzer struct {
 // Must be called before the first packet is processed.
 func (s *TrafficStats) EnableFingerprints(localSubnets []netip.Prefix) {
 	prefixes := make([]netip.Prefix, 0, len(localSubnets))
+	v4Subnets := make([]ipv4Subnet, 0, len(localSubnets))
 	for _, p := range localSubnets {
-		if p.IsValid() {
-			prefixes = append(prefixes, p.Masked())
+		if !p.IsValid() {
+			continue
+		}
+		mp := p.Masked()
+		prefixes = append(prefixes, mp)
+		if mp.Addr().Is4() {
+			bits := mp.Bits()
+			var mask uint32
+			if bits > 0 {
+				mask = ^uint32(0) << (32 - bits)
+			}
+			p4 := mp.Addr().As4()
+			netVal := binary.BigEndian.Uint32(p4[:]) & mask
+			v4Subnets = append(v4Subnets, ipv4Subnet{
+				netVal:   netVal,
+				mask:     mask,
+				bcastVal: netVal | ^mask,
+				hasBcast: bits < 31,
+			})
 		}
 	}
 	s.fp = &fingerprintAnalyzer{
 		start:        s.startTime,
 		localSubnets: prefixes,
+		ipv4Subnets:  v4Subnets,
 		devices:      make(map[string]*deviceRecord, 64),
 		ipBindings:   make(map[string]*ipBinding, 64),
+		ipClasses:    make(map[string]ipClass, 128),
 		dirty:        make(map[string]struct{}, 64),
+		familyCounts: make(map[string]int, 8),
 	}
 }
 
@@ -185,23 +234,80 @@ func (s *TrafficStats) analyzeFingerprint(pkt models.PacketData, srcLocal bool) 
 	s.fp.observe(pkt, srcLocal, s)
 }
 
+func (s *TrafficStats) analyzeFingerprintBatch(items []analysisItem) {
+	if s.fp == nil || len(items) == 0 {
+		return
+	}
+	s.fp.observeBatch(items, s)
+}
+
 type pendingDevAlert struct {
 	kind     AnomalyType
 	source   string
 	key      string
 	severity string
 	msg      string
+	at       time.Time
 	cooldown time.Duration
 }
 
 func (f *fingerprintAnalyzer) observe(pkt models.PacketData, srcLocal bool, s *TrafficStats) {
+	var devCfg DeviceAlertConfig
+	if s != nil && s.anomalyDetector != nil {
+		devCfg = s.anomalyDetector.config.Devices
+	}
+	var alertsBuf [4]pendingDevAlert
+	alerts := alertsBuf[:0]
+
+	f.mu.Lock()
+	alerts = f.observeLocked(pkt, srcLocal, devCfg, alerts)
+	f.mu.Unlock()
+
+	for i := range alerts {
+		a := alerts[i]
+		s.anomalyDetector.reportDeviceAlert(a.kind, a.source, a.key, a.severity, a.msg, a.at, a.cooldown)
+	}
+}
+
+func (f *fingerprintAnalyzer) observeBatch(items []analysisItem, s *TrafficStats) {
+	var devCfg DeviceAlertConfig
+	if s != nil && s.anomalyDetector != nil {
+		devCfg = s.anomalyDetector.config.Devices
+	}
+	var alertsBuf [16]pendingDevAlert
+	alerts := alertsBuf[:0]
+
+	f.mu.Lock()
+	for i := range items {
+		alerts = f.observeLocked(items[i].pkt, items[i].srcLocal, devCfg, alerts)
+	}
+	f.mu.Unlock()
+
+	for i := range alerts {
+		a := alerts[i]
+		s.anomalyDetector.reportDeviceAlert(a.kind, a.source, a.key, a.severity, a.msg, a.at, a.cooldown)
+	}
+}
+
+func (f *fingerprintAnalyzer) classifySrcIPLocked(raw string) ipClass {
+	if raw == "" {
+		return ipClassInvalid
+	}
+	if cls, ok := f.ipClasses[raw]; ok {
+		return cls
+	}
+	cls := classifyIP(raw, f.localSubnets, f.ipv4Subnets)
+	if len(f.ipClasses) < maxFingerprintIPBindings {
+		f.ipClasses[raw] = cls
+	}
+	return cls
+}
+
+func (f *fingerprintAnalyzer) observeLocked(pkt models.PacketData, srcLocal bool, devCfg DeviceAlertConfig, alerts []pendingDevAlert) []pendingDevAlert {
 	ts := pkt.Timestamp
 	if ts.IsZero() {
 		ts = time.Now()
 	}
-
-	// Determine effective source MAC and DHCP client status.
-	srcMAC, srcMACValid, srcMACRand := parseDeviceMAC(pkt.SrcMAC)
 
 	var dhcpClient bool
 	var dhcpMAC string
@@ -214,45 +320,42 @@ func (f *fingerprintAnalyzer) observe(pkt models.PacketData, srcLocal bool, s *T
 		}
 	}
 
-	effMAC := srcMAC
-	effMACValid := srcMACValid
-	effMACRand := srcMACRand
+	// Determine effective source MAC. Fast-path already-known MACs in f.devices
+	// to skip per-packet 17-byte hex validation and lowercasing.
+	var effMAC string
+	var effMACValid, effMACRand bool
+	var knownRec *deviceRecord
 	if dhcpClient {
 		effMAC = dhcpMAC
 		effMACValid = true
 		effMACRand = dhcpMACRand
-	}
-
-	// Parse and classify SrcIP.
-	srcAddr, srcAddrOK := parseCleanAddr(pkt.SrcIP)
-	bindableIP := srcAddrOK && isBindableIP(srcAddr, f.localSubnets)
-	onLinkIP := bindableIP && isOnLinkAddr(srcAddr, f.localSubnets)
-
-	var devCfg DeviceAlertConfig
-	if s != nil && s.anomalyDetector != nil {
-		devCfg = s.anomalyDetector.config.Devices
-	}
-	var alerts [4]pendingDevAlert
-	nAlerts := 0
-	pushAlert := func(a pendingDevAlert) {
-		if nAlerts < len(alerts) {
-			alerts[nAlerts] = a
-			nAlerts++
+	} else if !f.ipOnly && pkt.SrcMAC != "" {
+		if rec, ok := f.devices[pkt.SrcMAC]; ok {
+			effMAC = rec.mac
+			effMACValid = true
+			effMACRand = rec.randomizedMAC
+			knownRec = rec
+		} else {
+			effMAC, effMACValid, effMACRand = parseDeviceMAC(pkt.SrcMAC)
 		}
 	}
 
-	f.mu.Lock()
+	// Classify SrcIP via bounded cache to avoid netip.ParseAddr + subnet loops per packet.
+	cls := f.classifySrcIPLocked(pkt.SrcIP)
+	bindableIP := cls == ipClassOffLink || cls == ipClassOnLink
+	onLinkIP := cls == ipClassOnLink
 
 	// Always record confirmed on-link IP-to-MAC sightings before MITM target scoping
 	// so the MITM supervisor guard can detect if another MAC claims the target IP.
 	if effMACValid && bindableIP && (onLinkIP || (f.targetOnly && srcLocal)) {
 		if prevMAC := f.recordIPBindingLocked(pkt.SrcIP, effMAC); prevMAC != "" && !f.targetOnly && !f.ipOnly && devCfg.Enabled {
-			pushAlert(pendingDevAlert{
+			alerts = append(alerts, pendingDevAlert{
 				kind:     AnomalyDeviceIdentityConflict,
 				source:   pkt.SrcIP,
 				key:      "ip:" + pkt.SrcIP,
 				severity: "Warning",
 				msg:      fmt.Sprintf("IP %s moved from MAC %s to %s", pkt.SrcIP, prevMAC, effMAC),
+				at:       ts,
 				cooldown: time.Duration(devCfg.ConflictCooldownSecs) * time.Second,
 			})
 		}
@@ -262,8 +365,7 @@ func (f *fingerprintAnalyzer) observe(pkt models.PacketData, srcLocal bool, s *T
 	if f.targetOnly {
 		if f.targetMAC != "" {
 			if !effMACValid || effMAC != f.targetMAC {
-				f.mu.Unlock()
-				return
+				return alerts
 			}
 			// Packets sourced by the target MAC itself (including global IPv6) are on-target.
 			if bindableIP {
@@ -271,8 +373,7 @@ func (f *fingerprintAnalyzer) observe(pkt models.PacketData, srcLocal bool, s *T
 			}
 		} else {
 			if pkt.SrcIP == "" || !srcLocal {
-				f.mu.Unlock()
-				return
+				return alerts
 			}
 			if bindableIP {
 				onLinkIP = true
@@ -288,32 +389,31 @@ func (f *fingerprintAnalyzer) observe(pkt models.PacketData, srcLocal bool, s *T
 		// Only enter IP-only mode if no MAC-keyed devices exist (or already in IP-only mode).
 		if len(f.devices) == 0 || f.ipOnly {
 			if !onLinkIP {
-				f.mu.Unlock()
-				return
+				return alerts
 			}
 			f.ipOnly = true
 			key = pkt.SrcIP
 		} else {
-			f.mu.Unlock()
-			return
+			return alerts
 		}
 	} else {
 		// Invalid/multicast/zero MAC: ignore completely.
-		f.mu.Unlock()
-		return
+		return alerts
 	}
 
 	// Router isolation: off-subnet SrcIP arriving from a local MAC marks that MAC as a
 	// router/gateway and must NEVER bind the remote IP or pollute OS/stack/TLS/UA profiles.
 	if bindableIP && !onLinkIP {
 		if f.ipOnly {
-			f.mu.Unlock()
-			return
+			return alerts
 		}
-		rec, created := f.getOrCreateDeviceLocked(key, effMAC, effMACRand, ts)
+		rec := knownRec
+		created := false
 		if rec == nil {
-			f.mu.Unlock()
-			return
+			rec, created = f.getOrCreateDeviceLocked(key, effMAC, effMACRand, ts)
+			if rec == nil {
+				return alerts
+			}
 		}
 		rec.isRouter = true
 		rec.lastSeen = maxTime(rec.lastSeen, ts)
@@ -321,31 +421,26 @@ func (f *fingerprintAnalyzer) observe(pkt models.PacketData, srcLocal bool, s *T
 		rec.packets++
 		f.dirty[key] = struct{}{}
 		if created && !f.targetOnly && devCfg.Enabled && ts.Sub(f.start) >= time.Duration(devCfg.WarmupSeconds)*time.Second {
-			pushAlert(pendingDevAlert{
+			alerts = append(alerts, pendingDevAlert{
 				kind:     AnomalyDeviceNew,
 				source:   effMAC,
 				key:      effMAC,
 				severity: "Info",
 				msg:      fmt.Sprintf("New router device observed: %s", effMAC),
+				at:       ts,
 				cooldown: time.Duration(devCfg.NewCooldownSeconds) * time.Second,
 			})
 		}
-		f.mu.Unlock()
-		for i := range nAlerts {
-			a := alerts[i]
-			s.anomalyDetector.reportDeviceAlert(a.kind, a.source, a.key, a.severity, a.msg, ts, a.cooldown)
-		}
-		return
+		return alerts
 	}
 
-	rec, created := f.getOrCreateDeviceLocked(key, effMAC, effMACRand, ts)
+	rec := knownRec
+	created := false
 	if rec == nil {
-		f.mu.Unlock()
-		for i := range nAlerts {
-			a := alerts[i]
-			s.anomalyDetector.reportDeviceAlert(a.kind, a.source, a.key, a.severity, a.msg, ts, a.cooldown)
+		rec, created = f.getOrCreateDeviceLocked(key, effMAC, effMACRand, ts)
+		if rec == nil {
+			return alerts
 		}
-		return
 	}
 	rec.lastSeen = maxTime(rec.lastSeen, ts)
 	rec.bytes += int64(pkt.Length)
@@ -385,12 +480,13 @@ func (f *fingerprintAnalyzer) observe(pkt models.PacketData, srcLocal bool, s *T
 				if oldFamily != "" && newFamily != "" && oldFamily != newFamily {
 					detail = fmt.Sprintf("TCP stack changed (%s -> %s)", oldFamily, newFamily)
 				}
-				pushAlert(pendingDevAlert{
+				alerts = append(alerts, pendingDevAlert{
 					kind:     AnomalyDeviceStackChanged,
 					source:   effMAC,
 					key:      effMAC,
 					severity: "Warning",
 					msg:      fmt.Sprintf("Device %s: %s", effMAC, detail),
+					at:       ts,
 					cooldown: time.Duration(devCfg.StackCooldownSeconds) * time.Second,
 				})
 			}
@@ -481,7 +577,19 @@ func (f *fingerprintAnalyzer) observe(pkt models.PacketData, srcLocal bool, s *T
 	}
 
 	if profileChanged || len(rec.evidence) == 0 {
+		oldBase := rec.baseFamily
 		rec.recomputeProfile()
+		if rec.baseFamily != oldBase {
+			if oldBase != "" {
+				f.familyCounts[oldBase]--
+				if f.familyCounts[oldBase] <= 0 {
+					delete(f.familyCounts, oldBase)
+				}
+			}
+			if rec.baseFamily != "" {
+				f.familyCounts[rec.baseFamily]++
+			}
+		}
 	}
 	if created && !f.targetOnly && !f.ipOnly && devCfg.Enabled && ts.Sub(f.start) >= time.Duration(devCfg.WarmupSeconds)*time.Second {
 		label := effMAC
@@ -490,32 +598,29 @@ func (f *fingerprintAnalyzer) observe(pkt models.PacketData, srcLocal bool, s *T
 		} else if rec.ip != "" {
 			label = rec.ip + " (" + effMAC + ")"
 		}
-		pushAlert(pendingDevAlert{
+		alerts = append(alerts, pendingDevAlert{
 			kind:     AnomalyDeviceNew,
 			source:   effMAC,
 			key:      effMAC,
 			severity: "Info",
 			msg:      fmt.Sprintf("New device observed: %s", label),
+			at:       ts,
 			cooldown: time.Duration(devCfg.NewCooldownSeconds) * time.Second,
 		})
 	}
 	if !wasConflict && rec.conflict && !f.targetOnly && !f.ipOnly && devCfg.Enabled {
-		pushAlert(pendingDevAlert{
+		alerts = append(alerts, pendingDevAlert{
 			kind:     AnomalyDeviceIdentityConflict,
 			source:   effMAC,
 			key:      "mac:" + effMAC,
 			severity: "Warning",
 			msg:      fmt.Sprintf("Device %s has contradicting OS fingerprints (%s)", effMAC, strings.Join(rec.evidence, ", ")),
+			at:       ts,
 			cooldown: time.Duration(devCfg.ConflictCooldownSecs) * time.Second,
 		})
 	}
 	f.dirty[key] = struct{}{}
-	f.mu.Unlock()
-
-	for i := range nAlerts {
-		a := alerts[i]
-		s.anomalyDetector.reportDeviceAlert(a.kind, a.source, a.key, a.severity, a.msg, ts, a.cooldown)
-	}
+	return alerts
 }
 
 func (f *fingerprintAnalyzer) getOrCreateDeviceLocked(key, mac string, randMAC bool, ts time.Time) (*deviceRecord, bool) {
@@ -748,6 +853,24 @@ func (r *deviceRecord) snapshot() Device {
 	return d
 }
 
+// FingerprintSummary returns lightweight device counts in O(1) without cloning
+// device slices or sorting.
+func (s *TrafficStats) FingerprintSummary() FingerprintSummary {
+	f := s.fp
+	if f == nil {
+		return FingerprintSummary{}
+	}
+	f.mu.Lock()
+	out := FingerprintSummary{
+		Enabled:  true,
+		Count:    len(f.devices),
+		Families: len(f.familyCounts),
+		IPOnly:   f.ipOnly,
+	}
+	f.mu.Unlock()
+	return out
+}
+
 // FingerprintSnapshot returns an immutable copy of all observed devices.
 // A zero snapshot with Devices == nil indicates fingerprinting is disabled.
 func (s *TrafficStats) FingerprintSnapshot(now time.Time) FingerprintSnapshot {
@@ -756,11 +879,9 @@ func (s *TrafficStats) FingerprintSnapshot(now time.Time) FingerprintSnapshot {
 		return FingerprintSnapshot{}
 	}
 	f.mu.Lock()
-	defer f.mu.Unlock()
-
 	out := FingerprintSnapshot{
 		Devices:  make([]Device, 0, len(f.devices)),
-		Families: make(map[string]int),
+		Families: make(map[string]int, len(f.familyCounts)),
 		Start:    f.start,
 		End:      now,
 		Partial:  f.partial || f.loss.Load(),
@@ -783,6 +904,8 @@ func (s *TrafficStats) FingerprintSnapshot(now time.Time) FingerprintSnapshot {
 		}
 		out.Devices = append(out.Devices, d)
 	}
+	f.mu.Unlock()
+
 	sort.Slice(out.Devices, func(i, j int) bool {
 		if !out.Devices[i].LastSeen.Equal(out.Devices[j].LastSeen) {
 			return out.Devices[i].LastSeen.After(out.Devices[j].LastSeen)
@@ -926,6 +1049,40 @@ func hexNibbleVal(c byte) (byte, bool) {
 	}
 }
 
+func classifyIP(raw string, localSubnets []netip.Prefix, v4Subnets []ipv4Subnet) ipClass {
+	addr, ok := parseCleanAddr(raw)
+	if !ok {
+		return ipClassInvalid
+	}
+	if !addr.IsValid() || addr.IsUnspecified() || addr.IsMulticast() || addr.IsLoopback() || addr == ipv4Broadcast {
+		return ipClassUnbindable
+	}
+	if addr.Is4() {
+		a4 := addr.As4()
+		ipVal := binary.BigEndian.Uint32(a4[:])
+		onLink := addr.IsLinkLocalUnicast()
+		for _, sub := range v4Subnets {
+			if sub.hasBcast && ipVal == sub.bcastVal {
+				return ipClassUnbindable // IPv4 subnet directed broadcast
+			}
+			if (ipVal & sub.mask) == sub.netVal {
+				onLink = true
+			}
+		}
+		if len(localSubnets) == 0 && !onLink {
+			onLink = addr.IsPrivate()
+		}
+		if onLink {
+			return ipClassOnLink
+		}
+		return ipClassOffLink
+	}
+	if isOnLinkAddr(addr, localSubnets) {
+		return ipClassOnLink
+	}
+	return ipClassOffLink
+}
+
 func parseCleanAddr(raw string) (netip.Addr, bool) {
 	if raw == "" {
 		return netip.Addr{}, false
@@ -935,28 +1092,6 @@ func parseCleanAddr(raw string) (netip.Addr, bool) {
 		return netip.Addr{}, false
 	}
 	return addr.Unmap(), true
-}
-
-func isBindableIP(addr netip.Addr, localSubnets []netip.Prefix) bool {
-	if !addr.IsValid() || addr.IsUnspecified() || addr.IsMulticast() || addr.IsLoopback() || addr == ipv4Broadcast {
-		return false
-	}
-	if addr.Is4() {
-		a4 := addr.As4()
-		ipVal := binary.BigEndian.Uint32(a4[:])
-		for _, p := range localSubnets {
-			if !p.Addr().Is4() || p.Bits() >= 31 {
-				continue
-			}
-			p4 := p.Addr().As4()
-			netVal := binary.BigEndian.Uint32(p4[:])
-			hostMask := uint32(1)<<(32-p.Bits()) - 1
-			if ipVal == (netVal | hostMask) {
-				return false // IPv4 subnet directed broadcast
-			}
-		}
-	}
-	return true
 }
 
 func isOnLinkAddr(addr netip.Addr, localSubnets []netip.Prefix) bool {
