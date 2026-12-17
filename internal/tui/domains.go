@@ -11,7 +11,7 @@ import (
 	"gonetwatch/internal/analysis"
 )
 
-func (m AnalysisModel) showDNS() bool { return m.tab == 3 && m.dns.Rows != nil && !m.raw }
+func (m AnalysisModel) showDNS() bool { return m.currentTab().kind == tabDomains && m.dns.Rows != nil && !m.raw }
 
 func (m AnalysisModel) selectedDNS() string {
 	if m.offset < len(m.dnsNames) {

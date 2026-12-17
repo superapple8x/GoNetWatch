@@ -152,17 +152,38 @@ func (m AnalysisModel) header(w int) []string {
 		live = critical.Render("History gap")
 	}
 	name := text.Bold(true).Render("GoNetWatch")
-	if m.mitmTarget != "" {
+	if m.isMITM() {
+		tagStyle := warning.Bold(true)
 		status := good.Render("online")
-		if !m.targetOnline {
+		if m.targetMismatch {
+			tagStyle = critical.Bold(true)
+			status = critical.Bold(true).Render("MISMATCH")
+		} else if !m.targetOnline {
+			tagStyle = critical.Bold(true)
 			status = critical.Render("OFFLINE")
 		} else if m.targetSuspect {
 			status = warning.Render("quiet")
 		}
 		if w >= 72 {
-			name += dim.Render("   MITM ") + text.Render(clean(m.mitmTarget)) + dim.Render(" · ") + status
+			name += "   " + tagStyle.Render("MITM") + " " + text.Render(clean(m.mitmTarget))
+			if w >= 98 && m.hasTargetDevice && m.targetDevice.OSFamily != "" {
+				name += dim.Render(fmt.Sprintf(" · %s %d%%", clean(m.targetDevice.OSFamily), m.targetDevice.Confidence))
+			}
+			name += dim.Render(" · ") + status
 		} else {
-			name += dim.Render("   MITM · ") + status
+			name += "   " + tagStyle.Render("MITM") + dim.Render(" · ") + status
+		}
+	} else if m.devices.Devices != nil {
+		if w >= 76 {
+			badge := fmt.Sprintf("PASSIVE · %d devices", len(m.devices.Devices))
+			if m.devices.IPOnly {
+				badge += " · IP-only"
+			} else if len(m.devices.Families) > 0 {
+				badge += fmt.Sprintf(" · %d families", len(m.devices.Families))
+			}
+			name += "   " + accent.Render(badge)
+		} else if w >= 60 {
+			name += "   " + accent.Render(fmt.Sprintf("PASSIVE · %d dev", len(m.devices.Devices)))
 		}
 	}
 	if m.dropped+m.rejected > 0 {
@@ -173,11 +194,16 @@ func (m AnalysisModel) header(w int) []string {
 		right = dim.Render(clean(m.interfaceName)) + "   " + right
 	}
 	var labels []string
-	for i, t := range tabs {
-		if w < 54 {
-			t = []string{"Home", "IPs", "Proto", "Names", "Alerts"}[i]
+	for i, spec := range m.modeTabs() {
+		label, compact := spec.label, spec.compact
+		if spec.kind == tabDevices && m.devices.Devices == nil {
+			label, compact = "Traffic", "IPs"
 		}
-		if i == 4 && len(m.alerts) > 0 && w >= 60 {
+		t := label
+		if w < 54 {
+			t = compact
+		}
+		if spec.kind == tabAlerts && len(m.alerts) > 0 && w >= 60 {
 			t += fmt.Sprintf(" (%d)", len(m.alerts))
 		}
 		if w >= 74 {
@@ -208,23 +234,37 @@ func (m AnalysisModel) footer(w int) string {
 	if m.filtering {
 		return split("/ "+clean(m.filter), "Enter apply  Esc clear", w)
 	}
-	hints := []string{"g graph   w span   f expand", "s sort   a active", "o other ports", "r raw   d reverse   l local", "Enter details"}[m.tab]
+	spec := m.currentTab()
+	hints := spec.hint
+	if w < 75 {
+		hints = spec.short
+	}
+	if spec.kind == tabDevices && !m.showDevices() {
+		if m.devices.Devices != nil {
+			hints = "s sort   a active   r devices"
+			if w < 75 {
+				hints = "s sort  r devs"
+			}
+		} else {
+			hints = "s sort   a active"
+			if w < 75 {
+				hints = "s sort  a active"
+			}
+		}
+	}
 	if m.fullscreen {
 		hints = "g graph   w span   m smooth   Esc back"
-	}
-	if m.tab != 0 && m.tab != 4 {
-		hints += "   Enter details"
-	}
-	if w < 75 {
-		hints = []string{"g graph  f expand", "s sort  a active", "o other ports", "r raw  d reverse", "Enter details"}[m.tab]
-		if m.fullscreen {
+		if w < 75 {
 			hints = "m smooth  Esc back"
 		}
+	}
+	if spec.kind != tabOverview && spec.kind != tabAlerts {
+		hints += "   Enter details"
 	}
 	if w >= 94 {
 		hints = "Tab views   " + hints
 	}
-	if m.tab != 0 && w >= 64 {
+	if spec.kind != tabOverview && w >= 64 {
 		hints += "   / filter"
 	}
 	if m.showDNS() {
@@ -268,6 +308,7 @@ func (m AnalysisModel) modal() string {
 			"↑ ↓ / PgUp PgDn   Select / page",
 			"Enter             Details or expand group",
 			"/                 Filter · Esc clears",
+			"s / r             Devices sort / raw IPs (passive)",
 			"s / a             Traffic sort / active only",
 			"o                 Show other ports",
 			"r / d / l         Raw / reverse / local DNS",
@@ -275,9 +316,11 @@ func (m AnalysisModel) modal() string {
 		}, "\n")
 	case "Session":
 		body = fmt.Sprintf("Interface     %s\nElapsed       %s\nTransferred   %s\nPackets       %d\nAll frames    %s\nParse errors  %d\nAnalysis drops %d", clean(m.interfaceName), clock(m.elapsed), humanBytes(m.totalBytes), m.totalPackets, rate(m.metrics.GlobalBps), m.rejected, m.dropped)
-		if m.mitmTarget != "" {
+		if m.isMITM() {
 			status := "online"
-			if !m.targetOnline {
+			if m.targetMismatch {
+				status = "identity mismatch (paused)"
+			} else if !m.targetOnline {
 				status = "offline"
 			} else if m.targetSuspect {
 				status = "quiet"
@@ -287,6 +330,33 @@ func (m AnalysisModel) modal() string {
 			body += fmt.Sprintf("\nMITM          %s · %s\nIdle          %s\nRate          %s\nIPv6 NDP      %s",
 				m.mitmTarget, status, m.targetIdle.Truncate(time.Second),
 				rate(m.metrics.DownloadBps+m.metrics.UploadBps), ipv6StatusText(m.ipv6Active, m.ipv6Count))
+			if m.hasTargetDevice {
+				d := m.targetDevice
+				if d.MAC != "" {
+					mac := d.MAC
+					if d.RandomizedMAC {
+						mac += " (randomized)"
+					}
+					body += "\nTarget MAC    " + mac
+				}
+				if d.OSFamily != "" {
+					body += fmt.Sprintf("\nOS profile    %s (%d%%)", clean(d.OSFamily), d.Confidence)
+				}
+				if len(d.Evidence) > 0 {
+					body += "\nEvidence      " + clean(strings.Join(d.Evidence, ", "))
+				}
+				if d.JA4 != "" {
+					body += "\nJA4           " + clean(d.JA4)
+				}
+				if d.VendorClass != "" {
+					body += "\nDHCP class    " + clean(d.VendorClass)
+				}
+			}
+		} else if m.devices.Devices != nil {
+			body += fmt.Sprintf("\nDevices       %d observed (%d families)", len(m.devices.Devices), len(m.devices.Families))
+			if m.devices.IPOnly {
+				body += "\nIdentity      IP-only (no link layer)"
+			}
 		}
 	}
 	width := min(m.width-4, 80)
@@ -314,7 +384,7 @@ func (m AnalysisModel) View() string {
 		lines = append(lines, "")
 	}
 	height := m.height - len(lines) - 2
-	if m.tab == 0 {
+	if m.currentTab().kind == tabOverview {
 		lines = append(lines, m.overview(w, height)...)
 	} else {
 		lines = append(lines, m.tableView(w, height)...)
