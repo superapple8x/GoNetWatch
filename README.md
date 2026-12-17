@@ -30,9 +30,9 @@ and domain logs never enter the database. Use `--no-history` for a one-off live 
 
 ### Dashboard
 
-| Traffic | Protocols |
+| Devices | Protocols |
 |:---:|:---:|
-| <img src="docs/screenshots/traffic.png" alt="Traffic tab" width="440"> | <img src="docs/screenshots/protocols.png" alt="Protocols tab" width="440"> |
+| <img src="docs/screenshots/devices.png" alt="Devices tab" width="440"> | <img src="docs/screenshots/protocols.png" alt="Protocols tab" width="440"> |
 
 <p align="center">
   <img src="docs/screenshots/domains.png" alt="Domains tab" width="900">
@@ -319,9 +319,13 @@ failures** it:
   target's traffic,
 - raises one `TARGET_OFFLINE` alert.
 
-Spoofing resumes when target traffic reappears or a probe succeeds, and the
-cached MAC is refreshed in case the device reconnected with a new address. The
-dashboard shows `online`, `quiet` or `OFFLINE` next to the MITM target.
+Spoofing resumes when the original target's traffic reappears or an ARP probe
+confirms its MAC. If a **different MAC** claims the target IP (observed
+passively on live traffic or returned by an ARP probe, such as after a DHCP
+lease reassignment), the sticky identity guard pauses spoofing, heals the
+gateway, raises `DEVICE_IDENTITY_CONFLICT`, and refuses to auto-adopt the new
+MAC. The dashboard shows `online`, `quiet`, `OFFLINE`, or `MISMATCH` next to
+the MITM target.
 
 Use MITM only on networks and devices you own or are explicitly authorized to
 test. ARP spoofing is disruptive and can break connectivity for other hosts.
@@ -347,12 +351,14 @@ duration to get packets/s, or multiply bytes by eight and divide by seconds
 for bits/s. The last interval may be shorter than one second.
 
 - **Stored:** totals, directional bytes, packets, parse errors, analysis drops,
-  protocol counts, effective options and incidents (including source addresses).
-  Passive sessions include DNS counts, RTT sums and sample counts per interval.
-  These follow normal retention and deletion. `--no-history` disables saving them.
-  Raw frames, domain logs, talker rankings and port tables stay out of SQLite.
-- **Compatibility:** read-only review supports database versions 1–3. The
-  first writable open upgrades older databases to version 3. Older builds
+  protocol counts, effective options, observed on-link device fingerprints
+  (`devices` table + `sessions.devices_meta`), and incidents (including source
+  addresses). Passive and MITM sessions also record DNS counts, RTT sums, and
+  sample counts per interval. Everything follows normal retention and deletion;
+  `--no-history` disables saving them. Raw frames, domain logs, talker rankings
+  and port tables stay out of SQLite.
+- **Compatibility:** read-only review supports database versions 1–4. The
+  first writable open upgrades older databases to version 4. Older builds
   cannot open an upgraded file. Keep a backup if you plan to switch back.
 - **Reliability:** one writer per local database, concurrent readers, batched
   WAL transactions. The recorder allows one second for late frames and buffers
@@ -385,13 +391,20 @@ a report only when `--output` is supplied.
 
 | Format | Contents |
 |---|---|
-| HTML | Summary, bandwidth and packet-rate timelines, peaks, averages, protocol charts, capture health and incident recovery. SVG works offline; optional Chart.js enhancements use a CDN. |
-| JSON | Session metadata, totals, settings, protocol counts, `Intervals` and `Alerts`. `DurationNS` is nanoseconds. |
-| CSV | One row per interval with UTC start, duration in nanoseconds, byte counts, packet counts, health deltas, completeness and status. |
+| HTML | Summary, bandwidth and packet-rate timelines, peaks, averages, protocol charts, observed devices (OS families, JA4, evidence, flags), capture health and incident recovery. SVG works offline; optional Chart.js enhancements use a CDN. |
+| JSON | Session metadata, totals, settings, protocol counts, `Intervals`, `Alerts`, plus `Devices`, `DevicesMeta`, and `DeviceFamilies` when fingerprinting is active. `DurationNS` is nanoseconds. |
+| CSV | One row per interval with UTC start, duration in nanoseconds, byte counts, packet counts, health deltas, completeness and status (unchanged when devices are present). |
 
-### DNS exports
+### Device & DNS exports
 
-Passive sessions with recorded DNS samples include the following additions.
+Sessions with passive device fingerprinting enabled include an **Observed
+devices** section in HTML reports (with OS family distribution, JA4, evidence,
+router/randomized/conflict flags, and partial/IP-only notices) and `Devices`,
+`DevicesMeta`, and `DeviceFamilies` in JSON exports. CSV remains time-series
+only so existing consumers are unaffected. See
+[passive device fingerprinting](docs/passive-fingerprinting.md) for details.
+
+Sessions with recorded DNS samples include the following additions.
 
 - **HTML** shows DNS health, query volume, mean RTT and error-rate timelines
   as offline SVG charts. New recordings include query type, response code
@@ -456,6 +469,9 @@ sudo -u gonetwatch /usr/local/bin/gonetwatch sessions --db /var/lib/gonetwatch/h
 | `POSSIBLE_DOS` | A single source exceeds its adaptive packet-rate limit |
 | `TARGET_OFFLINE` | MITM target failed liveness checks and spoofing paused |
 | `TARGET_RECONNECTED` | MITM target returned and spoofing resumed |
+| `DEVICE_NEW` | First sighting of an on-link MAC after the 60 s warm-up (1 h per-MAC cooldown; passive only) |
+| `DEVICE_IDENTITY_CONFLICT` | Confirmed on-link IP moved to a different MAC, one MAC presented contradicting OS families, or MITM target MAC changed |
+| `DEVICE_STACK_CHANGED` | Known MAC changed its initial TCP SYN stack signature mid-session (10 min cooldown; passive only) |
 
 ### DNS health alerts
 
@@ -564,6 +580,12 @@ capture-time buckets by design.
 
 ## Known limitations
 
+- **Passive visibility on switched LANs and Wi-Fi.** On an ordinary workstation
+  NIC, passive mode only receives broadcast/multicast frames (ARP, DHCP, mDNS,
+  SSDP, NBNS) plus traffic to/from this host; other devices' unicast traffic
+  and domains are not delivered to the NIC. Full-network passive visibility
+  requires running on the router/gateway, a Linux hotspot, or a wired switch
+  mirror (SPAN) port; otherwise use MITM mode for single-target inspection.
 - **ARP is link-local.** Device discovery and MITM only work on the selected
   interface's L2 segment. Hosts behind WireGuard, VPNs, routed VLANs or an
   overlapping subnet cannot be discovered with ARP and cannot be spoofed.
@@ -574,9 +596,9 @@ capture-time buckets by design.
   IP-forwarding setting and requires root.
 - **No kernel capture-loss accounting.** The dashboard reports parse errors and
   analysis drops, not frames dropped by the kernel or TShark.
-- **Bounded live detail.** Host and domain tables are capped at 16,384 keys.
-  Additional identities may be omitted from rankings and per-source analysis.
-  Aggregate traffic counters keep running.
+- **Bounded live detail.** Host and domain tables are capped at 16,384 keys, and
+  device inventories are capped at 4,096 devices and 8,192 IP bindings (refused
+  at cap, setting the `partial` flag). Aggregate traffic counters keep running.
 - Settings are per-user. A `sudo` run reads root's config, not the invoking
   user's config.
 
