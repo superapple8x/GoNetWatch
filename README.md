@@ -23,10 +23,10 @@ to inspect a bandwidth spike, check for recording gaps, or export the data.
 | Share a report or analyze the samples | `./gonetwatch` → **4** → choose HTML, JSON or CSV |
 | Monitor a server without a terminal | `./gonetwatch monitor -i eth0 --headless` |
 
-Sessions save history by default (both Passive and MITM). SQLite stores aggregate counters
-and incident details, including source addresses, for seven days by default.
-Raw frames and domain logs stay out of the database. Use `--no-history`
-for a one-off live session without persistence.
+Sessions save history by default (both Passive and MITM). SQLite stores aggregate counters,
+observed on-link device fingerprints (including DHCP/NBNS hostnames, MACs, and OS evidence),
+and incident details for seven days by default; everything stays local on disk and raw frames
+and domain logs never enter the database. Use `--no-history` for a one-off live session without persistence.
 
 ### Dashboard
 
@@ -232,15 +232,15 @@ must be positive. Set `adaptive` to `false` for a fixed source threshold.
 
 ## Dashboard
 
-Five views:
+Five mode-aware views (**Passive Network Radar** vs. **MITM Target Console**):
 
-| View | Contents |
-|---|---|
-| **Overview** | Headline rates, sparklines, bandwidth graph, top sources, protocol mix, recent events |
-| **Traffic** | Top 100 sources by sent bytes, current two-way rate, share, sortable and filterable |
-| **Protocols** | Transport protocol distribution and top service ports; unknown ports collapsed |
-| **Domains** | DNS health, query types, response codes and grouped DNS/SNI/HTTP names |
-| **Alerts** | Recent anomaly and target-liveness events, newest first |
+| View | Passive mode | MITM mode |
+|---|---|---|
+| **1 Overview** | Network Radar KPIs (devices, OS families, traffic), local bandwidth chart, recently active devices, protocol mix, recent events | Pinned Target Profile strip (MAC, OS, confidence, IPv6, guard state), target bandwidth chart, top endpoints, recent events |
+| **2 Devices / Traffic** | **Devices**: MAC-keyed on-link inventory (OS, confidence, evidence, JA4/JA3, router/randomized badges); press `r` for raw IP talkers | **Traffic**: Top 100 endpoints communicating with the target, two-way rate, share |
+| **3 Protocols** | Transport protocol distribution and top service ports; unknown ports collapsed | Same, scoped to capture |
+| **4 Domains** | DNS health, query types, response codes and grouped DNS/SNI/HTTP names | Target-scoped DNS health and domains |
+| **5 Alerts** | Security, DNS, and device alerts (`DEVICE_NEW`, `DEVICE_IDENTITY_CONFLICT`, `DEVICE_STACK_CHANGED`) | Target liveness, sticky MAC-mismatch guard, and security/DNS alerts |
 
 ### Controls
 
@@ -257,10 +257,10 @@ Five views:
 | `Enter` | Row details, or expand/collapse a port group |
 | `Esc` | Clear selection/filter or leave expanded graph |
 | `/` then Enter | Filter the current list; `Esc` clears |
-| `s` | Traffic sort by sent bytes or IP. Domains sort by last seen, observations, DNS queries or average RTT |
+| `s` | Devices sort (last seen, OS family, confidence, traffic). Traffic sort (sent bytes or IP). Domains sort (last seen, observations, DNS queries, average RTT) |
 | `a` | Traffic: active (non-zero rate) sources only |
 | `o` | Protocols: expand unknown ports |
-| `r` | Domains: raw recent log, including repeated entries |
+| `r` | Passive Devices: toggle raw IP talkers. Domains: raw recent log, including repeated entries |
 | `d` / `l` | Domains: include reverse lookups / local discovery |
 | `?` | Keyboard shortcut overlay |
 | `i` | Session details and capture health |

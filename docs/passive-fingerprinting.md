@@ -1,6 +1,6 @@
 # Passive device fingerprinting
 
-Proposal · passive sessions, with a scoped MITM variant · Baseline `8eec26c` · Not implemented
+Milestone 6 · v1 implemented (passive + scoped MITM) · Baseline `8eec26c`
 
 Today **Passive** and **MITM** are two ways to run the same capture pipeline. MITM
 adds an active component: ARP/NDP spoofing, kernel forwarding, target-scoped
@@ -480,41 +480,57 @@ survive crashes and live read-only `gonetwatch report` commands see up-to-date
 inventories. `CloseAt` drains the remaining dirty devices and final metadata
 before releasing the store.
 
-## The Devices tab
+## Mode-aware Dashboard (Passive Radar vs. MITM Target Console)
 
-A sixth dashboard tab in passive sessions, present but degenerate in MITM.
+Rather than cramping a sixth tab into the 74-column bar (and leaving a degenerate
+1-row tab in MITM), both modes stay at **five tabs** driven by a mode-specific
+`[]tabSpec` in [tabs.go](../internal/tui/tabs.go):
+
+- **Passive — Network & Device Radar:**
+  - Header badge: `PASSIVE · N devices · M families` (or `IP-only`).
+  - `1 Overview`: 4-column Network Radar KPI strip (`Devices`, `OS Families`,
+    `Traffic`, `Transferred`), the expandable `"Local traffic"` chart, and
+    **Recently active devices** alongside Protocol mix and Recent events.
+  - `2 Devices`: MAC-keyed device inventory (`s` cycles Last seen / OS family /
+    Confidence / Traffic; `/` searches; `Space` freezes; `Enter` opens full
+    details with JA4/JA3, evidence, IP history, and a copyable MITM command
+    hint; **`r`** toggles to **Traffic · raw IPs**).
+  - `3 Protocols`, `4 Domains`, `5 Alerts`.
+- **MITM — Target Inspection Console:**
+  - High-visibility amber/red `MITM <target> [· <OS> <conf>%] · <status>`
+    header (`online`, `quiet`, `OFFLINE`, or `MISMATCH`).
+  - `1 Overview`: 2-line pinned **Target Profile strip** (target name/MAC +
+    randomized flag, `Guard: MAC verified` / `MISMATCH — PAUSED`, OS profile +
+    confidence + evidence, IPv6 NDP status) above the target throughput
+    headline and `"Target traffic"` chart. Full target fingerprint details live
+    in the `i` Session overlay; `2 Traffic` stays focused on remote endpoints.
 
 ```text
-6 Devices                                       12 devices · this session
-Families  Android 5   iOS 3   Linux 2   Windows 2      3 IoT · 1 conflict
+2 Devices                                       Last seen ↓
+Families  Android 5   iOS 3   Linux 2   Windows 2      1 router · 1 conflict
 
 Device              IP            OS family      Conf   Last   Evidence
 galaxy-a54         10.0.0.44      Android 14      85%     2s    DHCP, stack, JA4
-desktop-win        10.0.0.21      Windows 11      85%     5s    DHCP, stack, UA
+desktop-win        10.0.0.21      Windows 10/11   85%     5s    DHCP, stack, UA
 printer-3f         10.0.0.7       Embedded        70%    31s    DHCP, stack
-unknown-9c         10.0.0.9       —                —     12m    ARP only
+dev-9c             10.0.0.9       —                —     12m    ARP/IP only
 ```
 
-- Keys `1`–`6` and `Tab` cycle tabs; `w` is not reused here (v1 has no time
-  window for devices, the list covers the session). `s` sorts by last seen, OS
-  family, confidence or traffic; `/` filters on IP, MAC, name or family;
-  `Space` freezes the snapshot; `Enter` opens details with per-source evidence,
-  JA4/JA3, randomized-MAC and router flags, and the IP binding history.
-- Update all three 5-element arrays in [view.go](../internal/tui/view.go) —
-  compact labels ([view.go:178](../internal/tui/view.go#L178)) and both
-  footer-hint arrays ([view.go:211](../internal/tui/view.go#L211),
-  [view.go:219](../internal/tui/view.go#L219)) — plus the alert-badge index
-  check ([view.go:180](../internal/tui/view.go#L180)) and tab-key switch
-  ([update.go:209](../internal/tui/update.go#L209)).
 - At 80×24 drop the evidence column. At 48×15 keep name, IP and confidence and
   move everything else into details. Pass all device-supplied strings
-  (`Hostname`, `VendorClass`, `UserAgent`) through `clean(...)` before rendering.
-- The passive header gains a second badge (`12 devices · 4 families`), mirroring
-  the MITM target badge. In MITM the badge reads `MITM <target> · <family> <conf>`
-  when a profile exists.
+  (`Hostname`, `VendorClass`, `OSFamily`, `Evidence`) through `clean(...)`
+  before rendering.
 - Honesty rules from DNS analytics apply unchanged: `—` for absent, measured zero
   stays zero, and an empty snapshot with nil devices means analytics are disabled,
   not that the network is empty. Label IP-only captures explicitly.
+- **OS-exclusive SNI / DNS / mDNS refinement:** Because Android shares the Linux
+  TCP stack and already-connected devices do not re-broadcast DHCP immediately,
+  client-initiated OS-exclusive connectivity/push/update endpoints (e.g.
+  `mtalk.google.com`, `play.googleapis.com`, `connectivitycheck.gstatic.com`,
+  `captive.apple.com`, `www.msftconnecttest.com`, `nmcheck.gnome.org`) and mDNS
+  service announcements (`_ipp._tcp.local`, `_companion-link._tcp.local`) refine
+  compatible lineage families (`Linux` → `Android` / `workstation`, `Apple`,
+  `printer`) with explicit `SNI/DNS` or `mDNS` evidence.
 
 ## Persistence
 

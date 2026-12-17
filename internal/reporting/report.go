@@ -75,6 +75,7 @@ type alertRow struct {
 type reportData struct {
 	DNS                        *dnsSummary
 	DNSTrends                  []trend
+	Devices                    *deviceSummary
 	Session                    storage.Summary
 	Trends                     []trend
 	Archived                   bool
@@ -139,7 +140,12 @@ func GenerateSessionReportWithMeta(stats *analysis.TrafficStats, meta SessionMet
 	}
 	m := storage.Summary{Interface: meta.Interface, Target: meta.MitmTarget, Start: start, End: end, Status: "complete", Bytes: stats.GetTotalDataTransferred(), Packets: stats.GetTotalPackets(), Protocols: stats.GetProtocolStats()}
 	m.ParseErrors, m.AnalysisDrops = stats.LossCounts()
-	return Save(storage.Snapshot{Summary: m, Domains: stats.GetAllDomains(), Talkers: stats.GetTopTalkers(10), Ports: stats.GetTopPorts(10), Alerts: stats.GetAllAlerts()}, format, "reports", "")
+	snap := storage.Snapshot{Summary: m, Domains: stats.GetAllDomains(), Talkers: stats.GetTopTalkers(10), Ports: stats.GetTopPorts(10), Alerts: stats.GetAllAlerts()}
+	if fp := stats.FingerprintSnapshot(end); fp.Devices != nil {
+		snap.Devices = fp.Devices
+		snap.DevicesMeta = &analysis.FingerprintMeta{Partial: fp.Partial, Skipped: fp.Skipped, IPOnly: fp.IPOnly}
+	}
+	return Save(snap, format, "reports", "")
 }
 
 func renderHTML(w io.Writer, s storage.Snapshot) error {
@@ -157,6 +163,7 @@ func renderHTML(w io.Writer, s storage.Snapshot) error {
 	if data.DNS != nil {
 		data.DNSTrends = dnsTrends(s, data.DNS)
 	}
+	data.Devices = summarizeDevices(s)
 	tmpl, err := template.New("report").Parse(reportTemplate)
 	if err != nil {
 		return fmt.Errorf("failed to parse report template: %v", err)
@@ -346,7 +353,7 @@ func severityForAlert(t string) (class, label string) {
 		return "sev-critical", "Critical"
 	case "POSSIBLE_DOS":
 		return "sev-critical", "Critical"
-	case "UNSECURE_PROTOCOL", "DNS_HIGH_LATENCY", "DNS_FAILURE_SPIKE", "DNS_TIMEOUT_SPIKE", "DNS_SERVFAIL_SPIKE", "DNS_VOLUME_SPIKE":
+	case "UNSECURE_PROTOCOL", "DNS_HIGH_LATENCY", "DNS_FAILURE_SPIKE", "DNS_TIMEOUT_SPIKE", "DNS_SERVFAIL_SPIKE", "DNS_VOLUME_SPIKE", "DEVICE_IDENTITY_CONFLICT", "DEVICE_STACK_CHANGED":
 		return "sev-warning", "Warning"
 	default:
 		return "sev-info", "Info"
@@ -683,6 +690,21 @@ a{color:var(--blue)}
     </div>
   </div>
 </section>
+
+{{with .Devices}}
+<section class="card">
+  <h2>Observed devices <span class="mode-badge">{{.Count}} devices{{if .Routers}} · {{.Routers}} router{{end}}{{if .Conflicts}} · {{.Conflicts}} conflict{{end}}</span></h2>
+  {{if .Partial}}<p><strong>Partial device inventory.</strong> Capture loss or device/binding caps were reached ({{.Skipped}} skipped).</p>{{end}}
+  {{if .IPOnly}}<p><strong>IP-only capture.</strong> Link-layer MAC addresses were unavailable; identity conflict alerts were suppressed.</p>{{end}}
+  {{if .Families}}<p class="desc">OS families: {{range $i, $f := .Families}}{{if $i}} &middot; {{end}}<strong>{{$f.Name}}</strong> {{$f.Count}}{{end}}</p>{{end}}
+  {{if .Rows}}
+  <table>
+    <thead><tr><th>Device</th><th>IP</th><th>MAC</th><th>OS family</th><th class="num">Conf</th><th>Evidence</th><th>JA4</th><th>Flags</th><th class="num">Traffic</th></tr></thead>
+    <tbody>{{range .Rows}}<tr><td>{{.Name}}</td><td class="mono">{{.IP}}</td><td class="mono">{{.MAC}}</td><td>{{.OSFamily}}</td><td class="num">{{.Confidence}}</td><td>{{.Evidence}}</td><td class="mono">{{.JA4}}</td><td>{{.Flags}}</td><td class="num mono">{{.Traffic}}</td></tr>{{end}}</tbody>
+  </table>
+  {{else}}<p class="desc">No on-link devices observed in this session.</p>{{end}}
+</section>
+{{end}}
 
 {{if not .Archived}}
 <section class="card">

@@ -48,10 +48,15 @@ func Save(s storage.Snapshot, format, dir, path string) (string, error) {
 	chownFileToSudoUser(f)
 	switch format {
 	case "json":
+		var families map[string]int
+		if ds := summarizeDevices(s); ds != nil && len(ds.FamilyMap) > 0 {
+			families = ds.FamilyMap
+		}
 		err = json.NewEncoder(f).Encode(struct {
 			storage.Snapshot
-			DNS *dnsSummary `json:",omitempty"`
-		}{s, summarizeDNS(s)})
+			DNS            *dnsSummary    `json:",omitempty"`
+			DeviceFamilies map[string]int `json:",omitempty"`
+		}{s, summarizeDNS(s), families})
 	case "csv":
 		err = writeCSV(f, s)
 	case "html":
