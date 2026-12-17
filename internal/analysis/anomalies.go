@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"gonetwatch/internal/models"
 	"math"
+	"strings"
 	"sync"
 	"time"
 )
@@ -350,10 +351,24 @@ func (ad *AnomalyDetector) ReportTargetBack(ip string) {
 	})
 }
 
+func normalizeSeverity(s string) string {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "critical":
+		return "Critical"
+	case "warning":
+		return "Warning"
+	case "info":
+		return "Info"
+	default:
+		return ""
+	}
+}
+
 // addAlert adds an alert to the history (circular buffer).
 func (ad *AnomalyDetector) addAlert(alert Alert) {
 	ad.sequence++
 	alert.ID = ad.sequence
+	explicit := normalizeSeverity(alert.Severity)
 	switch alert.Type {
 	case AnomalyDNSLatency, AnomalyDNSFailure, AnomalyDNSTimeout, AnomalyDNSServfail, AnomalyDNSVolume:
 		alert.Severity = "Warning"
@@ -364,10 +379,22 @@ func (ad *AnomalyDetector) addAlert(alert Alert) {
 	case AnomalyTargetOffline:
 		alert.Severity = "Warning"
 		ad.open["target:"+alert.Source] = alert
-	case AnomalyUnsecure:
+	case AnomalyUnsecure, AnomalyDeviceStackChanged:
 		alert.Severity = "Warning"
-	default:
+	case AnomalyDeviceIdentityConflict:
+		if explicit != "" {
+			alert.Severity = explicit
+		} else {
+			alert.Severity = "Warning"
+		}
+	case AnomalyDeviceNew:
 		alert.Severity = "Info"
+	default:
+		if explicit != "" {
+			alert.Severity = explicit
+		} else {
+			alert.Severity = "Info"
+		}
 	}
 	ad.changed(alert)
 	// Add to circular buffer for UI
@@ -443,6 +470,9 @@ func (ad *AnomalyDetector) expire(now time.Time) {
 		switch a.Type {
 		case AnomalyDoS:
 			r := ad.rates[key]
+			if r == nil {
+				continue
+			}
 			end = recoveryTime(r.start, r.count, r.limit)
 		case AnomalyBroadcastStorm:
 		default:

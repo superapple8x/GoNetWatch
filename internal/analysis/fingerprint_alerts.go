@@ -76,7 +76,7 @@ func (s *TrafficStats) ReportTargetIdentityConflict(ip, expectedMAC, observedMAC
 		AnomalyDeviceIdentityConflict,
 		ip,
 		"mitm:"+ip+":"+observedMAC,
-		"critical",
+		"Critical",
 		fmt.Sprintf("MITM target %s identity mismatch: expected MAC %s, observed %s (spoofing paused)", ip, expectedMAC, observedMAC),
 		time.Now(),
 		10*time.Minute,

@@ -223,3 +223,20 @@ func TestRowCountAndCleanFastPath(t *testing.T) {
 		t.Fatalf("tab 2 otherPorts: rowCount=%d want %d", got, want)
 	}
 }
+
+func TestOverviewRecentEventsSeverityTags(t *testing.T) {
+	m := NewAnalysisModel(nil, "eth0", "", 0)
+	m.width, m.height = 100, 30
+	now := time.Now()
+	m.alerts = []analysis.Alert{
+		{Timestamp: now, Severity: "Info", Message: "new host observed"},
+		{Timestamp: now, Severity: "Warning", Message: "dns latency high"},
+		{Timestamp: now, Severity: "Critical", Message: "mitm target mismatch"},
+	}
+	view := ansi.Strip(m.View())
+	for _, want := range []string{"INFO   new host observed", "WARN   dns latency high", "CRIT   mitm target mismatch"} {
+		if !strings.Contains(view, want) {
+			t.Fatalf("overview missing %q:\n%s", want, view)
+		}
+	}
+}

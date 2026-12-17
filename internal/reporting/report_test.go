@@ -178,3 +178,30 @@ func TestStatsSessionCounters(t *testing.T) {
 		t.Errorf("expected 30 bytes, got %d", got)
 	}
 }
+
+func TestReportAlertSeverityClassesMatchLabels(t *testing.T) {
+	stats := analysis.NewTrafficStats()
+	stats.ReportTargetIdentityConflict("10.0.0.50", "aa:bb:cc:dd:ee:01", "aa:bb:cc:dd:ee:02")
+	stats.ReportTargetOffline("10.0.0.50", 20*time.Second)
+	stats.Close()
+
+	filename, err := GenerateSessionReport(stats, "html")
+	if err != nil {
+		t.Fatalf("generate: %v", err)
+	}
+	defer os.Remove(filename)
+
+	raw, err := os.ReadFile(filename)
+	if err != nil {
+		t.Fatalf("read report: %v", err)
+	}
+	html := string(raw)
+	for _, want := range []string{
+		`<span class="sev sev-critical">Critical</span>`,
+		`<span class="sev sev-warning">Warning</span>`,
+	} {
+		if !strings.Contains(html, want) {
+			t.Errorf("report missing %s", want)
+		}
+	}
+}

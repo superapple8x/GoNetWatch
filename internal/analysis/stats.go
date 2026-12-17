@@ -33,6 +33,11 @@ type DomainEntry struct {
 	Source    string // "SNI", "DNS", or "HTTP"
 }
 
+type analysisItem struct {
+	pkt      models.PacketData
+	srcLocal bool
+}
+
 // TrafficStats tracks network statistics.
 type TrafficStats struct {
 	recorder          *intervalBuffer
@@ -65,7 +70,7 @@ type TrafficStats struct {
 	lastSeen map[string]time.Time
 
 	// Phase 5: Deep Inspection (Async Pipeline)
-	analysisChan    chan models.PacketData
+	analysisChan    chan analysisItem
 	dns             *dnsAnalyzer
 	fp              *fingerprintAnalyzer
 	domainMu        sync.Mutex // Protects domain logging
@@ -99,7 +104,7 @@ func NewWithConfig(cfg Config) *TrafficStats {
 		ipBytes:         make(map[string]int, 128),
 		lastSeen:        make(map[string]time.Time, 128),
 		workerDone:      make(chan struct{}),
-		analysisChan:    make(chan models.PacketData, 2048), // Buffer for analysis
+		analysisChan:    make(chan analysisItem, 2048), // Buffer for analysis
 		domainLog:       make([]DomainEntry, 0, maxDomains),
 		maxDomainLog:    maxDomains, // Keep last 50 domain entries for UI
 		allDomains:      make(map[string]DomainEntry),
@@ -123,12 +128,12 @@ func (s *TrafficStats) ProcessPacket(pkt models.PacketData) {
 	if pkt.Timestamp.IsZero() {
 		pkt.Timestamp = now
 	}
-	dir := s.directionLocked(pkt.SrcIP, pkt.DstIP)
+	dir, srcLocal := s.directionLocked(pkt.SrcIP, pkt.DstIP)
 	s.recordRate(pkt, dir)
 	if s.recorder != nil {
 		s.recordInterval(pkt, dir)
 	}
-	if s.dnsTargetOnly && dir == dirNone && !(pkt.SrcIP != "" && s.localIPs[pkt.SrcIP]) {
+	if s.dnsTargetOnly && dir == dirNone && !srcLocal {
 		pkt.DNS = nil
 		pkt.DNSInvalid = false
 		pkt.SNI = ""
@@ -151,7 +156,7 @@ func (s *TrafficStats) ProcessPacket(pkt models.PacketData) {
 		// with its rotating IPv6 addresses. Any of them sourcing traffic proves
 		// the same host is alive, so refresh the canonical target timestamp the
 		// supervisor polls (otherwise an IPv6-only stream looks idle).
-		if s.localTarget != "" && pkt.SrcIP != s.localTarget && s.localIPs[pkt.SrcIP] {
+		if s.localTarget != "" && pkt.SrcIP != s.localTarget && srcLocal {
 			s.lastSeen[s.localTarget] = now
 		}
 	}
@@ -189,7 +194,7 @@ func (s *TrafficStats) ProcessPacket(pkt models.PacketData) {
 
 	// Send to analysis worker (Non-blocking drop if full)
 	select {
-	case s.analysisChan <- pkt:
+	case s.analysisChan <- analysisItem{pkt: pkt, srcLocal: srcLocal}:
 	default:
 		s.analysisDrops.Add(1)
 		if s.dns != nil {
@@ -267,10 +272,10 @@ func (s *TrafficStats) appendDomain(entry DomainEntry) {
 func (s *TrafficStats) analysisWorker() {
 	defer close(s.workerDone)
 	var batch [64]models.PacketData
-	for pkt := range s.analysisChan {
-		s.analyzeNames(pkt)
-		s.analyzeFingerprint(pkt)
-		batch[0] = pkt
+	for item := range s.analysisChan {
+		s.analyzeNames(item.pkt)
+		s.analyzeFingerprint(item.pkt, item.srcLocal)
+		batch[0] = item.pkt
 		n := 1
 		for n < len(batch) {
 			select {
@@ -279,9 +284,9 @@ func (s *TrafficStats) analysisWorker() {
 					s.anomalyDetector.ProcessBatch(batch[:n])
 					return
 				}
-				s.analyzeNames(next)
-				s.analyzeFingerprint(next)
-				batch[n] = next
+				s.analyzeNames(next.pkt)
+				s.analyzeFingerprint(next.pkt, next.srcLocal)
+				batch[n] = next.pkt
 				n++
 			default:
 				goto flush

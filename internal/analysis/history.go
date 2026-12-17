@@ -104,20 +104,20 @@ func (s *TrafficStats) AddLocalIP(ip string) bool {
 	return true
 }
 
-func (s *TrafficStats) directionLocked(srcIP, dstIP string) trafficDir {
+func (s *TrafficStats) directionLocked(srcIP, dstIP string) (dir trafficDir, srcLocal bool) {
 	if len(s.localIPs) == 0 {
-		return dirNone
+		return dirNone, false
 	}
 	src := srcIP != "" && s.localIPs[srcIP]
 	dst := dstIP != "" && s.localIPs[dstIP]
 	// Loopback, transit and unattributed traffic count only in the total.
 	if src && !dst {
-		return dirUpload
+		return dirUpload, true
 	}
 	if dst && !src {
-		return dirDownload
+		return dirDownload, false
 	}
-	return dirNone
+	return dirNone, src
 }
 
 func (s *TrafficStats) recordHistory(index int64, pkt models.PacketData, dir trafficDir) {

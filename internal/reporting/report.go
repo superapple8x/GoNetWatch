@@ -275,6 +275,9 @@ func buildReportData(meta SessionMeta, start, end, now time.Time, fileStamp stri
 		class, label := severityForAlert(string(a.Type))
 		if a.Severity != "" {
 			label = a.Severity
+			if c := severityClassFromLabel(a.Severity); c != "" {
+				class = c
+			}
 		}
 		if a.Recovered != nil {
 			a.Message += fmt.Sprintf(" · Recovered %s after %s", a.Recovered.Format(time.RFC3339), a.Recovered.Sub(a.Timestamp).Round(time.Millisecond))
@@ -349,14 +352,25 @@ func buildReportData(meta SessionMeta, start, end, now time.Time, fileStamp stri
 
 func severityForAlert(t string) (class, label string) {
 	switch t {
-	case "BROADCAST_STORM":
+	case "BROADCAST_STORM", "POSSIBLE_DOS":
 		return "sev-critical", "Critical"
-	case "POSSIBLE_DOS":
-		return "sev-critical", "Critical"
-	case "UNSECURE_PROTOCOL", "DNS_HIGH_LATENCY", "DNS_FAILURE_SPIKE", "DNS_TIMEOUT_SPIKE", "DNS_SERVFAIL_SPIKE", "DNS_VOLUME_SPIKE", "DEVICE_IDENTITY_CONFLICT", "DEVICE_STACK_CHANGED":
+	case "UNSECURE_PROTOCOL", "TARGET_OFFLINE", "DNS_HIGH_LATENCY", "DNS_FAILURE_SPIKE", "DNS_TIMEOUT_SPIKE", "DNS_SERVFAIL_SPIKE", "DNS_VOLUME_SPIKE", "DEVICE_IDENTITY_CONFLICT", "DEVICE_STACK_CHANGED":
 		return "sev-warning", "Warning"
 	default:
 		return "sev-info", "Info"
+	}
+}
+
+func severityClassFromLabel(label string) string {
+	switch strings.ToLower(strings.TrimSpace(label)) {
+	case "critical":
+		return "sev-critical"
+	case "warning":
+		return "sev-warning"
+	case "info":
+		return "sev-info"
+	default:
+		return ""
 	}
 }
 

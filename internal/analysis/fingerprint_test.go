@@ -467,7 +467,7 @@ func TestFingerprintARPProbeIPOnlyAndCapRefusal(t *testing.T) {
 			SrcMAC:    mac,
 			Protocol:  "OTHER",
 			Length:    60,
-		}, s3)
+		}, false, s3)
 	}
 	s3.Close()
 	snap3 := s3.FingerprintSnapshot(start.Add(10 * time.Second))
@@ -560,11 +560,11 @@ func BenchmarkFingerprintObserve(b *testing.B) {
 		{Timestamp: start, SrcIP: "142.250.190.46", DstIP: "10.0.0.5", SrcMAC: "00:11:22:33:44:01", Protocol: "TCP", Length: 1400, TTL: 57, DF: true, TCPFlags: 0x0010, TCPWindow: 501},
 	}
 	for _, p := range pkts {
-		s.fp.observe(p, s)
+		s.fp.observe(p, false, s)
 	}
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		s.fp.observe(pkts[i%len(pkts)], s)
+		s.fp.observe(pkts[i%len(pkts)], false, s)
 	}
 }

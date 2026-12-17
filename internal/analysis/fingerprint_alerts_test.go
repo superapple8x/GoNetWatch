@@ -94,8 +94,16 @@ func TestDeviceAlertsWarmupConflictAndStackDrift(t *testing.T) {
 	s.Close()
 	alerts := s.GetAllAlerts()
 	counts := map[AnomalyType]int{}
+	wantSeverity := map[AnomalyType]string{
+		AnomalyDeviceNew:              "Info",
+		AnomalyDeviceIdentityConflict: "Warning",
+		AnomalyDeviceStackChanged:     "Warning",
+	}
 	for _, a := range alerts {
 		counts[a.Type]++
+		if want, ok := wantSeverity[a.Type]; ok && a.Severity != want {
+			t.Fatalf("%s severity = %q, want %q (alert=%+v)", a.Type, a.Severity, want, a)
+		}
 	}
 	if counts[AnomalyDeviceNew] != 2 { // :20 and :21 after warm-up; :10 was during warm-up
 		t.Fatalf("DEVICE_NEW count = %d, want 2; alerts=%+v", counts[AnomalyDeviceNew], alerts)
@@ -105,6 +113,19 @@ func TestDeviceAlertsWarmupConflictAndStackDrift(t *testing.T) {
 	}
 	if counts[AnomalyDeviceStackChanged] != 1 {
 		t.Fatalf("DEVICE_STACK_CHANGED count = %d, want 1; alerts=%+v", counts[AnomalyDeviceStackChanged], alerts)
+	}
+}
+
+func TestTargetIdentityConflictSeverityIsCritical(t *testing.T) {
+	s := NewTrafficStats()
+	defer s.Close()
+	s.ReportTargetIdentityConflict("10.0.0.50", "aa:bb:cc:dd:ee:01", "aa:bb:cc:dd:ee:02")
+	alerts := s.GetAllAlerts()
+	if len(alerts) != 1 {
+		t.Fatalf("expected 1 alert, got %d", len(alerts))
+	}
+	if alerts[0].Type != AnomalyDeviceIdentityConflict || alerts[0].Severity != "Critical" {
+		t.Fatalf("got %+v, want DEVICE_IDENTITY_CONFLICT with Critical severity", alerts[0])
 	}
 }
 

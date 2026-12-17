@@ -178,6 +178,17 @@ func (m AnalysisModel) passiveHeadline(w int, showSub bool) []string {
 	return lines
 }
 
+func alertSeverityTag(severity string) string {
+	switch strings.ToLower(strings.TrimSpace(severity)) {
+	case "critical":
+		return critical.Render("CRIT")
+	case "info":
+		return dim.Render("INFO")
+	default:
+		return warning.Render("WARN")
+	}
+}
+
 func (m AnalysisModel) overview(w, h int) []string {
 	if m.fullscreen {
 		return m.chart(w, h-2)
@@ -280,7 +291,7 @@ func (m AnalysisModel) overview(w, h int) []string {
 		lines = append(lines, "", text.Bold(true).Render("Recent events"))
 		for i := len(m.alerts) - 1; i >= max(0, len(m.alerts)-3) && len(lines) < h; i-- {
 			a := m.alerts[i]
-			lines = append(lines, dim.Render(a.Timestamp.Format("15:04:05"))+"   "+warning.Render("WARN")+"   "+clean(a.Message))
+			lines = append(lines, dim.Render(a.Timestamp.Format("15:04:05"))+"   "+alertSeverityTag(a.Severity)+"   "+clean(a.Message))
 		}
 		if len(lines) < h && m.stats != nil {
 			lines = append(lines, dim.Render(m.stats.GetStartTime().Format(time.TimeOnly)+"   INFO   Monitoring started"))

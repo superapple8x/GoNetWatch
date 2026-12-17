@@ -178,11 +178,11 @@ func (f *fingerprintAnalyzer) recordLoss() {
 	f.dropped.Add(1)
 }
 
-func (s *TrafficStats) analyzeFingerprint(pkt models.PacketData) {
+func (s *TrafficStats) analyzeFingerprint(pkt models.PacketData, srcLocal bool) {
 	if s.fp == nil {
 		return
 	}
-	s.fp.observe(pkt, s)
+	s.fp.observe(pkt, srcLocal, s)
 }
 
 type pendingDevAlert struct {
@@ -194,7 +194,7 @@ type pendingDevAlert struct {
 	cooldown time.Duration
 }
 
-func (f *fingerprintAnalyzer) observe(pkt models.PacketData, s *TrafficStats) {
+func (f *fingerprintAnalyzer) observe(pkt models.PacketData, srcLocal bool, s *TrafficStats) {
 	ts := pkt.Timestamp
 	if ts.IsZero() {
 		ts = time.Now()
@@ -245,13 +245,13 @@ func (f *fingerprintAnalyzer) observe(pkt models.PacketData, s *TrafficStats) {
 
 	// Always record confirmed on-link IP-to-MAC sightings before MITM target scoping
 	// so the MITM supervisor guard can detect if another MAC claims the target IP.
-	if effMACValid && bindableIP && (onLinkIP || (f.targetOnly && s.isLocalIP(pkt.SrcIP))) {
+	if effMACValid && bindableIP && (onLinkIP || (f.targetOnly && srcLocal)) {
 		if prevMAC := f.recordIPBindingLocked(pkt.SrcIP, effMAC); prevMAC != "" && !f.targetOnly && !f.ipOnly && devCfg.Enabled {
 			pushAlert(pendingDevAlert{
 				kind:     AnomalyDeviceIdentityConflict,
 				source:   pkt.SrcIP,
 				key:      "ip:" + pkt.SrcIP,
-				severity: "warning",
+				severity: "Warning",
 				msg:      fmt.Sprintf("IP %s moved from MAC %s to %s", pkt.SrcIP, prevMAC, effMAC),
 				cooldown: time.Duration(devCfg.ConflictCooldownSecs) * time.Second,
 			})
@@ -270,7 +270,7 @@ func (f *fingerprintAnalyzer) observe(pkt models.PacketData, s *TrafficStats) {
 				onLinkIP = true
 			}
 		} else {
-			if pkt.SrcIP == "" || !s.isLocalIP(pkt.SrcIP) {
+			if pkt.SrcIP == "" || !srcLocal {
 				f.mu.Unlock()
 				return
 			}
@@ -325,7 +325,7 @@ func (f *fingerprintAnalyzer) observe(pkt models.PacketData, s *TrafficStats) {
 				kind:     AnomalyDeviceNew,
 				source:   effMAC,
 				key:      effMAC,
-				severity: "info",
+				severity: "Info",
 				msg:      fmt.Sprintf("New router device observed: %s", effMAC),
 				cooldown: time.Duration(devCfg.NewCooldownSeconds) * time.Second,
 			})
@@ -389,7 +389,7 @@ func (f *fingerprintAnalyzer) observe(pkt models.PacketData, s *TrafficStats) {
 					kind:     AnomalyDeviceStackChanged,
 					source:   effMAC,
 					key:      effMAC,
-					severity: "warning",
+					severity: "Warning",
 					msg:      fmt.Sprintf("Device %s: %s", effMAC, detail),
 					cooldown: time.Duration(devCfg.StackCooldownSeconds) * time.Second,
 				})
@@ -494,7 +494,7 @@ func (f *fingerprintAnalyzer) observe(pkt models.PacketData, s *TrafficStats) {
 			kind:     AnomalyDeviceNew,
 			source:   effMAC,
 			key:      effMAC,
-			severity: "info",
+			severity: "Info",
 			msg:      fmt.Sprintf("New device observed: %s", label),
 			cooldown: time.Duration(devCfg.NewCooldownSeconds) * time.Second,
 		})
@@ -504,7 +504,7 @@ func (f *fingerprintAnalyzer) observe(pkt models.PacketData, s *TrafficStats) {
 			kind:     AnomalyDeviceIdentityConflict,
 			source:   effMAC,
 			key:      "mac:" + effMAC,
-			severity: "warning",
+			severity: "Warning",
 			msg:      fmt.Sprintf("Device %s has contradicting OS fingerprints (%s)", effMAC, strings.Join(rec.evidence, ", ")),
 			cooldown: time.Duration(devCfg.ConflictCooldownSecs) * time.Second,
 		})
@@ -856,16 +856,6 @@ func (s *TrafficStats) DrainDirtyDevices() ([]Device, FingerprintMeta) {
 	}
 	clear(f.dirty)
 	return out, meta
-}
-
-func (s *TrafficStats) isLocalIP(ip string) bool {
-	if ip == "" {
-		return false
-	}
-	s.mu.Lock()
-	ok := s.localIPs[ip]
-	s.mu.Unlock()
-	return ok
 }
 
 func clientEndpointName(pkt models.PacketData) string {
