@@ -552,4 +552,54 @@ exec /bin/sleep 30
 	if len(mitmSnap.Devices) != 1 || targetProfile.MAC != "aa:bb:cc:dd:ee:01" || targetProfile.OSFamily != "Windows" {
 		t.Fatalf("unexpected MITM fingerprint snapshot: %+v profile=%+v", mitmSnap, targetProfile)
 	}
+
+	// 3. Export with storage enabled persists devices into SQLite schema 4 and reloads them on Snapshot.
+	optsStore := config.Default()
+	optsStore.Storage.Enabled = true
+	dbPath := filepath.Join(dir, "fp.db")
+	snapStored, err := Run(context.Background(), Monitor{
+		Interface: "fixture",
+		DB:        dbPath,
+		Options:   optsStore,
+		Export:    true,
+		Display: func(ctx context.Context, stats *analysis.TrafficStats) (bool, error) {
+			deadline := time.Now().Add(3 * time.Second)
+			for time.Now().Before(deadline) {
+				if len(stats.FingerprintSnapshot(time.Now()).Devices) >= 2 {
+					return false, nil
+				}
+				time.Sleep(25 * time.Millisecond)
+			}
+			return false, fmt.Errorf("timed out waiting for stored passive devices")
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snapStored == nil || snapStored.DevicesMeta == nil || len(snapStored.Devices) < 2 {
+		t.Fatalf("expected persisted devices on snapshot, got %+v", snapStored)
+	}
+
+	// 4. Export with storage disabled populates Snapshot.Devices directly from memory.
+	snapMem, err := Run(context.Background(), Monitor{
+		Interface: "fixture",
+		Options:   opts, // Storage.Enabled = false
+		Export:    true,
+		Display: func(ctx context.Context, stats *analysis.TrafficStats) (bool, error) {
+			deadline := time.Now().Add(3 * time.Second)
+			for time.Now().Before(deadline) {
+				if len(stats.FingerprintSnapshot(time.Now()).Devices) >= 2 {
+					return false, nil
+				}
+				time.Sleep(25 * time.Millisecond)
+			}
+			return false, fmt.Errorf("timed out waiting for in-memory passive devices")
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snapMem == nil || snapMem.DevicesMeta == nil || len(snapMem.Devices) < 2 {
+		t.Fatalf("expected in-memory devices on no-storage snapshot, got %+v", snapMem)
+	}
 }

@@ -237,6 +237,16 @@ func Run(parent context.Context, m Monitor) (*storage.Snapshot, error) {
 		if err != nil {
 			return nil, err
 		}
+	} else {
+		fp := stats.FingerprintSnapshot(end)
+		if fp.Devices != nil {
+			snap.Devices = fp.Devices
+			snap.DevicesMeta = &analysis.FingerprintMeta{
+				Partial: fp.Partial,
+				Skipped: fp.Skipped,
+				IPOnly:  fp.IPOnly,
+			}
+		}
 	}
 	if m.Display != nil {
 		snap.Domains = stats.GetAllDomains()

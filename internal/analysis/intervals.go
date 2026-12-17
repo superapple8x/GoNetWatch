@@ -108,9 +108,11 @@ func (s *TrafficStats) recordLoss(parse bool) {
 }
 
 type Batch struct {
-	Rows     []Interval
-	Changes  map[int64]Alert
-	Unplaced int64
+	Rows        []Interval
+	Changes     map[int64]Alert
+	Devices     []Device
+	DevicesMeta *FingerprintMeta
+	Unplaced    int64
 }
 
 // Drain releases the capture lock before any I/O. Allow one second for late
@@ -172,5 +174,10 @@ func (s *TrafficStats) Drain(end time.Time, final bool) Batch {
 		s.HistoryIncomplete.Store(true)
 	}
 	ad.mu.Unlock()
+	if s.fp != nil {
+		devs, meta := s.DrainDirtyDevices()
+		b.Devices = devs
+		b.DevicesMeta = &meta
+	}
 	return b
 }
