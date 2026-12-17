@@ -1,0 +1,506 @@
+package analysis
+
+import (
+	"encoding/hex"
+	"fmt"
+	"net/netip"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"gonetwatch/internal/models"
+)
+
+func mustHexOpts(t *testing.T, s string) ([40]byte, uint8) {
+	t.Helper()
+	raw, err := hex.DecodeString(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out [40]byte
+	copy(out[:], raw)
+	return out, uint8(len(raw))
+}
+
+func newTestFPStats(subnets ...string) *TrafficStats {
+	s := NewTrafficStats()
+	prefixes := make([]netip.Prefix, 0, len(subnets))
+	for _, sub := range subnets {
+		prefixes = append(prefixes, netip.MustParsePrefix(sub))
+	}
+	s.EnableFingerprints(prefixes)
+	return s
+}
+
+func TestFingerprintDisabledReturnsNilDevices(t *testing.T) {
+	s := NewTrafficStats()
+	defer s.Close()
+	snap := s.FingerprintSnapshot(time.Now())
+	if snap.Devices != nil || snap.Partial || snap.IPOnly {
+		t.Fatalf("expected zero snapshot when disabled, got %+v", snap)
+	}
+}
+
+func TestFingerprintDHCPDiscoverAndZeroIPExcluded(t *testing.T) {
+	s := newTestFPStats("10.0.0.0/24")
+	start := s.GetStartTime()
+
+	// Two Android phones send DHCP DISCOVER from 0.0.0.0 (via a relay MAC to also test chaddr keying).
+	s.ProcessPacket(models.PacketData{
+		Timestamp: start.Add(time.Second),
+		SrcIP:     "0.0.0.0",
+		DstIP:     "255.255.255.255",
+		SrcMAC:    "00:11:22:33:44:55", // relay MAC
+		Protocol:  "UDP",
+		SrcPort:   68,
+		DstPort:   67,
+		Length:    320,
+		TTL:       64,
+		FP: &models.FingerprintData{
+			DHCPMsgType:     1,
+			DHCPClientMAC:   "aa:bb:cc:dd:ee:01",
+			DHCPVendorClass: "android-dhcp-14",
+			DHCPHostname:    "pixel-7",
+		},
+	})
+	s.ProcessPacket(models.PacketData{
+		Timestamp: start.Add(2 * time.Second),
+		SrcIP:     "0.0.0.0",
+		DstIP:     "255.255.255.255",
+		SrcMAC:    "00:11:22:33:44:55",
+		Protocol:  "UDP",
+		SrcPort:   68,
+		DstPort:   67,
+		Length:    320,
+		TTL:       64,
+		FP: &models.FingerprintData{
+			DHCPMsgType:     1,
+			DHCPClientMAC:   "02:bb:cc:dd:ee:02", // locally administered (randomized) MAC
+			DHCPVendorClass: "android-dhcp-14",
+			DHCPHostname:    "galaxy-a54",
+		},
+	})
+	// DHCP ACK (msgType=5) from server must be ignored for client profiling.
+	s.ProcessPacket(models.PacketData{
+		Timestamp: start.Add(3 * time.Second),
+		SrcIP:     "10.0.0.1",
+		DstIP:     "10.0.0.44",
+		SrcMAC:    "00:11:22:33:44:55",
+		Protocol:  "UDP",
+		SrcPort:   67,
+		DstPort:   68,
+		Length:    300,
+		TTL:       64,
+		FP: &models.FingerprintData{
+			DHCPMsgType:     5,
+			DHCPClientMAC:   "02:bb:cc:dd:ee:02",
+			DHCPVendorClass: "MSFT 5.0",
+			DHCPHostname:    "wrong-server-echo",
+		},
+	})
+
+	s.Close()
+	snap := s.FingerprintSnapshot(start.Add(5 * time.Second))
+	if snap.Partial || snap.IPOnly || snap.Conflicts != 0 {
+		t.Fatalf("unexpected snapshot flags: %+v", snap)
+	}
+	if len(snap.Devices) != 3 { // 2 phones + DHCP server (10.0.0.1)
+		t.Fatalf("got %d devices, want 3: %+v", len(snap.Devices), snap.Devices)
+	}
+	if snap.Families["Android"] != 2 || snap.Randomized != 2 { // 0xaa (bit 1 set!) and 0x02 (bit 1 set!)
+		t.Fatalf("unexpected summary counts: families=%v randomized=%d", snap.Families, snap.Randomized)
+	}
+
+	byMAC := map[string]Device{}
+	for _, d := range snap.Devices {
+		byMAC[d.MAC] = d
+	}
+	p1 := byMAC["aa:bb:cc:dd:ee:01"]
+	if p1.Hostname != "pixel-7" || p1.OSFamily != "Android 14" || p1.BaseFamily != "Android" ||
+		p1.Class != "phone" || p1.Confidence != 40 || p1.IP != "" || len(p1.IPs) != 0 ||
+		!slices.Contains(p1.Evidence, "DHCP") {
+		t.Fatalf("unexpected pixel-7 profile: %+v", p1)
+	}
+	p2 := byMAC["02:bb:cc:dd:ee:02"]
+	if p2.Hostname != "galaxy-a54" || p2.OSFamily != "Android 14" || p2.Conflict || !p2.RandomizedMAC {
+		t.Fatalf("server ACK corrupted galaxy-a54 profile: %+v", p2)
+	}
+	if _, ok := s.LatestMACForIP("0.0.0.0"); ok {
+		t.Fatal("0.0.0.0 must never enter IP bindings")
+	}
+}
+
+func TestFingerprintAgreementAndroidLinuxAndJA4Rotation(t *testing.T) {
+	s := newTestFPStats("10.0.0.0/24")
+	start := s.GetStartTime()
+	linuxOpts, linuxLen := mustHexOpts(t, "020405b40402080a010203040000000001030307")
+	const mac = "00:aa:bb:cc:dd:01"
+
+	// DHCP says Android 14 (+40)
+	s.ProcessPacket(models.PacketData{
+		Timestamp: start,
+		SrcIP:     "10.0.0.44",
+		DstIP:     "10.0.0.1",
+		SrcMAC:    mac,
+		Protocol:  "UDP",
+		SrcPort:   68,
+		DstPort:   67,
+		Length:    300,
+		TTL:       64,
+		FP: &models.FingerprintData{
+			DHCPMsgType:     3,
+			DHCPClientMAC:   mac,
+			DHCPVendorClass: "android-dhcp-14",
+			DHCPHostname:    "galaxy-a54",
+		},
+	})
+	// Linux kernel SYN (+30) — compatible with Android, NOT a conflict!
+	s.ProcessPacket(models.PacketData{
+		Timestamp: start.Add(time.Second),
+		SrcIP:     "10.0.0.44",
+		DstIP:     "10.0.0.1",
+		SrcMAC:    mac,
+		Protocol:  "TCP",
+		SrcPort:   50000,
+		DstPort:   443,
+		Length:    74,
+		TTL:       64,
+		DF:        true,
+		TCPFlags:  0x0002,
+		TCPWindow: 64240,
+		FP: &models.FingerprintData{
+			TCPOptions:    linuxOpts,
+			TCPOptionsLen: linuxLen,
+		},
+	})
+	// Chrome rotates JA3 across 12 handshakes with one stable JA4 (+15) — must NOT set Partial!
+	for i := range 12 {
+		s.ProcessPacket(models.PacketData{
+			Timestamp: start.Add(time.Duration(2+i) * time.Second),
+			SrcIP:     "10.0.0.44",
+			DstIP:     "10.0.0.1",
+			SrcMAC:    mac,
+			Protocol:  "TCP",
+			SrcPort:   50001 + i,
+			DstPort:   443,
+			Length:    512,
+			TTL:       64,
+			DF:        true,
+			TCPFlags:  0x0018,
+			TCPWindow: 501,
+			FP: &models.FingerprintData{
+				JA4: "t13d1516h2_8daaf6152771_e5627efa2ab1",
+				JA3: fmt.Sprintf("%032x", i+1),
+			},
+		})
+	}
+
+	s.Close()
+	snap := s.FingerprintSnapshot(start.Add(20 * time.Second))
+	if snap.Partial || snap.Skipped != 0 || snap.Conflicts != 0 || len(snap.Devices) != 1 {
+		t.Fatalf("unexpected snapshot: %+v", snap)
+	}
+	d := snap.Devices[0]
+	if d.OSFamily != "Android 14" || d.BaseFamily != "Android" || d.Confidence != 85 ||
+		d.Client != "Chrome" || d.JA4 != "t13d1516h2_8daaf6152771_e5627efa2ab1" || d.Conflict {
+		t.Fatalf("unexpected Android+Linux+JA4 profile: %+v", d)
+	}
+}
+
+func TestFingerprintContradictionCapsConfidenceAt40(t *testing.T) {
+	s := newTestFPStats("10.0.0.0/24")
+	start := s.GetStartTime()
+	linuxOpts, linuxLen := mustHexOpts(t, "020405b40402080a010203040000000001030307")
+	const mac = "00:aa:bb:cc:dd:09"
+
+	// DHCP claims Windows, SYN stack claims Linux -> genuine conflict, capped at 40%.
+	s.ProcessPacket(models.PacketData{
+		Timestamp: start,
+		SrcIP:     "10.0.0.9",
+		SrcMAC:    mac,
+		Protocol:  "UDP",
+		Length:    300,
+		TTL:       64,
+		FP: &models.FingerprintData{
+			DHCPMsgType:     3,
+			DHCPClientMAC:   mac,
+			DHCPVendorClass: "MSFT 5.0",
+		},
+	})
+	s.ProcessPacket(models.PacketData{
+		Timestamp: start.Add(time.Second),
+		SrcIP:     "10.0.0.9",
+		SrcMAC:    mac,
+		Protocol:  "TCP",
+		Length:    74,
+		TTL:       64,
+		DF:        true,
+		TCPFlags:  0x0002,
+		TCPWindow: 29200,
+		FP: &models.FingerprintData{
+			TCPOptions:    linuxOpts,
+			TCPOptionsLen: linuxLen,
+		},
+	})
+
+	s.Close()
+	snap := s.FingerprintSnapshot(start.Add(2 * time.Second))
+	if snap.Conflicts != 1 || len(snap.Devices) != 1 {
+		t.Fatalf("expected 1 conflicted device, got %+v", snap)
+	}
+	d := snap.Devices[0]
+	if !d.Conflict || d.Confidence > 40 {
+		t.Fatalf("expected conflict with confidence <= 40, got %+v", d)
+	}
+	hasConflictNote := false
+	for _, e := range d.Evidence {
+		if strings.HasPrefix(e, "conflict:") {
+			hasConflictNote = true
+		}
+	}
+	if !hasConflictNote {
+		t.Fatalf("expected explicit conflict note in evidence, got %v", d.Evidence)
+	}
+}
+
+func TestFingerprintRouterIsolationAndNonSYNIgnored(t *testing.T) {
+	s := newTestFPStats("10.0.0.0/24")
+	start := s.GetStartTime()
+	winOpts, winLen := mustHexOpts(t, "020405b40103030701010402")
+	linuxOpts, linuxLen := mustHexOpts(t, "020405b40402080a010203040000000001030307")
+	const gwMAC = "00:11:22:33:44:01"
+
+	// Gateway sends its own on-link ARP/IP packet first.
+	s.ProcessPacket(models.PacketData{
+		Timestamp: start,
+		SrcIP:     "10.0.0.1",
+		DstIP:     "10.0.0.5",
+		SrcMAC:    gwMAC,
+		Protocol:  "OTHER",
+		Length:    60,
+	})
+	// Routed internet replies arrive with SrcMAC=gwMAC and public SrcIPs from Windows & Linux servers.
+	s.ProcessPacket(models.PacketData{
+		Timestamp: start.Add(time.Second),
+		SrcIP:     "142.250.190.46",
+		DstIP:     "10.0.0.5",
+		SrcMAC:    gwMAC,
+		Protocol:  "TCP",
+		Length:    74,
+		TTL:       57,
+		DF:        true,
+		TCPFlags:  0x0002,
+		TCPWindow: 64240,
+		FP:        &models.FingerprintData{TCPOptions: linuxOpts, TCPOptionsLen: linuxLen},
+	})
+	s.ProcessPacket(models.PacketData{
+		Timestamp: start.Add(2 * time.Second),
+		SrcIP:     "52.96.10.20",
+		DstIP:     "10.0.0.5",
+		SrcMAC:    gwMAC,
+		Protocol:  "TCP",
+		Length:    74,
+		TTL:       118,
+		DF:        true,
+		TCPFlags:  0x0002,
+		TCPWindow: 64240,
+		FP:        &models.FingerprintData{TCPOptions: winOpts, TCPOptionsLen: winLen},
+	})
+
+	// Regular host sends SYN (Windows) followed by ACK/data packets with weird TTL/window.
+	const hostMAC = "00:11:22:33:44:55"
+	s.ProcessPacket(models.PacketData{
+		Timestamp: start.Add(3 * time.Second),
+		SrcIP:     "10.0.0.21",
+		DstIP:     "10.0.0.1",
+		SrcMAC:    hostMAC,
+		Protocol:  "TCP",
+		Length:    66,
+		TTL:       128,
+		DF:        true,
+		TCPFlags:  0x0002,
+		TCPWindow: 64240,
+		FP:        &models.FingerprintData{TCPOptions: winOpts, TCPOptionsLen: winLen},
+	})
+	s.ProcessPacket(models.PacketData{
+		Timestamp: start.Add(4 * time.Second),
+		SrcIP:     "10.0.0.21",
+		DstIP:     "10.0.0.1",
+		SrcMAC:    hostMAC,
+		Protocol:  "TCP",
+		Length:    1500,
+		TTL:       64,
+		DF:        true,
+		TCPFlags:  0x0010, // ACK (non-SYN) must NOT alter TCP stack signature
+		TCPWindow: 501,
+	})
+
+	s.Close()
+	snap := s.FingerprintSnapshot(start.Add(5 * time.Second))
+	if snap.Routers != 1 || snap.Conflicts != 0 || len(snap.Devices) != 2 {
+		t.Fatalf("unexpected snapshot: %+v", snap)
+	}
+	for _, d := range snap.Devices {
+		if d.MAC == gwMAC {
+			if !d.IsRouter || d.OSFamily != "" || d.Conflict || len(d.IPs) != 1 || d.IPs[0] != "10.0.0.1" {
+				t.Fatalf("gateway polluted by routed traffic: %+v", d)
+			}
+		}
+		if d.MAC == hostMAC {
+			if d.OSFamily != "Windows" || d.Confidence != 30 || d.Conflict {
+				t.Fatalf("non-SYN corrupted host profile: %+v", d)
+			}
+		}
+	}
+}
+
+func TestFingerprintMITMScopingAndSupervisorIPTracking(t *testing.T) {
+	s := newTestFPStats("192.168.100.0/24")
+	s.SetLocalIPs([]string{"192.168.100.240"})
+	s.ScopeFingerprintsToTarget("aa:bb:cc:dd:ee:01")
+	start := s.GetStartTime()
+	winOpts, winLen := mustHexOpts(t, "020405b40103030701010402")
+
+	// Target sends SYN (must be profiled).
+	s.ProcessPacket(models.PacketData{
+		Timestamp: start,
+		SrcIP:     "192.168.100.240",
+		DstIP:     "142.250.190.46",
+		SrcMAC:    "aa:bb:cc:dd:ee:01",
+		Protocol:  "TCP",
+		Length:    66,
+		TTL:       128,
+		DF:        true,
+		TCPFlags:  0x0002,
+		TCPWindow: 64240,
+		FP:        &models.FingerprintData{TCPOptions: winOpts, TCPOptionsLen: winLen},
+	})
+	// Gateway downlink addressed TO target (must NOT appear as a device in MITM snapshot!).
+	s.ProcessPacket(models.PacketData{
+		Timestamp: start.Add(time.Second),
+		SrcIP:     "142.250.190.46",
+		DstIP:     "192.168.100.240",
+		SrcMAC:    "11:22:33:44:55:66",
+		Protocol:  "TCP",
+		Length:    1400,
+		TTL:       57,
+		DF:        true,
+		TCPFlags:  0x0010,
+	})
+	// Unrelated LAN host broadcasts (must NOT appear in MITM snapshot).
+	s.ProcessPacket(models.PacketData{
+		Timestamp: start.Add(2 * time.Second),
+		SrcIP:     "192.168.100.50",
+		DstIP:     "255.255.255.255",
+		SrcMAC:    "00:11:22:33:44:99",
+		Protocol:  "UDP",
+		Length:    100,
+	})
+	// Stranger hijacks target IP (must NOT pollute target device, MUST update LatestMACForIP for supervisor!).
+	s.ProcessPacket(models.PacketData{
+		Timestamp: start.Add(3 * time.Second),
+		SrcIP:     "192.168.100.240",
+		DstIP:     "192.168.100.1",
+		SrcMAC:    "00:de:ad:be:ef:02",
+		Protocol:  "OTHER",
+		Length:    60,
+	})
+
+	s.Close()
+	snap := s.FingerprintSnapshot(start.Add(4 * time.Second))
+	if len(snap.Devices) != 1 || snap.Devices[0].MAC != "aa:bb:cc:dd:ee:01" || snap.Devices[0].OSFamily != "Windows" {
+		t.Fatalf("MITM snapshot leaked non-target devices: %+v", snap.Devices)
+	}
+	prof, ok := s.TargetDeviceProfile()
+	if !ok || prof.MAC != "aa:bb:cc:dd:ee:01" {
+		t.Fatalf("TargetDeviceProfile failed: %+v ok=%v", prof, ok)
+	}
+	if mac, ok := s.LatestMACForIP("192.168.100.240"); !ok || mac != "00:de:ad:be:ef:02" {
+		t.Fatalf("LatestMACForIP = (%q, %v), want stranger MAC for supervisor guard", mac, ok)
+	}
+}
+
+func TestFingerprintARPProbeIPOnlyAndCapRefusal(t *testing.T) {
+	// 1. RFC 5227 ARP probe (0.0.0.0) creates device with empty IP and no OS guess.
+	s1 := newTestFPStats("10.0.0.0/24")
+	start := s1.GetStartTime()
+	s1.ProcessPacket(models.PacketData{
+		Timestamp: start,
+		SrcIP:     "0.0.0.0",
+		DstIP:     "10.0.0.9",
+		SrcMAC:    "00:11:22:33:44:9c",
+		Protocol:  "OTHER",
+		Length:    42,
+	})
+	s1.Close()
+	snap1 := s1.FingerprintSnapshot(start.Add(time.Second))
+	if len(snap1.Devices) != 1 || snap1.Devices[0].IP != "" || snap1.Devices[0].OSFamily != "" || snap1.Devices[0].Confidence != 0 {
+		t.Fatalf("ARP probe device unexpected: %+v", snap1.Devices)
+	}
+
+	// 2. IP-only capture (no link-layer MAC).
+	s2 := newTestFPStats("10.0.0.0/24")
+	s2.ProcessPacket(models.PacketData{
+		Timestamp: start,
+		SrcIP:     "10.0.0.15",
+		DstIP:     "10.0.0.1",
+		Protocol:  "TCP",
+		Length:    80,
+		TTL:       64,
+		DF:        true,
+	})
+	s2.Close()
+	snap2 := s2.FingerprintSnapshot(start.Add(time.Second))
+	if !snap2.IPOnly || len(snap2.Devices) != 1 || snap2.Devices[0].MAC != "" || snap2.Devices[0].IP != "10.0.0.15" {
+		t.Fatalf("IP-only snapshot unexpected: %+v", snap2)
+	}
+
+	// 3. Refuse-at-cap (4,097th device sets Partial and increments Skipped, retains existing devices).
+	s3 := newTestFPStats("10.0.0.0/16")
+	for i := range maxFingerprintDevices + 1 {
+		mac := fmt.Sprintf("00:10:%02x:%02x:%02x:%02x", (i>>24)&0xff, (i>>16)&0xff, (i>>8)&0xff, i&0xff)
+		ip := fmt.Sprintf("10.0.%d.%d", (i/250)+1, (i%250)+1)
+		s3.fp.observe(models.PacketData{
+			Timestamp: start.Add(time.Duration(i) * time.Millisecond),
+			SrcIP:     ip,
+			SrcMAC:    mac,
+			Protocol:  "OTHER",
+			Length:    60,
+		}, s3)
+	}
+	s3.Close()
+	snap3 := s3.FingerprintSnapshot(start.Add(10 * time.Second))
+	if len(snap3.Devices) != maxFingerprintDevices || !snap3.Partial || snap3.Skipped != 1 {
+		t.Fatalf("cap refusal unexpected: len=%d partial=%v skipped=%d", len(snap3.Devices), snap3.Partial, snap3.Skipped)
+	}
+
+	// 4. DrainDirtyDevices drains once and clears the dirty set.
+	dirty, meta := s3.DrainDirtyDevices()
+	if len(dirty) != maxFingerprintDevices || !meta.Partial || meta.Skipped != 1 {
+		t.Fatalf("first drain: len=%d meta=%+v", len(dirty), meta)
+	}
+	dirty2, _ := s3.DrainDirtyDevices()
+	if len(dirty2) != 0 {
+		t.Fatalf("second drain should be empty, got %d", len(dirty2))
+	}
+}
+
+func BenchmarkFingerprintObserve(b *testing.B) {
+	s := newTestFPStats("10.0.0.0/24")
+	defer s.Close()
+	start := s.GetStartTime()
+	pkts := []models.PacketData{
+		{Timestamp: start, SrcIP: "10.0.0.5", DstIP: "10.0.0.1", SrcMAC: "00:11:22:33:44:05", Protocol: "TCP", Length: 1400, TTL: 64, DF: true, TCPFlags: 0x0010, TCPWindow: 501},
+		{Timestamp: start, SrcIP: "10.0.0.6", DstIP: "10.0.0.1", SrcMAC: "00:11:22:33:44:06", Protocol: "TCP", Length: 74, TTL: 128, DF: true, TCPFlags: 0x0010, TCPWindow: 64240},
+		{Timestamp: start, SrcIP: "142.250.190.46", DstIP: "10.0.0.5", SrcMAC: "00:11:22:33:44:01", Protocol: "TCP", Length: 1400, TTL: 57, DF: true, TCPFlags: 0x0010, TCPWindow: 501},
+	}
+	for _, p := range pkts {
+		s.fp.observe(p, s)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		s.fp.observe(pkts[i%len(pkts)], s)
+	}
+}
