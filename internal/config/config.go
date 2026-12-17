@@ -20,12 +20,13 @@ type Options struct {
 		FlushSeconds  int    `json:"flush_seconds"`
 	} `json:"storage"`
 	Alerts struct {
-		DNS       analysis.DNSAlertConfig `json:"dns"`
-		Broadcast int                     `json:"broadcast_pps"`
-		Source    int                     `json:"source_pps"`
-		Cooldown  int                     `json:"cooldown_seconds"`
-		Adaptive  bool                    `json:"adaptive"`
-		Baseline  int                     `json:"baseline_seconds"`
+		DNS       analysis.DNSAlertConfig    `json:"dns"`
+		Devices   analysis.DeviceAlertConfig `json:"devices"`
+		Broadcast int                        `json:"broadcast_pps"`
+		Source    int                        `json:"source_pps"`
+		Cooldown  int                        `json:"cooldown_seconds"`
+		Adaptive  bool                       `json:"adaptive"`
+		Baseline  int                        `json:"baseline_seconds"`
 	} `json:"alerts"`
 	Reporting struct {
 		Format    string `json:"format"`
@@ -38,6 +39,7 @@ func Default() Options {
 	o.Storage.Enabled, o.Storage.RetentionDays, o.Storage.FlushSeconds = true, 7, 5
 	a := analysis.DefaultConfig()
 	o.Alerts.DNS = a.DNS
+	o.Alerts.Devices = a.Devices
 	o.Alerts.Broadcast, o.Alerts.Source, o.Alerts.Cooldown = a.BroadcastThreshold, a.DoSThreshold, int(a.UnsecureCooldown/time.Second)
 	o.Alerts.Adaptive, o.Alerts.Baseline = !a.Fixed, a.Baseline
 	o.Reporting.Format, o.Reporting.Directory = "html", "reports"
@@ -108,6 +110,10 @@ func (o Options) Validate() error {
 	if d.Enabled && (d.LatencyMS < 1 || d.LatencyMS > 5000 || d.FailurePercent < 1 || d.FailurePercent > 100 || d.Timeouts < 1 || d.Servfail < 1 || d.Queries < 1 || d.MinSamples < 1 || d.Cooldown < 1 || d.Cooldown > 86400) {
 		return errors.New("alerts.dns: latency_ms must be 1–5000, failure_percent 1–100, cooldown_seconds 1–86400 and counts positive")
 	}
+	dv := a.Devices
+	if dv.Enabled && (dv.WarmupSeconds < 0 || dv.WarmupSeconds > 86400 || dv.NewCooldownSeconds < 1 || dv.NewCooldownSeconds > 86400 || dv.ConflictCooldownSecs < 1 || dv.ConflictCooldownSecs > 86400 || dv.StackCooldownSeconds < 1 || dv.StackCooldownSeconds > 86400) {
+		return errors.New("alerts.devices: warmup_seconds must be 0–86400 and cooldowns 1–86400")
+	}
 	if o.Reporting.Directory == "" {
 		return errors.New("reporting.directory cannot be empty")
 	}
@@ -121,6 +127,7 @@ func (o Options) Validate() error {
 func (o Options) Detector() analysis.Config {
 	c := analysis.DefaultConfig()
 	c.DNS = o.Alerts.DNS
+	c.Devices = o.Alerts.Devices
 	c.BroadcastThreshold, c.DoSThreshold = o.Alerts.Broadcast, o.Alerts.Source
 	c.UnsecureCooldown = time.Duration(o.Alerts.Cooldown) * time.Second
 	c.DataRetention = max(c.DataRetention, c.UnsecureCooldown)

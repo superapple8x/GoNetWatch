@@ -9,6 +9,7 @@ import (
 	"log"
 	"log/slog"
 	"net"
+	"net/netip"
 	"strings"
 	"time"
 
@@ -59,6 +60,27 @@ func localIPs(target string) []string {
 	return local
 }
 
+func localSubnets(iface string) []netip.Prefix {
+	var addrs []net.Addr
+	if iface != "" && iface != "any" {
+		if ifi, err := net.InterfaceByName(iface); err == nil {
+			addrs, _ = ifi.Addrs()
+		}
+	}
+	if len(addrs) == 0 {
+		addrs, _ = net.InterfaceAddrs()
+	}
+	prefixes := make([]netip.Prefix, 0, len(addrs))
+	for _, a := range addrs {
+		p, err := netip.ParsePrefix(a.String())
+		if err != nil || p.Addr().IsLoopback() {
+			continue
+		}
+		prefixes = append(prefixes, p.Masked())
+	}
+	return prefixes
+}
+
 func Run(parent context.Context, m Monitor) (*storage.Snapshot, error) {
 	if m.Display != nil {
 		// Suppress standard log/slog output while an interactive alt-screen TUI
@@ -94,10 +116,12 @@ func Run(parent context.Context, m Monitor) (*storage.Snapshot, error) {
 	stats := analysis.NewWithConfig(m.Options.Detector())
 	stats.EnableDNS()
 	stats.EnableDNSHistory()
-	capture := tshark.CaptureWithDNS
+	stats.EnableFingerprints(localSubnets(m.Interface))
+	capture := tshark.CaptureWithFingerprints
 	stats.SetLocalIPs(localIPs(m.Target))
 	if m.Target != "" {
 		stats.ScopeDNSToLocalIPs()
+		stats.ScopeFingerprintsToTarget(m.TargetMAC)
 	}
 	stats.EnableHistory()
 	r := recorder{store: store, stats: stats, meta: storage.Summary{Interface: m.Interface, Target: m.Target, Start: stats.GetStartTime().UTC(), Options: m.Options}}
@@ -212,6 +236,16 @@ func Run(parent context.Context, m Monitor) (*storage.Snapshot, error) {
 		snap, err = store.Load(r.meta.ID)
 		if err != nil {
 			return nil, err
+		}
+	} else {
+		fp := stats.FingerprintSnapshot(end)
+		if fp.Devices != nil {
+			snap.Devices = fp.Devices
+			snap.DevicesMeta = &analysis.FingerprintMeta{
+				Partial: fp.Partial,
+				Skipped: fp.Skipped,
+				IPOnly:  fp.IPOnly,
+			}
 		}
 	}
 	if m.Display != nil {

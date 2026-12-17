@@ -7,18 +7,44 @@ type PacketData struct {
 	Timestamp time.Time
 	SrcIP     string
 	DstIP     string
-	SrcMAC    string // Ethernet source (lowercase), used to learn MITM target IPv6 addresses
+	SrcMAC    string // Ethernet or SLL source (lowercase), used for device identity and MITM target IPv6 learning
 	SrcPort   int
 	DstPort   int
 	Protocol  string
 	Length    int
 
-	// Layer 7 Metadata (Phase 5)
+	// L3/L4 fingerprint scalars (inline, pointer-free so normal frames add zero heap allocations).
+	TTL       uint8
+	DF        bool
+	TCPFlags  uint16
+	TCPWindow uint16
+
+	// Layer 7 / Passive Fingerprint Metadata
 	DNS           *DNSMessage
 	DNSInvalid    bool
 	SNI, HTTPHost string
 	Hostname      string // Best available hostname (SNI > DNS > HTTP)
 	IsBroadcast   bool   // True when destination MAC is Ethernet broadcast (ff:ff:ff:ff:ff:ff)
+	FP            *FingerprintData
+}
+
+// FingerprintData holds optional handshake, option, and broadcast metadata
+// extracted by the passive fingerprint capture layout.
+type FingerprintData struct {
+	TCPOptions      [40]byte
+	TCPOptionsLen   uint8
+	JA4, JA3        string
+	UserAgent       string
+	DHCPMsgType     uint8
+	DHCPClientMAC   string
+	DHCPVendorClass string
+	DHCPHostname    string
+	NBNSName        string
+}
+
+// IsInitialSYN reports whether the packet is a TCP initial SYN (SYN=1, ACK=0).
+func (p PacketData) IsInitialSYN() bool {
+	return p.Protocol == "TCP" && (p.TCPFlags&0x0012) == 0x0002
 }
 
 // DNSMessage represents one decoded standard DNS question or reply.

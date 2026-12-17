@@ -67,6 +67,7 @@ type TrafficStats struct {
 	// Phase 5: Deep Inspection (Async Pipeline)
 	analysisChan    chan models.PacketData
 	dns             *dnsAnalyzer
+	fp              *fingerprintAnalyzer
 	domainMu        sync.Mutex // Protects domain logging
 	domainLog       []DomainEntry
 	domainHead      int
@@ -194,6 +195,9 @@ func (s *TrafficStats) ProcessPacket(pkt models.PacketData) {
 		if s.dns != nil {
 			s.dns.loss.Store(pkt.Timestamp.Unix())
 		}
+		if s.fp != nil {
+			s.fp.recordLoss()
+		}
 		s.recordLoss(false)
 	}
 }
@@ -215,6 +219,9 @@ func (s *TrafficStats) RecordParseError() {
 	s.parseErrors.Add(1)
 	if s.dns != nil {
 		s.dns.loss.Store(time.Now().Unix())
+	}
+	if s.fp != nil {
+		s.fp.recordLoss()
 	}
 	s.recordLoss(true)
 }
@@ -262,6 +269,7 @@ func (s *TrafficStats) analysisWorker() {
 	var batch [64]models.PacketData
 	for pkt := range s.analysisChan {
 		s.analyzeNames(pkt)
+		s.analyzeFingerprint(pkt)
 		batch[0] = pkt
 		n := 1
 		for n < len(batch) {
@@ -272,6 +280,7 @@ func (s *TrafficStats) analysisWorker() {
 					return
 				}
 				s.analyzeNames(next)
+				s.analyzeFingerprint(next)
 				batch[n] = next
 				n++
 			default:

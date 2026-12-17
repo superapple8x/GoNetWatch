@@ -16,6 +16,7 @@ import (
 	"errors"
 	"log"
 	"net"
+	"strings"
 	"time"
 
 	"gonetwatch/internal/analysis"
@@ -56,6 +57,9 @@ type Config struct {
 	// Probe resolves the target MAC. When nil, Run uses a lazily-opened reusable
 	// spoofer.ARPResolver for the duration of suspect/offline episodes.
 	Probe ProbeFunc
+	// OnMismatch is invoked once when a different MAC claims the target IP
+	// (passively via observed traffic or actively via ARP probe), pausing MITM.
+	OnMismatch func(expectedMAC, observedMAC string)
 }
 
 // DefaultConfig returns sane defaults.
@@ -110,6 +114,23 @@ func Run(ctx context.Context, iface, target string, engine *spoofer.Engine, stat
 
 	var lastProbe time.Time
 	failures := 0
+	identityMismatch := false
+	expectedMAC := strings.ToLower(engine.GetTargetMAC().String())
+
+	tripMismatch := func(observed string) {
+		if identityMismatch {
+			return
+		}
+		identityMismatch = true
+		closeResolver()
+		engine.Pause()
+		engine.HealGateway()
+		stats.ReportTargetIdentityConflict(target, expectedMAC, observed)
+		log.Printf("Target %s identity mismatch: expected MAC %s, observed %s — spoofing paused", target, expectedMAC, observed)
+		if cfg.OnMismatch != nil {
+			cfg.OnMismatch(expectedMAC, observed)
+		}
+	}
 
 	probe := func() (net.HardwareAddr, error) {
 		lastProbe = time.Now()
@@ -139,6 +160,27 @@ func Run(ctx context.Context, iface, target string, engine *spoofer.Engine, stat
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			if expectedMAC == "" {
+				if m := engine.GetTargetMAC(); len(m) > 0 {
+					expectedMAC = strings.ToLower(m.String())
+				}
+			}
+
+			// Sticky identity guard: once another MAC claims the target IP,
+			// stay paused rather than auto-resuming onto a stranger's device.
+			if identityMismatch {
+				continue
+			}
+
+			// Passive identity check on every tick (catches lease reassignment
+			// even while the target IP is actively sending traffic).
+			if expectedMAC != "" {
+				if obsMAC, ok := stats.LatestMACForIP(target); ok && obsMAC != expectedMAC {
+					tripMismatch(obsMAC)
+					continue
+				}
+			}
+
 			idle := stats.GetIdleDuration(target)
 
 			if !engine.IsPaused() {
@@ -151,7 +193,7 @@ func Run(ctx context.Context, iface, target string, engine *spoofer.Engine, stat
 				if time.Since(lastProbe) < cfg.ProbeInterval {
 					continue
 				}
-				if _, err := probe(); err != nil {
+				if mac, err := probe(); err != nil {
 					failures++
 					log.Printf("Target %s silent for %ds, ARP probe failed (%d/%d): %v", target, int(idle.Seconds()), failures, cfg.MinProbeFailures, err)
 					if failures < cfg.MinProbeFailures {
@@ -167,6 +209,8 @@ func Run(ctx context.Context, iface, target string, engine *spoofer.Engine, stat
 					// Probe promptly for recovery instead of waiting out
 					// the interval consumed by the failed confirm probes.
 					lastProbe = time.Time{}
+				} else if expectedMAC != "" && len(mac) > 0 && strings.ToLower(mac.String()) != expectedMAC {
+					tripMismatch(strings.ToLower(mac.String()))
 				} else {
 					failures = 0
 					closeResolver()
@@ -176,13 +220,20 @@ func Run(ctx context.Context, iface, target string, engine *spoofer.Engine, stat
 
 			// Paused path: fast passive resume, throttled active resume.
 			if idle < cfg.TargetTimeout {
-				// Traffic is ground truth for "online". Refresh the MAC
-				// opportunistically in case the target returned with a
-				// new NIC; resume regardless of the probe outcome.
+				// Traffic reappeared; verify the answering MAC still matches
+				// the original target instead of adopting a reassigned lease.
 				if mac, err := probe(); err != nil {
-					log.Printf("Target %s traffic reappeared but MAC refresh failed: %v", target, err)
-				} else if mac != nil {
-					engine.UpdateTargetMAC(mac)
+					log.Printf("Target %s traffic reappeared but MAC check failed: %v", target, err)
+				} else if len(mac) > 0 {
+					gotMAC := strings.ToLower(mac.String())
+					if expectedMAC != "" && gotMAC != expectedMAC {
+						tripMismatch(gotMAC)
+						continue
+					}
+					if expectedMAC == "" {
+						engine.UpdateTargetMAC(mac)
+						expectedMAC = gotMAC
+					}
 				}
 				closeResolver()
 				engine.Resume()
@@ -197,8 +248,16 @@ func Run(ctx context.Context, iface, target string, engine *spoofer.Engine, stat
 			if err != nil {
 				continue
 			}
-			if mac != nil {
-				engine.UpdateTargetMAC(mac)
+			if len(mac) > 0 {
+				gotMAC := strings.ToLower(mac.String())
+				if expectedMAC != "" && gotMAC != expectedMAC {
+					tripMismatch(gotMAC)
+					continue
+				}
+				if expectedMAC == "" {
+					engine.UpdateTargetMAC(mac)
+					expectedMAC = gotMAC
+				}
 			}
 			closeResolver()
 			engine.Resume()

@@ -34,11 +34,13 @@ type Summary struct {
 
 type Snapshot struct {
 	Summary
-	Intervals []analysis.Interval
-	Alerts    []analysis.Alert
-	Talkers   []analysis.IPStat      `json:",omitempty"`
-	Ports     []analysis.PortStat    `json:",omitempty"`
-	Domains   []analysis.DomainEntry `json:",omitempty"`
+	Intervals   []analysis.Interval
+	Alerts      []analysis.Alert
+	Talkers     []analysis.IPStat         `json:",omitempty"`
+	Ports       []analysis.PortStat       `json:",omitempty"`
+	Domains     []analysis.DomainEntry    `json:",omitempty"`
+	Devices     []analysis.Device         `json:",omitempty"`
+	DevicesMeta *analysis.FingerprintMeta `json:",omitempty"`
 }
 
 type Store struct {
@@ -123,7 +125,7 @@ func Open(path string, write bool) (*Store, error) {
 		}
 		version = 2
 	}
-	if version < 1 || version > 3 {
+	if version < 1 || version > 4 {
 		return nil, fmt.Errorf("unsupported history schema %d", version)
 	}
 	var appID int
@@ -144,6 +146,42 @@ func Open(path string, write bool) (*Store, error) {
 			return nil, err
 		}
 		version = 3
+	}
+	if write && version == 3 {
+		if _, err = s.db.Exec(`BEGIN;
+CREATE TABLE devices(
+ session_id INTEGER REFERENCES sessions ON DELETE CASCADE,
+ device_key TEXT NOT NULL,
+ mac TEXT NOT NULL DEFAULT '',
+ ip TEXT NOT NULL DEFAULT '',
+ ips TEXT NOT NULL DEFAULT '[]',
+ hostname TEXT NOT NULL DEFAULT '',
+ vendor_class TEXT NOT NULL DEFAULT '',
+ os_family TEXT NOT NULL DEFAULT '',
+ base_family TEXT NOT NULL DEFAULT '',
+ device_class TEXT NOT NULL DEFAULT '',
+ client TEXT NOT NULL DEFAULT '',
+ confidence INTEGER NOT NULL DEFAULT 0,
+ ja4 TEXT NOT NULL DEFAULT '',
+ ja3 TEXT NOT NULL DEFAULT '',
+ evidence TEXT NOT NULL DEFAULT '[]',
+ randomized_mac INTEGER NOT NULL DEFAULT 0,
+ is_router INTEGER NOT NULL DEFAULT 0,
+ conflict INTEGER NOT NULL DEFAULT 0,
+ min_ttl INTEGER NOT NULL DEFAULT 0,
+ max_ttl INTEGER NOT NULL DEFAULT 0,
+ first_ns INTEGER NOT NULL,
+ last_ns INTEGER NOT NULL,
+ bytes INTEGER NOT NULL DEFAULT 0,
+ packets INTEGER NOT NULL DEFAULT 0,
+ PRIMARY KEY(session_id, device_key)
+) WITHOUT ROWID;
+ALTER TABLE sessions ADD COLUMN devices_meta TEXT;
+PRAGMA user_version=4;
+COMMIT;`); err != nil {
+			return nil, err
+		}
+		version = 4
 	}
 	s.version = version
 	if write {
@@ -235,16 +273,88 @@ func (s *Store) Save(m Summary, b analysis.Batch) error {
 			return err
 		}
 	}
+	if len(b.Devices) > 0 {
+		devStmt, err := tx.Prepare(`INSERT INTO devices(
+			session_id,device_key,mac,ip,ips,hostname,vendor_class,os_family,base_family,
+			device_class,client,confidence,ja4,ja3,evidence,randomized_mac,is_router,conflict,
+			min_ttl,max_ttl,first_ns,last_ns,bytes,packets
+		) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+		ON CONFLICT(session_id,device_key) DO UPDATE SET
+			mac=excluded.mac, ip=excluded.ip, ips=excluded.ips, hostname=excluded.hostname,
+			vendor_class=excluded.vendor_class, os_family=excluded.os_family, base_family=excluded.base_family,
+			device_class=excluded.device_class, client=excluded.client, confidence=excluded.confidence,
+			ja4=excluded.ja4, ja3=excluded.ja3, evidence=excluded.evidence,
+			randomized_mac=excluded.randomized_mac, is_router=excluded.is_router, conflict=excluded.conflict,
+			min_ttl=excluded.min_ttl, max_ttl=excluded.max_ttl, first_ns=excluded.first_ns,
+			last_ns=excluded.last_ns, bytes=excluded.bytes, packets=excluded.packets`)
+		if err != nil {
+			return err
+		}
+		defer devStmt.Close()
+		for _, d := range b.Devices {
+			key := d.MAC
+			if key == "" {
+				key = d.IP
+			}
+			if key == "" {
+				continue
+			}
+			ipsJSON := "[]"
+			if len(d.IPs) > 0 {
+				raw, e := json.Marshal(d.IPs)
+				if e != nil {
+					return e
+				}
+				ipsJSON = string(raw)
+			}
+			evJSON := "[]"
+			if len(d.Evidence) > 0 {
+				raw, e := json.Marshal(d.Evidence)
+				if e != nil {
+					return e
+				}
+				evJSON = string(raw)
+			}
+			if _, err = devStmt.Exec(
+				m.ID, key, d.MAC, d.IP, ipsJSON, d.Hostname, d.VendorClass, d.OSFamily, d.BaseFamily,
+				d.Class, d.Client, d.Confidence, d.JA4, d.JA3, evJSON,
+				boolToInt(d.RandomizedMAC), boolToInt(d.IsRouter), boolToInt(d.Conflict),
+				d.MinTTL, d.MaxTTL, d.FirstSeen.UTC().UnixNano(), d.LastSeen.UTC().UnixNano(), d.Bytes, d.Packets,
+			); err != nil {
+				return err
+			}
+		}
+	}
 	protocols, err := json.Marshal(m.Protocols)
 	if err != nil {
 		return err
 	}
-	_, err = tx.Exec(`UPDATE sessions SET end_ns=?,status=?,bytes=?,packets=?,parse_errors=?,analysis_drops=?,
-		unplaced=?,missing=?,incomplete=?,protocols=? WHERE id=?`, m.End.UnixNano(), m.Status, m.Bytes, m.Packets, m.ParseErrors, m.AnalysisDrops, m.UnplacedPackets, m.MissingIntervals, m.Incomplete, string(protocols), m.ID)
+	if b.DevicesMeta != nil {
+		metaJSON, err := json.Marshal(b.DevicesMeta)
+		if err != nil {
+			return err
+		}
+		_, err = tx.Exec(`UPDATE sessions SET end_ns=?,status=?,bytes=?,packets=?,parse_errors=?,analysis_drops=?,
+			unplaced=?,missing=?,incomplete=?,protocols=?,devices_meta=? WHERE id=?`,
+			m.End.UnixNano(), m.Status, m.Bytes, m.Packets, m.ParseErrors, m.AnalysisDrops,
+			m.UnplacedPackets, m.MissingIntervals, m.Incomplete, string(protocols), string(metaJSON), m.ID)
+	} else {
+		_, err = tx.Exec(`UPDATE sessions SET end_ns=?,status=?,bytes=?,packets=?,parse_errors=?,analysis_drops=?,
+			unplaced=?,missing=?,incomplete=?,protocols=? WHERE id=?`,
+			m.End.UnixNano(), m.Status, m.Bytes, m.Packets, m.ParseErrors, m.AnalysisDrops,
+			m.UnplacedPackets, m.MissingIntervals, m.Incomplete, string(protocols), m.ID)
+	}
 	if err != nil {
 		return err
 	}
 	return tx.Commit()
+}
+
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
 }
 
 func (s *Store) summaries(tx *sql.Tx, id int64, since time.Time) ([]Summary, error) {
@@ -343,7 +453,68 @@ func (s *Store) Load(id int64) (Snapshot, error) {
 		}
 		snap.Alerts = append(snap.Alerts, a)
 	}
-	return snap, rows.Err()
+	if err = rows.Err(); err != nil {
+		return snap, err
+	}
+	if s.version >= 4 {
+		if err = s.readDevices(tx, id, &snap); err != nil {
+			return snap, err
+		}
+	}
+	return snap, nil
+}
+
+func (s *Store) readDevices(tx *sql.Tx, id int64, snap *Snapshot) error {
+	var meta sql.NullString
+	if err := tx.QueryRow("SELECT devices_meta FROM sessions WHERE id=?", id).Scan(&meta); err != nil {
+		return err
+	}
+	if meta.Valid {
+		snap.DevicesMeta = new(analysis.FingerprintMeta)
+		if err := json.Unmarshal([]byte(meta.String), snap.DevicesMeta); err != nil {
+			return fmt.Errorf("devices meta: %w", err)
+		}
+		snap.Devices = []analysis.Device{}
+	}
+	rows, err := tx.Query(`SELECT mac,ip,ips,hostname,vendor_class,os_family,base_family,
+		device_class,client,confidence,ja4,ja3,evidence,randomized_mac,is_router,conflict,
+		min_ttl,max_ttl,first_ns,last_ns,bytes,packets
+		FROM devices WHERE session_id=? ORDER BY last_ns DESC, device_key ASC`, id)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var d analysis.Device
+		var ipsRaw, evRaw string
+		var randInt, routerInt, conflictInt int
+		var firstNS, lastNS int64
+		if err = rows.Scan(
+			&d.MAC, &d.IP, &ipsRaw, &d.Hostname, &d.VendorClass, &d.OSFamily, &d.BaseFamily,
+			&d.Class, &d.Client, &d.Confidence, &d.JA4, &d.JA3, &evRaw,
+			&randInt, &routerInt, &conflictInt,
+			&d.MinTTL, &d.MaxTTL, &firstNS, &lastNS, &d.Bytes, &d.Packets,
+		); err != nil {
+			return err
+		}
+		d.RandomizedMAC = randInt != 0
+		d.IsRouter = routerInt != 0
+		d.Conflict = conflictInt != 0
+		d.FirstSeen = time.Unix(0, firstNS).UTC()
+		d.LastSeen = time.Unix(0, lastNS).UTC()
+		if ipsRaw != "" && ipsRaw != "[]" {
+			if err = json.Unmarshal([]byte(ipsRaw), &d.IPs); err != nil {
+				return fmt.Errorf("device ips: %w", err)
+			}
+		}
+		if evRaw != "" && evRaw != "[]" {
+			if err = json.Unmarshal([]byte(evRaw), &d.Evidence); err != nil {
+				return fmt.Errorf("device evidence: %w", err)
+			}
+		}
+		snap.Devices = append(snap.Devices, d)
+	}
+	return rows.Err()
 }
 
 func (s *Store) History(id int64, since time.Time, visit func(analysis.Interval) error) error {

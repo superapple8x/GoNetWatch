@@ -37,15 +37,25 @@ type AnalysisModel struct {
 	dnsNames         []string
 	alerts           []analysis.Alert
 
+	// Passive device fingerprinting (Passive inventory / MITM target context).
+	devices         analysis.FingerprintSnapshot
+	deviceOrder     []int
+	deviceSort      int
+	devicesRaw      bool
+	targetDevice    analysis.Device
+	hasTargetDevice bool
+
 	// Target liveness (MITM mode). targetOnline reflects the spoof
 	// state (not just raw silence): suspect-quiet shows as online until
 	// the supervisor confirms offline and pauses. Display only — the
 	// supervisor owns pause/resume.
-	targetTimeout time.Duration
-	targetOnline  bool
-	targetSuspect bool
-	targetIdle    time.Duration
-	isPaused      func() bool
+	targetTimeout  time.Duration
+	targetOnline   bool
+	targetSuspect  bool
+	targetMismatch bool
+	targetIdle     time.Duration
+	isPaused       func() bool
+	isMismatch     func() bool
 
 	// IPv6 MITM status (MITM mode only). Display-only snapshot of the spoof
 	// engine's learned target addresses.
@@ -87,6 +97,12 @@ func (m *AnalysisModel) SetPauseChecker(fn func() bool) {
 // overlay. Nil is allowed (passive display or IPv4-only builds).
 func (m *AnalysisModel) SetIPv6Status(fn func() (active bool, count int)) {
 	m.ipv6Status = fn
+}
+
+// SetMismatchChecker wires the MITM supervisor's sticky MAC-mismatch state
+// into the header badge and Target Profile strip. Nil is allowed.
+func (m *AnalysisModel) SetMismatchChecker(fn func() bool) {
+	m.isMismatch = fn
 }
 
 func (m *AnalysisModel) ApplySettings(s Settings) {

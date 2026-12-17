@@ -18,6 +18,7 @@ import (
 type mitmSession interface {
 	Apply(*session.Monitor)
 	IsPaused() bool
+	IsMismatch() bool
 	IPv6Status() (bool, int)
 	TargetTimeout() time.Duration
 	Close()
@@ -93,6 +94,7 @@ func (a *launcher) runRecording(ctx context.Context) {
 		d.ApplySettings(s)
 		if mitm != nil {
 			d.SetPauseChecker(mitm.IsPaused)
+			d.SetMismatchChecker(mitm.IsMismatch)
 			d.SetIPv6Status(mitm.IPv6Status)
 		}
 		err := runRecordingProgram(ctx, recording{dash: d, id: id, duration: duration})

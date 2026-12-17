@@ -22,6 +22,7 @@ const (
 // Config holds configuration for the anomaly detector.
 type Config struct {
 	DNS                DNSAlertConfig
+	Devices            DeviceAlertConfig
 	Fixed              bool
 	Baseline           int
 	BroadcastThreshold int           // Broadcasts per second
@@ -35,6 +36,7 @@ type Config struct {
 func DefaultConfig() Config {
 	return Config{
 		DNS:                DefaultDNSAlerts(),
+		Devices:            DefaultDeviceAlerts(),
 		Baseline:           30,
 		BroadcastThreshold: 50,
 		DoSThreshold:       500,
@@ -66,8 +68,9 @@ const maxAllAlerts = 4096
 
 // AnomalyDetector monitors network traffic for suspicious patterns.
 type AnomalyDetector struct {
-	dnsCooldown map[AnomalyType]time.Time
-	sequence    int64
+	dnsCooldown    map[AnomalyType]time.Time
+	deviceCooldown map[deviceAlertKey]time.Time
+	sequence       int64
 	open        map[string]Alert
 	changes     map[int64]Alert
 	overflow    bool

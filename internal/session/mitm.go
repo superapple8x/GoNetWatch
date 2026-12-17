@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"sync/atomic"
 	"time"
 
 	"gonetwatch/internal/analysis"
@@ -15,12 +16,13 @@ import (
 // capture session. Call Close when the session finishes to restore ARP/NDP
 // mappings and kernel forwarding settings in the proper order.
 type MITM struct {
-	Target  string
-	Gateway string
-	Engine  *spoofer.Engine
-	forward *spoofer.ForwardingState
-	cfg     supervisor.Config
-	quiet   bool
+	Target   string
+	Gateway  string
+	Engine   *spoofer.Engine
+	forward  *spoofer.ForwardingState
+	cfg      supervisor.Config
+	quiet    bool
+	mismatch atomic.Bool
 }
 
 // StartMITM initializes the spoofer, enables kernel IP forwarding, and starts
@@ -81,13 +83,26 @@ func (s *MITM) Apply(m *Monitor) {
 	m.TargetMAC = s.Engine.GetTargetMAC().String()
 	m.ObserveTargetIPv6 = func(ip string) { s.Engine.ObserveTargetIPv6(ip) }
 	m.OnStart = func(ctx context.Context, stats *analysis.TrafficStats) {
-		go supervisor.Run(ctx, m.Interface, s.Target, s.Engine, stats, s.cfg)
+		cfg := s.cfg
+		prev := cfg.OnMismatch
+		cfg.OnMismatch = func(expectedMAC, observedMAC string) {
+			s.mismatch.Store(true)
+			if prev != nil {
+				prev(expectedMAC, observedMAC)
+			}
+		}
+		go supervisor.Run(ctx, m.Interface, s.Target, s.Engine, stats, cfg)
 	}
 }
 
 // IsPaused reports whether target-liveness supervision has paused spoofing.
 func (s *MITM) IsPaused() bool {
 	return s != nil && s.Engine != nil && s.Engine.IsPaused()
+}
+
+// IsMismatch reports whether the supervisor paused spoofing due to a target MAC mismatch.
+func (s *MITM) IsMismatch() bool {
+	return s != nil && s.mismatch.Load()
 }
 
 // IPv6Status reports whether IPv6 NDP spoofing is active and how many target

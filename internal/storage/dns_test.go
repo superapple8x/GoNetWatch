@@ -38,7 +38,7 @@ func TestDNSMigrationAndRetention(t *testing.T) {
 			continue
 		}
 		defer db.Close()
-		if db.version != 3 {
+		if db.version != 4 {
 			t.Fatal(db.version)
 		}
 		m := Summary{Start: time.Now().Add(-24 * time.Hour)}

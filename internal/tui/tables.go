@@ -248,8 +248,8 @@ func (m AnalysisModel) tableData() ([]tableRow, string) {
 	var rows []tableRow
 	var summary string
 	w := m.contentWidth() - 2
-	switch m.tab {
-	case 1:
+	switch m.currentTab().kind {
+	case tabDevices, tabTraffic:
 		rows = m.trafficRows(w)
 		summary = "Sent ↓"
 		if m.sortName {
@@ -258,11 +258,11 @@ func (m AnalysisModel) tableData() ([]tableRow, string) {
 		if m.activeOnly {
 			summary += "   Active only"
 		}
-	case 2:
+	case tabProtocols:
 		rows = m.portRows(w)
-	case 3:
+	case tabDomains:
 		rows, summary = m.domainRows(w)
-	case 4:
+	case tabAlerts:
 		for i := len(m.alerts) - 1; i >= 0; i-- {
 			a := m.alerts[i]
 			stamp := a.Timestamp.Format("15:04:05")
@@ -288,14 +288,17 @@ func (m AnalysisModel) rows() []tableRow { rows, _ := m.tableData(); return rows
 // rowCount returns the number of rows on the current tab without formatting
 // off-screen styled strings when no text filter is active.
 func (m AnalysisModel) rowCount() int {
+	if m.showDevices() {
+		return len(m.deviceOrder)
+	}
 	if m.showDNS() {
 		return len(m.dnsNames)
 	}
 	if m.filter != "" {
 		return len(m.rows())
 	}
-	switch m.tab {
-	case 1:
+	switch m.currentTab().kind {
+	case tabDevices, tabTraffic:
 		if !m.activeOnly {
 			return len(m.topTalkers)
 		}
@@ -306,7 +309,7 @@ func (m AnalysisModel) rowCount() int {
 			}
 		}
 		return n
-	case 2:
+	case tabProtocols:
 		known, other := 0, 0
 		for _, p := range m.portStats {
 			if analysis.GetServiceName(p.Port) == strconv.Itoa(p.Port) {
@@ -322,9 +325,9 @@ func (m AnalysisModel) rowCount() int {
 			}
 		}
 		return known
-	case 3:
+	case tabDomains:
 		return len(m.rows())
-	case 4:
+	case tabAlerts:
 		return len(m.alerts)
 	default:
 		return 0
@@ -346,6 +349,9 @@ func (m AnalysisModel) protocolLines(w int) []string {
 
 func (m AnalysisModel) pageSize() int {
 	n := m.height - 8
+	if m.showDevices() && m.contentWidth() >= 54 {
+		n--
+	}
 	if m.showDNS() {
 		if m.fullscreen {
 			n += 2
@@ -355,45 +361,55 @@ func (m AnalysisModel) pageSize() int {
 	if m.height >= 22 {
 		n--
 	}
-	if m.tab == 2 {
+	if m.currentTab().kind == tabProtocols {
 		n -= len(m.protocols) + 2
 	}
 	return max(1, n)
 }
 
 func (m AnalysisModel) tableView(w, height int) []string {
+	if m.showDevices() {
+		return m.devicesView(w, height)
+	}
 	if m.showDNS() {
 		return m.dnsView(w, height)
 	}
-	title := tabs[m.tab]
+	kind := m.currentTab().kind
+	title := m.currentTab().label
+	if m.showTraffic() {
+		title = "Traffic"
+		if kind == tabDevices && m.devices.Devices != nil {
+			title = "Traffic · raw IPs"
+		}
+	}
 	heading := "Time       Event"
 	var lines []string
-	switch m.tab {
-	case 1:
+	switch kind {
+	case tabDevices, tabTraffic:
 		heading = trafficLine(w-2, "Address", "Sent", "In + out", "Share", 0)
-	case 2:
+	case tabProtocols:
 		lines = append(lines, text.Bold(true).Render("Transport protocols"))
 		lines = append(lines, m.protocolLines(w)...)
 		lines = append(lines, "")
 		title = "Service ports"
 		heading = " Port   Service          Volume    Share"
-	case 3:
+	case tabDomains:
 		heading = pad("Domain", w-27) + "  Type    Count   Last     "
 		if m.raw {
 			title = "Raw log · recent 50"
 			heading = "Time      Type   Name"
 		}
-	case 4:
+	case tabAlerts:
 		title = "Alert history"
 	}
 
 	// Fast viewport-only path for unfiltered Traffic and Alerts tabs: only
 	// format the visible slice instead of styling and building details for all rows.
-	if m.filter == "" && (m.tab == 1 || m.tab == 4) {
+	if m.filter == "" && (m.showTraffic() || kind == tabAlerts) {
 		var total int
 		var summary string
 		var talkers []analysis.IPStat
-		if m.tab == 1 {
+		if m.showTraffic() {
 			talkers = m.orderedTalkers()
 			total = len(talkers)
 			summary = "Sent ↓"
@@ -418,7 +434,7 @@ func (m AnalysisModel) tableView(w, height int) []string {
 		rowW := w - 2
 		for i := start; i < min(start+n, total); i++ {
 			var textLine string
-			if m.tab == 1 {
+			if m.showTraffic() {
 				textLine = m.formatTrafficRow(rowW, talkers[i], false).line
 			} else {
 				a := m.alerts[len(m.alerts)-1-i]
@@ -443,7 +459,7 @@ func (m AnalysisModel) tableView(w, height int) []string {
 	lines = append(lines, split(title, dim.Render(clip(summary, w-21)), w), dim.Render("  "+heading), rule(w))
 	if len(rows) == 0 {
 		empty := "No entries"
-		if m.tab == 3 && len(m.domainLog) > 0 && m.filter == "" {
+		if kind == tabDomains && len(m.domainLog) > 0 && m.filter == "" {
 			empty = "Background lookups hidden · r raw log"
 		}
 		return append(lines, dim.Render("  "+empty))

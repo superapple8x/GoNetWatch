@@ -18,17 +18,21 @@ func (m *AnalysisModel) refreshCommon() {
 	m.totalPackets = m.stats.GetTotalPackets()
 	m.rejected, m.dropped = m.stats.LossCounts()
 	m.alerts = m.stats.GetAlerts()
-	if m.mitmTarget != "" {
+	if m.isMITM() {
 		m.targetIdle = m.stats.GetIdleDuration(m.mitmTarget)
 		timeout := m.targetTimeout
 		if timeout <= 0 {
 			timeout = supervisor.DefaultTargetTimeout
 		}
 		m.targetOnline = m.isPaused == nil || !m.isPaused()
+		m.targetMismatch = m.isMismatch != nil && m.isMismatch()
 		m.targetSuspect = m.targetOnline && m.targetIdle >= timeout
 		if m.ipv6Status != nil {
 			m.ipv6Active, m.ipv6Count = m.ipv6Status()
 		}
+		m.targetDevice, m.hasTargetDevice = m.stats.TargetDeviceProfile()
+	} else {
+		m.devices = m.stats.FingerprintSnapshot(time.Now())
 	}
 }
 
@@ -47,20 +51,29 @@ func (m *AnalysisModel) refresh() {
 		m.metrics = m.stats.GetOverviewMetrics()
 		return
 	}
-	switch m.tab {
-	case 0:
+	switch m.currentTab().kind {
+	case tabOverview:
 		m.metrics = m.stats.GetOverviewMetrics()
-		m.topTalkers = m.stats.GetTopTalkers(5)
+		if m.isMITM() || m.devices.Devices == nil {
+			m.topTalkers = m.stats.GetTopTalkers(5)
+		}
 		m.refreshProtocols()
-	case 1:
+	case tabDevices:
+		if m.showDevices() {
+			m.orderDevices(m.selectedDeviceKey())
+		} else {
+			m.metrics.IPBps = m.stats.GetIPBps()
+			m.topTalkers = m.stats.GetTopTalkers(100)
+		}
+	case tabTraffic:
 		m.metrics.IPBps = m.stats.GetIPBps()
 		m.topTalkers = m.stats.GetTopTalkers(100)
-	case 2:
+	case tabProtocols:
 		m.portStats = m.stats.GetTopPorts(50)
 		m.refreshProtocols()
-	case 3:
+	case tabDomains:
 		m.refreshDomains()
-	case 4:
+	case tabAlerts:
 		// Alerts and header counters already refreshed in refreshCommon.
 	}
 }
@@ -74,6 +87,9 @@ func (m *AnalysisModel) refreshAll() {
 	m.portStats = m.stats.GetTopPorts(50)
 	m.refreshProtocols()
 	m.refreshDomains()
+	if !m.isMITM() && m.devices.Devices != nil {
+		m.orderDevices(m.selectedDeviceKey())
+	}
 }
 
 func (m AnalysisModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -116,6 +132,8 @@ func (m AnalysisModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.offset = 0
 			if m.showDNS() {
 				m.orderDNS("")
+			} else if m.showDevices() {
+				m.orderDevices("")
 			}
 			return m, nil
 		}
@@ -126,6 +144,7 @@ func (m AnalysisModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return m, nil
 		}
+		tabKind := m.currentTab().kind
 		switch k {
 		case "?":
 			m.overlay = "Keyboard shortcuts"
@@ -135,20 +154,28 @@ func (m AnalysisModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.refresh()
 			}
 		case "f":
-			if m.tab == 0 || m.showDNS() {
+			if tabKind == tabOverview || m.showDNS() {
 				m.fullscreen = !m.fullscreen
 			}
 		case "m":
-			if m.tab == 0 {
+			if tabKind == tabOverview {
 				m.smooth = !m.smooth
 			}
 		case "a":
-			if m.tab == 1 {
+			if m.showTraffic() {
 				m.activeOnly = !m.activeOnly
 				m.offset = 0
 			}
 		case "r", "d", "l":
-			if m.tab == 3 {
+			if tabKind == tabDevices && k == "r" && m.devices.Devices != nil {
+				m.devicesRaw = !m.devicesRaw
+				m.offset = 0
+				if m.showDevices() {
+					m.orderDevices("")
+				} else if !m.frozen && m.stats != nil {
+					m.refresh()
+				}
+			} else if tabKind == tabDomains {
 				switch k {
 				case "r":
 					m.raw = !m.raw
@@ -166,12 +193,19 @@ func (m AnalysisModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.offset = 0
 			}
 		case "o":
-			if m.tab == 2 {
+			if tabKind == tabProtocols {
 				m.otherPorts = !m.otherPorts
 				m.offset = 0
 			}
 		case "enter":
-			if m.tab != 0 {
+			if tabKind != tabOverview {
+				if m.showDevices() {
+					if m.offset < len(m.deviceOrder) {
+						d := m.devices.Devices[m.deviceOrder[m.offset]]
+						m.overlay, m.snapshot = "Device details", m.deviceDetails(d)
+					}
+					break
+				}
 				if m.showDNS() {
 					if m.offset < len(m.dnsNames) {
 						m.overlay, m.snapshot = "Domain details", m.dnsDetails(m.dnsNames[m.offset])
@@ -184,7 +218,11 @@ func (m AnalysisModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					if row.toggle {
 						m.otherPorts = !m.otherPorts
 					} else {
-						m.overlay, m.snapshot = tabs[m.tab]+" details", row.detail
+						detailTitle := m.currentTab().label
+						if m.showTraffic() {
+							detailTitle = "Traffic"
+						}
+						m.overlay, m.snapshot = detailTitle+" details", row.detail
 					}
 				}
 			}
@@ -207,29 +245,34 @@ func (m AnalysisModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 			}
 		case "tab", "right", "shift+tab", "left", "1", "2", "3", "4", "5":
+			nTabs := len(m.modeTabs())
 			switch k {
 			case "tab", "right":
-				m.tab = (m.tab + 1) % len(tabs)
+				m.tab = (m.tab + 1) % nTabs
 			case "shift+tab", "left":
-				m.tab = (m.tab + len(tabs) - 1) % len(tabs)
+				m.tab = (m.tab + nTabs - 1) % nTabs
 			default:
 				m.tab = int(k[0] - '1')
 			}
 			m.offset, m.filter = 0, ""
 			m.dnsNames = nil
-			if m.frozen && m.showDNS() {
-				m.orderDNS("")
+			if m.frozen {
+				if m.showDNS() {
+					m.orderDNS("")
+				} else if m.showDevices() {
+					m.orderDevices("")
+				}
 			}
 			m.fullscreen = false
 			if !m.frozen && m.stats != nil {
 				m.refresh()
 			}
 		case "g":
-			if m.tab == 0 {
+			if tabKind == tabOverview {
 				m.graph = (m.graph + 1) % 3
 			}
 		case "w":
-			if m.tab == 0 {
+			if tabKind == tabOverview {
 				m.span = (m.span + 1) % len(spans)
 			} else if m.showDNS() {
 				m.dnsSpan = (m.dnsSpan + 1) % len(spans)
@@ -245,12 +288,16 @@ func (m AnalysisModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.dnsSort = (m.dnsSort + 1) % 4
 				m.offset = 0
 				m.orderDNS("")
-			} else if m.tab == 1 {
+			} else if m.showDevices() {
+				m.deviceSort = (m.deviceSort + 1) % 4
+				m.offset = 0
+				m.orderDevices("")
+			} else if m.showTraffic() {
 				m.sortName = !m.sortName
 				m.offset = 0
 			}
 		case "/":
-			if m.tab != 0 {
+			if tabKind != tabOverview {
 				m.filtering = true
 			}
 		case "esc":
@@ -261,11 +308,13 @@ func (m AnalysisModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.filter, m.offset, m.fullscreen = "", 0, false
 			if m.showDNS() {
 				m.orderDNS("")
+			} else if m.showDevices() {
+				m.orderDevices("")
 			}
 		case "up", "k":
 			m.offset = max(0, m.offset-1)
 		case "down", "j":
-			if m.tab != 0 {
+			if tabKind != tabOverview {
 				m.offset++
 			}
 		case "pgup":
@@ -283,7 +332,7 @@ func (m AnalysisModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 func (m *AnalysisModel) clampSelection() {
-	if m.tab != 0 && m.offset > 0 {
+	if m.currentTab().kind != tabOverview && m.offset > 0 {
 		m.offset = max(0, min(m.offset, m.rowCount()-1))
 	}
 }

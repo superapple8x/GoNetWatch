@@ -161,9 +161,9 @@ func TestMITMTargetDirection(t *testing.T) {
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	script := `#!/bin/sh
 ts=$(date +%s.%N)
-printf '%s\t1000\t198.51.100.10\t192.168.100.240\t443\t54321\t\t\t\t\t\taa:bb:cc:dd:ee:ff\t\t\t\t\tbb:bb:bb:bb:bb:bb\t\t\t\t\t\t\t\t\n' "$ts"
-printf '%s\t400\t192.168.100.240\t198.51.100.10\t54321\t443\t\t\t\t\t\taa:bb:cc:dd:ee:ff\t\t\t\t\taa:bb:cc:dd:ee:ff\t\t\t\t\t\t\t\t\n' "$ts"
-printf '%s\t250\t198.51.100.20\t198.51.100.30\t80\t50000\t\t\t\t\t\taa:bb:cc:dd:ee:ff\t\t\t\t\tcc:cc:cc:cc:cc:cc\t\t\t\t\t\t\t\t\n' "$ts"
+printf '%s\t1000\t198.51.100.10\t192.168.100.240\t443\t54321\t\t\t\t\t\taa:bb:cc:dd:ee:ff\t\t\t\t\tbb:bb:bb:bb:bb:bb\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\n' "$ts"
+printf '%s\t400\t192.168.100.240\t198.51.100.10\t54321\t443\t\t\t\t\t\taa:bb:cc:dd:ee:ff\t\t\t\t\taa:bb:cc:dd:ee:ff\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\n' "$ts"
+printf '%s\t250\t198.51.100.20\t198.51.100.30\t80\t50000\t\t\t\t\t\taa:bb:cc:dd:ee:ff\t\t\t\t\tcc:cc:cc:cc:cc:cc\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\n' "$ts"
 exec /bin/sleep 30
 `
 	if err := os.WriteFile(filepath.Join(dir, "tshark"), []byte(script), 0700); err != nil {
@@ -226,11 +226,11 @@ func TestMITMTargetIPv6Learning(t *testing.T) {
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	script := `#!/bin/sh
 ts=$(date +%s.%N)
-printf '%s\t500\t\t\t443\t54321\t\t\t\t\t\taa:bb:cc:dd:ee:01\t\t\t2606:4700::1\t2001:db8::abcd\t11:22:33:44:55:66\t\t\t\t\t\t\t\t\n' "$ts"
+printf '%s\t500\t\t\t443\t54321\t\t\t\t\t\taa:bb:cc:dd:ee:01\t\t\t2606:4700::1\t2001:db8::abcd\t11:22:33:44:55:66\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\n' "$ts"
 sleep 0.4
-printf '%s\t900\t\t\t54321\t443\t\t\t\t\t\t11:22:33:44:55:66\t\t\t2001:db8::abcd\t2606:4700::1\taa:bb:cc:dd:ee:01\t\t\t\t\t\t\t\t\n' "$ts"
-printf '%s\t1200\t\t\t443\t54321\t\t\t\t\t\taa:bb:cc:dd:ee:01\t\t\t2606:4700::1\t2001:db8::abcd\t11:22:33:44:55:66\t\t\t\t\t\t\t\t\n' "$ts"
-printf '%s\t100\t\t\t\t\t5353\t5353\t\t\t\t33:33:00:00:00:fb\t\t\tfe80::1234\tff02::fb\taa:bb:cc:dd:ee:01\t\t\t\t\t\t\t\t\n' "$ts"
+printf '%s\t900\t\t\t54321\t443\t\t\t\t\t\t11:22:33:44:55:66\t\t\t2001:db8::abcd\t2606:4700::1\taa:bb:cc:dd:ee:01\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\n' "$ts"
+printf '%s\t1200\t\t\t443\t54321\t\t\t\t\t\taa:bb:cc:dd:ee:01\t\t\t2606:4700::1\t2001:db8::abcd\t11:22:33:44:55:66\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\n' "$ts"
+printf '%s\t100\t\t\t\t\t5353\t5353\t\t\t\t33:33:00:00:00:fb\t\t\tfe80::1234\tff02::fb\taa:bb:cc:dd:ee:01\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\n' "$ts"
 exec /bin/sleep 30
 `
 	if err := os.WriteFile(filepath.Join(dir, "tshark"), []byte(script), 0700); err != nil {
@@ -317,7 +317,7 @@ func TestDisplaySuppressesLogs(t *testing.T) {
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	script := `#!/bin/sh
 ts=$(date +%s.%N)
-printf '%s\t100\t192.0.2.1\t192.0.2.2\t\t\t40000\t53\tapp.example\t\t\taa:bb:cc:dd:ee:ff\t\t\t\t\tbb:bb:cc:dd:ee:ff\t0x0000\tFalse\t0\tFalse\t\t1\t1\t0x0001\n' "$ts"
+printf '%s\t100\t192.0.2.1\t192.0.2.2\t\t\t40000\t53\tapp.example\t\t\taa:bb:cc:dd:ee:ff\t\t\t\t\tbb:bb:cc:dd:ee:ff\t0x0000\tFalse\t0\tFalse\t\t1\t1\t0x0001\t\t\t\t\t\t\t\t\t\t\t\t\t\t\n' "$ts"
 exec /bin/sleep 30
 `
 	if err := os.WriteFile(filepath.Join(dir, "tshark"), []byte(script), 0700); err != nil {
@@ -408,13 +408,13 @@ t1=$(awk -v t="$t0" 'BEGIN { printf "%.9f", t + 0.015 }')
 t2=$(awk -v t="$t0" 'BEGIN { printf "%.9f", t + 0.020 }')
 t3=$(awk -v t="$t0" 'BEGIN { printf "%.9f", t + 0.025 }')
 t4=$(awk -v t="$t0" 'BEGIN { printf "%.9f", t + 0.030 }')
-printf '%s\t90\t192.168.100.240\t1.1.1.1\t\t\t40000\t53\tmitm-app.example\t\t\t11:22:33:44:55:66\t\t\t\t\taa:bb:cc:dd:ee:01\t0x0001\tFalse\t0\tFalse\t\t1\t1\t0x0001\n' "$t0"
-printf '%s\t120\t1.1.1.1\t192.168.100.240\t\t\t53\t40000\tmitm-app.example\t\t\taa:bb:cc:dd:ee:01\t\t\t\t\t11:22:33:44:55:66\t0x0001\tTrue\t0\tFalse\t0\t1\t1\t0x0001\n' "$t1"
-printf '%s\t120\t1.1.1.1\t192.168.100.240\t\t\t53\t40001\tfail.example\t\t\taa:bb:cc:dd:ee:01\t\t\t\t\t11:22:33:44:55:66\t0x0002\tTrue\t0\tFalse\t2\t1\t1\t0x0001\n' "$t2"
-printf '%s\t120\t1.1.1.1\t192.168.100.240\t\t\t53\t40002\tfail.example\t\t\taa:bb:cc:dd:ee:01\t\t\t\t\t11:22:33:44:55:66\t0x0003\tTrue\t0\tFalse\t2\t1\t1\t0x0001\n' "$t3"
-printf '%s\t120\t1.1.1.1\t192.168.100.240\t\t\t53\t40003\tfail.example\t\t\taa:bb:cc:dd:ee:01\t\t\t\t\t11:22:33:44:55:66\t0x0004\tTrue\t0\tFalse\t2\t1\t1\t0x0001\n' "$t4"
-printf '%s\t120\t192.168.100.1\t192.168.100.209\t\t\t53\t50000\thost-leak.example\t\t\t00:11:22:33:44:55\t\t\t\t\t11:22:33:44:55:66\t0x0099\tTrue\t0\tFalse\t3\t1\t1\t0x0001\n' "$t4"
-printf '%s\t120\t192.168.100.209\t93.184.216.34\t50001\t443\t\t\t\thost-sni.example\t\t11:22:33:44:55:66\t\t\t\t\t00:11:22:33:44:55\t\t\t\t\t\t\t\t\n' "$t4"
+printf '%s\t90\t192.168.100.240\t1.1.1.1\t\t\t40000\t53\tmitm-app.example\t\t\t11:22:33:44:55:66\t\t\t\t\taa:bb:cc:dd:ee:01\t0x0001\tFalse\t0\tFalse\t\t1\t1\t0x0001\t64\tTrue\t\t\t\t\t\t\t\t\t\t\t\t\n' "$t0"
+printf '%s\t120\t1.1.1.1\t192.168.100.240\t\t\t53\t40000\tmitm-app.example\t\t\taa:bb:cc:dd:ee:01\t\t\t\t\t11:22:33:44:55:66\t0x0001\tTrue\t0\tFalse\t0\t1\t1\t0x0001\t57\tTrue\t\t\t\t\t\t\t\t\t\t\t\t\n' "$t1"
+printf '%s\t120\t1.1.1.1\t192.168.100.240\t\t\t53\t40001\tfail.example\t\t\taa:bb:cc:dd:ee:01\t\t\t\t\t11:22:33:44:55:66\t0x0002\tTrue\t0\tFalse\t2\t1\t1\t0x0001\t57\tTrue\t\t\t\t\t\t\t\t\t\t\t\t\n' "$t2"
+printf '%s\t120\t1.1.1.1\t192.168.100.240\t\t\t53\t40002\tfail.example\t\t\taa:bb:cc:dd:ee:01\t\t\t\t\t11:22:33:44:55:66\t0x0003\tTrue\t0\tFalse\t2\t1\t1\t0x0001\t57\tTrue\t\t\t\t\t\t\t\t\t\t\t\t\n' "$t3"
+printf '%s\t120\t1.1.1.1\t192.168.100.240\t\t\t53\t40003\tfail.example\t\t\taa:bb:cc:dd:ee:01\t\t\t\t\t11:22:33:44:55:66\t0x0004\tTrue\t0\tFalse\t2\t1\t1\t0x0001\t57\tTrue\t\t\t\t\t\t\t\t\t\t\t\t\n' "$t4"
+printf '%s\t120\t192.168.100.1\t192.168.100.209\t\t\t53\t50000\thost-leak.example\t\t\t00:11:22:33:44:55\t\t\t\t\t11:22:33:44:55:66\t0x0099\tTrue\t0\tFalse\t3\t1\t1\t0x0001\t64\tTrue\t\t\t\t\t\t\t\t\t\t\t\t\n' "$t4"
+printf '%s\t120\t192.168.100.209\t93.184.216.34\t50001\t443\t\t\t\thost-sni.example\t\t11:22:33:44:55:66\t\t\t\t\t00:11:22:33:44:55\t\t\t\t\t\t\t\t\t64\tTrue\t\t0x0018\t501\t\t\t\t\t\t\t\t\t\n' "$t4"
 exec /bin/sleep 30
 `
 	if err := os.WriteFile(filepath.Join(dir, "tshark"), []byte(script), 0700); err != nil {
@@ -480,5 +480,126 @@ exec /bin/sleep 30
 	rawDB, err := os.ReadFile(dbPath)
 	if err != nil || bytes.Contains(rawDB, []byte("mitm-app.example")) {
 		t.Fatalf("expected aggregate-only SQLite DB in MITM mode, err=%v", err)
+	}
+}
+
+func TestSessionFingerprintingPassiveAndMITM(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	// 39-field TSV: DHCP DISCOVER from pixel-7 + Windows SYN from target + gateway downlink.
+	script := `#!/bin/sh
+t0=$(date +%s.%N)
+printf '%s\t320\t0.0.0.0\t255.255.255.255\t\t\t68\t67\t\t\t\tff:ff:ff:ff:ff:ff\t\t\t\t\t00:aa:bb:cc:dd:01\t\t\t\t\t\t\t\t\t64\tFalse\t\t\t\t\t\t\t\t1\t00:aa:bb:cc:dd:01\tandroid-dhcp-14\tpixel-7\t\n' "$t0"
+printf '%s\t66\t192.168.100.240\t142.250.190.46\t51234\t443\t\t\t\t\t\t11:22:33:44:55:66\t\t\t\t\taa:bb:cc:dd:ee:01\t\t\t\t\t\t\t\t\t128\tTrue\t\t0x0002\t64240\t020405b40103030701010402\t\t\t\t\t\t\t\t\n' "$t0"
+printf '%s\t1400\t142.250.190.46\t192.168.100.240\t443\t51234\t\t\t\t\t\taa:bb:cc:dd:ee:01\t\t\t\t\t11:22:33:44:55:66\t\t\t\t\t\t\t\t\t57\tTrue\t\t0x0010\t501\t\t\t\t\t\t\t\t\t\n' "$t0"
+exec /bin/sleep 30
+`
+	if err := os.WriteFile(filepath.Join(dir, "tshark"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Passive session sees all devices (pixel-7 Android via DHCP + target Windows + gateway router).
+	opts := config.Default()
+	opts.Storage.Enabled = false
+	var passiveSnap analysis.FingerprintSnapshot
+	_, err := Run(context.Background(), Monitor{
+		Interface: "fixture",
+		Options:   opts,
+		Display: func(ctx context.Context, stats *analysis.TrafficStats) (bool, error) {
+			deadline := time.Now().Add(3 * time.Second)
+			for time.Now().Before(deadline) {
+				passiveSnap = stats.FingerprintSnapshot(time.Now())
+				if len(passiveSnap.Devices) >= 2 {
+					return false, nil
+				}
+				time.Sleep(25 * time.Millisecond)
+			}
+			return false, fmt.Errorf("timed out waiting for passive devices: %+v", passiveSnap)
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if passiveSnap.Families["Android"] != 1 {
+		t.Fatalf("expected Android device in passive snapshot, got %+v", passiveSnap)
+	}
+
+	// 2. MITM session scoped strictly to targetMAC sees ONLY the Windows target (excludes pixel-7 and gateway).
+	var mitmSnap analysis.FingerprintSnapshot
+	var targetProfile analysis.Device
+	var hasTarget bool
+	_, err = Run(context.Background(), Monitor{
+		Interface: "fixture",
+		Target:    "192.168.100.240",
+		TargetMAC: "aa:bb:cc:dd:ee:01",
+		Options:   opts,
+		Display: func(ctx context.Context, stats *analysis.TrafficStats) (bool, error) {
+			deadline := time.Now().Add(3 * time.Second)
+			for time.Now().Before(deadline) {
+				mitmSnap = stats.FingerprintSnapshot(time.Now())
+				targetProfile, hasTarget = stats.TargetDeviceProfile()
+				if hasTarget && targetProfile.OSFamily == "Windows" {
+					return false, nil
+				}
+				time.Sleep(25 * time.Millisecond)
+			}
+			return false, fmt.Errorf("timed out waiting for MITM target profile: snap=%+v prof=%+v", mitmSnap, targetProfile)
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(mitmSnap.Devices) != 1 || targetProfile.MAC != "aa:bb:cc:dd:ee:01" || targetProfile.OSFamily != "Windows" {
+		t.Fatalf("unexpected MITM fingerprint snapshot: %+v profile=%+v", mitmSnap, targetProfile)
+	}
+
+	// 3. Export with storage enabled persists devices into SQLite schema 4 and reloads them on Snapshot.
+	optsStore := config.Default()
+	optsStore.Storage.Enabled = true
+	dbPath := filepath.Join(dir, "fp.db")
+	snapStored, err := Run(context.Background(), Monitor{
+		Interface: "fixture",
+		DB:        dbPath,
+		Options:   optsStore,
+		Export:    true,
+		Display: func(ctx context.Context, stats *analysis.TrafficStats) (bool, error) {
+			deadline := time.Now().Add(3 * time.Second)
+			for time.Now().Before(deadline) {
+				if len(stats.FingerprintSnapshot(time.Now()).Devices) >= 2 {
+					return false, nil
+				}
+				time.Sleep(25 * time.Millisecond)
+			}
+			return false, fmt.Errorf("timed out waiting for stored passive devices")
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snapStored == nil || snapStored.DevicesMeta == nil || len(snapStored.Devices) < 2 {
+		t.Fatalf("expected persisted devices on snapshot, got %+v", snapStored)
+	}
+
+	// 4. Export with storage disabled populates Snapshot.Devices directly from memory.
+	snapMem, err := Run(context.Background(), Monitor{
+		Interface: "fixture",
+		Options:   opts, // Storage.Enabled = false
+		Export:    true,
+		Display: func(ctx context.Context, stats *analysis.TrafficStats) (bool, error) {
+			deadline := time.Now().Add(3 * time.Second)
+			for time.Now().Before(deadline) {
+				if len(stats.FingerprintSnapshot(time.Now()).Devices) >= 2 {
+					return false, nil
+				}
+				time.Sleep(25 * time.Millisecond)
+			}
+			return false, fmt.Errorf("timed out waiting for in-memory passive devices")
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snapMem == nil || snapMem.DevicesMeta == nil || len(snapMem.Devices) < 2 {
+		t.Fatalf("expected in-memory devices on no-storage snapshot, got %+v", snapMem)
 	}
 }
