@@ -81,7 +81,7 @@ func (s *MITM) Apply(m *Monitor) {
 	m.Filter = fmt.Sprintf("not ether src %s", s.Engine.HostMAC.String())
 	m.Target = s.Target
 	m.TargetMAC = s.Engine.GetTargetMAC().String()
-	m.ObserveTargetIPv6 = func(ip string) { s.Engine.ObserveTargetIPv6(ip) }
+	m.ObserveTargetIPv6 = s.Engine.ObserveTargetIPv6
 	m.OnStart = func(ctx context.Context, stats *analysis.TrafficStats) {
 		cfg := s.cfg
 		prev := cfg.OnMismatch

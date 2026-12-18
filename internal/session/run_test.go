@@ -255,10 +255,11 @@ exec /bin/sleep 30
 		Target:    target,
 		TargetMAC: targetMAC,
 		Options:   opts,
-		ObserveTargetIPv6: func(ip string) {
+		ObserveTargetIPv6: func(ip string) bool {
 			mu.Lock()
 			observed = append(observed, ip)
 			mu.Unlock()
+			return true
 		},
 		Export: true,
 		Display: func(ctx context.Context, stats *analysis.TrafficStats) (bool, error) {
@@ -311,6 +312,58 @@ exec /bin/sleep 30
 	}
 	if snapDown != 1200 || snapUp != 1000 {
 		t.Fatalf("snapshot interval totals = (%d, %d), want (1200, 1000)", snapDown, snapUp)
+	}
+}
+
+func TestMITMTargetIPv6RejectsOffLink(t *testing.T) {
+	const (
+		targetMAC = "aa:bb:cc:dd:ee:01"
+		target    = "192.168.100.240"
+	)
+	dir := t.TempDir()
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	// Frame 1: spoofed target MAC with an off-link global IPv6 (2606:4700::9999).
+	// Frame 2: downlink traffic destined for 2606:4700::9999 (must NOT be attributed as target download).
+	// Frame 3: legitimate on-link IPv6 upload (2001:db8::abcd).
+	script := `#!/bin/sh
+ts=$(date +%s.%N)
+printf '%s\t777\t\t\t54321\t443\t\t\t\t\t\t11:22:33:44:55:66\t\t\t2606:4700::9999\t2606:4700::1\taa:bb:cc:dd:ee:01\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\n' "$ts"
+printf '%s\t888\t\t\t443\t54321\t\t\t\t\t\taa:bb:cc:dd:ee:01\t\t\t2606:4700::1\t2606:4700::9999\t11:22:33:44:55:66\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\n' "$ts"
+printf '%s\t900\t\t\t54321\t443\t\t\t\t\t\t11:22:33:44:55:66\t\t\t2001:db8::abcd\t2606:4700::1\taa:bb:cc:dd:ee:01\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\n' "$ts"
+exec /bin/sleep 30
+`
+	if err := os.WriteFile(filepath.Join(dir, "tshark"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	opts := config.Default()
+	opts.Storage.Enabled = false
+	var down, up int64
+	_, err := Run(context.Background(), Monitor{
+		Interface: "fixture",
+		Target:    target,
+		TargetMAC: targetMAC,
+		Options:   opts,
+		ObserveTargetIPv6: func(ip string) bool {
+			return strings.HasPrefix(ip, "2001:db8::")
+		},
+		Display: func(ctx context.Context, stats *analysis.TrafficStats) (bool, error) {
+			deadline := time.Now().Add(3 * time.Second)
+			for time.Now().Before(deadline) {
+				down, up = stats.DirectionTotals()
+				if up >= 900 {
+					return false, nil
+				}
+				time.Sleep(25 * time.Millisecond)
+			}
+			return false, fmt.Errorf("timed out waiting for on-link IPv6 upload: down=%d up=%d", down, up)
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if down != 0 || up != 900 {
+		t.Fatalf("DirectionTotals = (%d, %d), want (0, 900); off-link IPv6 leaked into localIPs", down, up)
 	}
 }
 

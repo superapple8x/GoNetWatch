@@ -203,7 +203,7 @@ func scanWithTransport(
 				return
 			}
 
-			srcIPBytes, srcMACBytes, ok := parseARPHost(data, linkType)
+			srcIPBytes, srcMACBytes, ok := parseARPHost(data, linkType, localMAC, localIP4)
 			if !ok {
 				continue
 			}
@@ -214,12 +214,15 @@ func scanWithTransport(
 			}
 
 			mu.Lock()
-			if _, exists := discoveredHosts[ipKey]; !exists {
+			if existing, exists := discoveredHosts[ipKey]; !exists {
 				ip := make(net.IP, 4)
 				copy(ip, srcIPBytes)
 				mac := make(net.HardwareAddr, 6)
 				copy(mac, srcMACBytes)
 				discoveredHosts[ipKey] = Host{IP: ip, MAC: mac}
+			} else if !bytes.Equal(existing.MAC, srcMACBytes) {
+				existing.Conflict = true
+				discoveredHosts[ipKey] = existing
 			}
 			mu.Unlock()
 		}
@@ -513,19 +516,32 @@ func initARPRequestTemplate(frame *[60]byte, srcMAC net.HardwareAddr, srcIP4 net
 	return nil
 }
 
-// parseARPHost extracts source IPv4 and MAC slices from an ARP reply or
-// non-probe ARP request/announcement without allocating a gopacket.Packet on
-// the common Ethernet path (including 802.1Q). RFC 5227 ARP probes (0.0.0.0)
-// and invalid/multicast sender MACs are ignored.
-func parseARPHost(data []byte, linkType layers.LinkType) (srcIP, srcMAC []byte, ok bool) {
-	op, spa, sha, ok := arpcap.ParseFrame(data, linkType)
-	if !ok || (op != arpcap.OpRequest && op != arpcap.OpReply) {
+// parseARPHost extracts source IPv4 and MAC slices from a solicited ARP reply
+// addressed to our local MAC/IP without allocating a gopacket.Packet on the
+// common Ethernet path (including 802.1Q). ARP requests, RFC 5227 probes
+// (0.0.0.0), invalid/multicast/self sender MACs, Ethernet-source/ARP-SHA
+// mismatches, and unsolicited third-party replies are rejected.
+func parseARPHost(data []byte, linkType layers.LinkType, localMAC net.HardwareAddr, localIP4 net.IP) (srcIP, srcMAC []byte, ok bool) {
+	f, ok := arpcap.ParseARPFrame(data, linkType)
+	if !ok || f.Op != arpcap.OpReply {
 		return nil, nil, false
 	}
-	if (spa[0]|spa[1]|spa[2]|spa[3]) == 0 || !arpcap.IsValidUnicastMAC(sha) {
+	if (f.SPA[0]|f.SPA[1]|f.SPA[2]|f.SPA[3]) == 0 || !arpcap.IsValidUnicastMAC(f.SHA) {
 		return nil, nil, false
 	}
-	return spa, sha, true
+	if len(localMAC) == 6 && bytes.Equal(f.SHA, localMAC) {
+		return nil, nil, false
+	}
+	if len(f.EthSrc) == 6 && !bytes.Equal(f.EthSrc, f.SHA) {
+		return nil, nil, false
+	}
+	if len(localIP4) == 4 && !bytes.Equal(f.TPA, localIP4) {
+		return nil, nil, false
+	}
+	if len(localMAC) == 6 && !bytes.Equal(f.THA, localMAC) {
+		return nil, nil, false
+	}
+	return f.SPA, f.SHA, true
 }
 
 func filterKnownHosts(hosts []Host, localIPU32 uint32, localNet *net.IPNet) []Host {

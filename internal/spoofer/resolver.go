@@ -16,15 +16,18 @@ import (
 )
 
 const (
-	resolverPollTimeout   = 50 * time.Millisecond
-	resolverRetryInterval = 400 * time.Millisecond
-	resolverBufSize       = 256 * 1024
-	staleReplySlack       = 5 * time.Millisecond
+	resolverPollTimeout    = 50 * time.Millisecond
+	resolverRetryInterval  = 400 * time.Millisecond
+	resolverConflictWindow = 30 * time.Millisecond
+	resolverBufSize        = 256 * 1024
+	staleReplySlack        = 5 * time.Millisecond
 )
 
 var (
 	// ErrARPTimeout is returned when no matching ARP reply arrives before the deadline.
-	ErrARPTimeout   = errors.New("timeout waiting for ARP reply")
+	ErrARPTimeout = errors.New("timeout waiting for ARP reply")
+	// ErrARPConflict is returned when multiple distinct MAC addresses claim the same IP.
+	ErrARPConflict  = errors.New("conflicting ARP replies received")
 	broadcastEthMAC = net.HardwareAddr{0xff, 0xff, 0xff, 0xff, 0xff, 0xff}
 	zeroEthMAC      = net.HardwareAddr{0, 0, 0, 0, 0, 0}
 )
@@ -159,7 +162,15 @@ func resolveMACWithHandle(
 		return nil, fmt.Errorf("invalid IPv4 address: %v", targetIP)
 	}
 
-	reqFrame, err := buildARPFrame(1, srcMAC, srcIP, broadcastEthMAC, zeroEthMAC, targetIP4)
+	srcIP4 := srcIP.To4()
+	if srcIP4 == nil {
+		return nil, fmt.Errorf("invalid source IPv4 address: %v", srcIP)
+	}
+	if !arpcap.IsValidUnicastMAC(srcMAC) {
+		return nil, fmt.Errorf("invalid source MAC address: %v", srcMAC)
+	}
+
+	reqFrame, err := buildARPFrame(1, srcMAC, srcIP4, broadcastEthMAC, zeroEthMAC, targetIP4)
 	if err != nil {
 		return nil, fmt.Errorf("failed to serialize packet: %v", err)
 	}
@@ -178,12 +189,22 @@ func resolveMACWithHandle(
 
 	deadline := time.Now().Add(timeout)
 	nextRetry := time.Now().Add(retryInterval)
+	var resolved net.HardwareAddr
+	var confirmUntil time.Time
 
-	for time.Now().Before(deadline) {
+	for {
+		now := time.Now()
+		if resolved != nil && !now.Before(confirmUntil) {
+			return resolved, nil
+		}
+		if !now.Before(deadline) {
+			break
+		}
+
 		data, ci, err := handle.ReadPacketData()
 		if err != nil {
 			if errors.Is(err, pcap.NextErrorTimeoutExpired) {
-				if time.Now().After(nextRetry) && time.Now().Before(deadline) {
+				if resolved == nil && time.Now().After(nextRetry) && time.Now().Before(deadline) {
 					_ = handle.WritePacketData(reqFrame[:])
 					nextRetry = time.Now().Add(retryInterval)
 				}
@@ -199,29 +220,58 @@ func resolveMACWithHandle(
 			continue
 		}
 
-		if mac := extractARPReplyMAC(data, linkType, targetIP4); mac != nil {
-			return mac, nil
+		if mac := extractARPReplyMAC(data, linkType, srcMAC, srcIP4, targetIP4); mac != nil {
+			if resolved == nil {
+				resolved = mac
+				confirmUntil = time.Now().Add(resolverConflictWindow)
+				if confirmUntil.After(deadline) {
+					confirmUntil = deadline
+				}
+				continue
+			}
+			if !bytes.Equal(resolved, mac) {
+				return nil, fmt.Errorf("%w for %s: %s and %s", ErrARPConflict, targetIP4, resolved, mac)
+			}
 		}
 
-		if time.Now().After(nextRetry) && time.Now().Before(deadline) {
+		if resolved == nil && time.Now().After(nextRetry) && time.Now().Before(deadline) {
 			_ = handle.WritePacketData(reqFrame[:])
 			nextRetry = time.Now().Add(retryInterval)
 		}
 	}
 
+	if resolved != nil {
+		return resolved, nil
+	}
 	return nil, ErrARPTimeout
 }
 
-// extractARPReplyMAC parses an Ethernet+ARP reply directly from raw bytes
-// (supporting an optional 802.1Q VLAN tag) to avoid per-packet gopacket
-// allocations; non-Ethernet link types fall back to gopacket.
-func extractARPReplyMAC(data []byte, linkType layers.LinkType, targetIP4 net.IP) net.HardwareAddr {
-	op, spa, sha, ok := arpcap.ParseFrame(data, linkType)
-	if !ok || op != arpcap.OpReply || !bytes.Equal(spa, targetIP4) {
+// extractARPReplyMAC parses and validates an Ethernet+ARP reply directly from
+// raw bytes (supporting an optional 802.1Q VLAN tag). It rejects non-unicast
+// MACs, self-MAC reflections, Ethernet-source/ARP-SHA mismatches, and replies
+// not addressed to our probe identity.
+func extractARPReplyMAC(data []byte, linkType layers.LinkType, srcMAC net.HardwareAddr, srcIP4, targetIP4 net.IP) net.HardwareAddr {
+	f, ok := arpcap.ParseARPFrame(data, linkType)
+	if !ok || f.Op != arpcap.OpReply || !bytes.Equal(f.SPA, targetIP4) {
+		return nil
+	}
+	if !arpcap.IsValidUnicastMAC(f.SHA) {
+		return nil
+	}
+	if len(srcMAC) == 6 && bytes.Equal(f.SHA, srcMAC) {
+		return nil
+	}
+	if len(f.EthSrc) == 6 && !bytes.Equal(f.EthSrc, f.SHA) {
+		return nil
+	}
+	if len(srcIP4) == 4 && !bytes.Equal(f.TPA, srcIP4) {
+		return nil
+	}
+	if len(srcMAC) == 6 && !bytes.Equal(f.THA, srcMAC) {
 		return nil
 	}
 	mac := make(net.HardwareAddr, 6)
-	copy(mac, sha)
+	copy(mac, f.SHA)
 	return mac
 }
 

@@ -11,6 +11,8 @@ import (
 	"sync"
 	"time"
 
+	"gonetwatch/internal/arpcap"
+
 	"github.com/google/gopacket/pcap"
 )
 
@@ -25,7 +27,53 @@ const (
 	// Android rotates RFC 8981 temporary addresses; bound the learned set and
 	// evict least-recently-used entries so a long session stays flat.
 	maxTargetIPv6 = 32
+	// Rate-limit re-reading interface addresses on off-link misses so a flood
+	// of spoofed packets cannot trigger repeated netlink lookups.
+	prefixRefreshInterval = 30 * time.Second
 )
+
+// interfaceAddrs is a variable so tests can supply synthetic interface prefixes.
+var interfaceAddrs = func(interfaceName string) ([]net.Addr, error) {
+	iface, err := net.InterfaceByName(interfaceName)
+	if err != nil {
+		return nil, err
+	}
+	return iface.Addrs()
+}
+
+func parseOnLinkIPv6(addrs []net.Addr) ([]netip.Prefix, map[netip.Addr]struct{}) {
+	var prefixes []netip.Prefix
+	var hostIP6 map[netip.Addr]struct{}
+	for _, a := range addrs {
+		p, err := netip.ParsePrefix(a.String())
+		if err != nil {
+			continue
+		}
+		addr := p.Addr().WithZone("")
+		if !addr.Is6() || addr.Is4In6() {
+			continue
+		}
+		if hostIP6 == nil {
+			hostIP6 = make(map[netip.Addr]struct{})
+		}
+		hostIP6[addr] = struct{}{}
+		if addr.IsGlobalUnicast() && p.Bits() > 0 {
+			prefixes = append(prefixes, netip.PrefixFrom(addr, p.Bits()).Masked())
+		}
+	}
+	return prefixes, hostIP6
+}
+
+func ipToNetipAddr(ip net.IP) (netip.Addr, bool) {
+	if ip == nil {
+		return netip.Addr{}, false
+	}
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return netip.Addr{}, false
+	}
+	return addr.Unmap().WithZone(""), true
+}
 
 func openTXOnlyHandle(interfaceName string) (*pcap.Handle, error) {
 	inactive, err := pcap.NewInactiveHandle(interfaceName)
@@ -58,6 +106,15 @@ func openTXOnlyHandle(interfaceName string) (*pcap.Handle, error) {
 	return handle, nil
 }
 
+type packetWriter interface {
+	WritePacketData([]byte) error
+	Close()
+}
+
+var openSpooferHandle = func(interfaceName string) (packetWriter, error) {
+	return openTXOnlyHandle(interfaceName)
+}
+
 // Engine manages the ARP spoofing lifecycle.
 type Engine struct {
 	InterfaceName string
@@ -68,15 +125,20 @@ type Engine struct {
 	GatewayIPv6   net.IP // default router's address (usually fe80::1); nil = IPv4-only
 	HostMAC       net.HardwareAddr
 
-	mu              sync.RWMutex // Guards paused, MACs, and learned IPv6 state
-	sendMu          sync.Mutex   // Serializes pcap writes against Stop's Close
-	paused          bool
-	handle          *pcap.Handle
-	stopChan        chan struct{}
-	isRunning       bool
-	targetIP6       map[netip.Addr]struct{} // global/ULA target addresses poisoned at the gateway
-	targetIP6Order  []netip.Addr            // LRU order for targetIP6
-	targetLinkLocal net.IP                  // target's fe80:: address, learned from capture
+	mu                sync.RWMutex // Guards paused, stopped, isRunning, MACs, and learned IPv6 state
+	sendMu            sync.Mutex   // Serializes pcap writes against Stop's Close
+	wg                sync.WaitGroup
+	paused            bool
+	stopped           bool
+	handle            packetWriter
+	stopChan          chan struct{}
+	isRunning         bool
+	targetIP6         map[netip.Addr]struct{} // global/ULA target addresses poisoned at the gateway
+	targetIP6Order    []netip.Addr            // LRU order for targetIP6
+	targetLinkLocal   net.IP                  // target's fe80:: address, learned from capture
+	ipv6Prefixes      []netip.Prefix          // interface on-link global/ULA IPv6 prefixes
+	hostIP6           map[netip.Addr]struct{} // local interface IPv6 addresses (never learned as target)
+	lastPrefixRefresh time.Time
 }
 
 // NewEngine initializes the spoofing engine by resolving MAC addresses.
@@ -92,12 +154,18 @@ func NewEngine(targetIPStr, gatewayIPStr, interfaceName string) (*Engine, error)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get interface: %v", err)
 	}
+	if !arpcap.IsValidUnicastMAC(iface.HardwareAddr) {
+		return nil, fmt.Errorf("interface %s has invalid Ethernet MAC: %v", interfaceName, iface.HardwareAddr)
+	}
 
 	// Resolve Target MAC
 	fmt.Printf("Resolving Target MAC (%s)...\n", targetIPStr)
 	targetMAC, err := GetMAC(targetIPStr, interfaceName)
 	if err != nil {
 		return nil, fmt.Errorf("failed to resolve target MAC: %v", err)
+	}
+	if !arpcap.IsValidUnicastMAC(targetMAC) || bytes.Equal(targetMAC, iface.HardwareAddr) {
+		return nil, fmt.Errorf("resolved invalid target MAC: %v", targetMAC)
 	}
 	fmt.Printf("Target MAC: %s\n", targetMAC)
 
@@ -106,6 +174,12 @@ func NewEngine(targetIPStr, gatewayIPStr, interfaceName string) (*Engine, error)
 	gatewayMAC, err := GetMAC(gatewayIPStr, interfaceName)
 	if err != nil {
 		return nil, fmt.Errorf("failed to resolve gateway MAC: %v", err)
+	}
+	if !arpcap.IsValidUnicastMAC(gatewayMAC) || bytes.Equal(gatewayMAC, iface.HardwareAddr) {
+		return nil, fmt.Errorf("resolved invalid gateway MAC: %v", gatewayMAC)
+	}
+	if bytes.Equal(targetMAC, gatewayMAC) {
+		return nil, fmt.Errorf("target and gateway resolved to the same MAC (%s)", targetMAC)
 	}
 	fmt.Printf("Gateway MAC: %s\n", gatewayMAC)
 
@@ -118,15 +192,24 @@ func NewEngine(targetIPStr, gatewayIPStr, interfaceName string) (*Engine, error)
 		fmt.Printf("Gateway IPv6: %s\n", gatewayIPv6)
 	}
 
+	var ipv6Prefixes []netip.Prefix
+	var hostIP6 map[netip.Addr]struct{}
+	if addrs, err := iface.Addrs(); err == nil {
+		ipv6Prefixes, hostIP6 = parseOnLinkIPv6(addrs)
+	}
+
 	return &Engine{
-		InterfaceName: interfaceName,
-		TargetIP:      targetIP,
-		GatewayIP:     gatewayIP,
-		TargetMAC:     targetMAC,
-		GatewayMAC:    gatewayMAC,
-		GatewayIPv6:   gatewayIPv6,
-		HostMAC:       iface.HardwareAddr,
-		stopChan:      make(chan struct{}),
+		InterfaceName:     interfaceName,
+		TargetIP:          targetIP,
+		GatewayIP:         gatewayIP,
+		TargetMAC:         targetMAC,
+		GatewayMAC:        gatewayMAC,
+		GatewayIPv6:       gatewayIPv6,
+		HostMAC:           iface.HardwareAddr,
+		stopChan:          make(chan struct{}),
+		ipv6Prefixes:      ipv6Prefixes,
+		hostIP6:           hostIP6,
+		lastPrefixRefresh: time.Now(),
 	}, nil
 }
 
@@ -146,10 +229,22 @@ func (e *Engine) TargetIPv6Count() int {
 	return len(e.targetIP6)
 }
 
-// ObserveTargetIPv6 records an IPv6 address sourced by the target MAC and
-// immediately poisons the gateway for it. Link-local addresses are remembered
-// so subsequent target-side advertisements can be unicast. It reports whether
-// the address was newly learned. Safe for concurrent use.
+func (e *Engine) isOnLinkIPv6Locked(addr netip.Addr) bool {
+	for _, p := range e.ipv6Prefixes {
+		if p.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
+// ObserveTargetIPv6 records an on-link IPv6 address sourced by the target MAC
+// and immediately poisons the gateway for it. Link-local addresses are
+// remembered so subsequent target-side advertisements can be unicast. Global
+// and ULA addresses are accepted only when they belong to one of the
+// interface's actual on-link IPv6 prefixes, preventing a LAN peer from spoofing
+// the target's MAC to poison the gateway for arbitrary remote victims. It
+// reports whether the address was newly learned. Safe for concurrent use.
 func (e *Engine) ObserveTargetIPv6(ipStr string) bool {
 	addr, err := netip.ParseAddr(strings.TrimSpace(ipStr))
 	if err != nil || !addr.Is6() || addr.Is4In6() {
@@ -159,7 +254,15 @@ func (e *Engine) ObserveTargetIPv6(ipStr string) bool {
 	raw := addr.As16()
 
 	e.mu.Lock()
-	if e.GatewayIPv6 == nil {
+	if e.GatewayIPv6 == nil || e.stopped {
+		e.mu.Unlock()
+		return false
+	}
+	if gwAddr, ok := ipToNetipAddr(e.GatewayIPv6); ok && gwAddr == addr {
+		e.mu.Unlock()
+		return false
+	}
+	if _, isSelf := e.hostIP6[addr]; isSelf {
 		e.mu.Unlock()
 		return false
 	}
@@ -176,6 +279,41 @@ func (e *Engine) ObserveTargetIPv6(ipStr string) bool {
 	if !addr.IsGlobalUnicast() {
 		e.mu.Unlock()
 		return false
+	}
+	if !e.isOnLinkIPv6Locked(addr) {
+		ifaceName := e.InterfaceName
+		shouldRefresh := ifaceName != "" && time.Since(e.lastPrefixRefresh) >= prefixRefreshInterval
+		if shouldRefresh {
+			e.lastPrefixRefresh = time.Now()
+		}
+		e.mu.Unlock()
+		if !shouldRefresh {
+			return false
+		}
+		addrs, err := interfaceAddrs(ifaceName)
+		if err != nil {
+			return false
+		}
+		prefixes, hostIP6 := parseOnLinkIPv6(addrs)
+		e.mu.Lock()
+		e.ipv6Prefixes = prefixes
+		e.hostIP6 = hostIP6
+		if e.GatewayIPv6 == nil || e.stopped {
+			e.mu.Unlock()
+			return false
+		}
+		if gwAddr, ok := ipToNetipAddr(e.GatewayIPv6); ok && gwAddr == addr {
+			e.mu.Unlock()
+			return false
+		}
+		if _, isSelf := e.hostIP6[addr]; isSelf {
+			e.mu.Unlock()
+			return false
+		}
+		if !e.isOnLinkIPv6Locked(addr) {
+			e.mu.Unlock()
+			return false
+		}
 	}
 
 	if _, ok := e.targetIP6[addr]; ok {
@@ -213,11 +351,15 @@ func (e *Engine) ObserveTargetIPv6(ipStr string) bool {
 		e.sendGatewayHeal(evicted)
 	}
 	ip := net.IP(raw[:])
-	_ = e.sendNA(hostMAC, gatewayMAC, hostMAC, ip, gatewayIPv6, ip, naFlagSolicited|naFlagOverride)
+	_ = e.sendNAWithStopCheck(true, hostMAC, gatewayMAC, hostMAC, ip, gatewayIPv6, ip, naFlagSolicited|naFlagOverride)
 	return true
 }
 
 func (e *Engine) sendNA(ethSrc, dstMAC, tlla net.HardwareAddr, srcIP, dstIP, targetIP net.IP, flags byte) error {
+	return e.sendNAWithStopCheck(false, ethSrc, dstMAC, tlla, srcIP, dstIP, targetIP, flags)
+}
+
+func (e *Engine) sendNAWithStopCheck(blockAfterStop bool, ethSrc, dstMAC, tlla net.HardwareAddr, srcIP, dstIP, targetIP net.IP, flags byte) error {
 	frame, err := buildNAFrame(ethSrc, dstMAC, tlla, srcIP, dstIP, targetIP, flags)
 	if err != nil {
 		return err
@@ -226,9 +368,10 @@ func (e *Engine) sendNA(ethSrc, dstMAC, tlla net.HardwareAddr, srcIP, dstIP, tar
 	defer e.sendMu.Unlock()
 	e.mu.RLock()
 	handle := e.handle
+	stopped := e.stopped
 	e.mu.RUnlock()
-	if handle == nil {
-		return nil // not started yet; the periodic loop will send it
+	if handle == nil || (blockAfterStop && stopped) {
+		return nil // not started yet or already stopping; never poison after Stop
 	}
 	return handle.WritePacketData(frame[:])
 }
@@ -253,32 +396,55 @@ func (e *Engine) sendGatewayHeal(addr netip.Addr) {
 
 // Start begins the ARP spoofing loop in a background goroutine.
 func (e *Engine) Start() error {
-	handle, err := openTXOnlyHandle(e.InterfaceName)
+	e.mu.RLock()
+	alreadyRunning, alreadyStopped := e.isRunning, e.stopped
+	e.mu.RUnlock()
+	if alreadyRunning {
+		return fmt.Errorf("spoofer engine is already running")
+	}
+	if alreadyStopped {
+		return fmt.Errorf("spoofer engine has already been stopped")
+	}
+
+	handle, err := openSpooferHandle(e.InterfaceName)
 	if err != nil {
 		return err
 	}
 
 	e.mu.Lock()
+	if e.isRunning || e.stopped {
+		e.mu.Unlock()
+		handle.Close()
+		return fmt.Errorf("spoofer engine cannot be started in current state")
+	}
+	if e.stopChan == nil {
+		e.stopChan = make(chan struct{})
+	}
 	e.handle = handle
 	e.isRunning = true
+	e.wg.Add(1)
 	e.mu.Unlock()
 	go e.spoofLoop()
 	return nil
 }
 
-// Stop halts the spoofing loop and sends corrective ARP/NDP packets.
+// Stop halts the spoofing loop, waits for it to exit, and sends corrective
+// ARP/NDP packets.
 func (e *Engine) Stop() {
 	e.mu.Lock()
 	if !e.isRunning {
+		e.stopped = true
 		e.mu.Unlock()
 		return
 	}
 	e.isRunning = false
+	e.stopped = true
 	close(e.stopChan)
 	e.mu.Unlock()
 
-	// Allow the loop to exit before the final corrective burst.
-	time.Sleep(100 * time.Millisecond)
+	// Deterministically wait for spoofLoop to exit before the final corrective
+	// burst so no late poison frame can follow heal frames.
+	e.wg.Wait()
 
 	e.cleanup()
 
@@ -296,6 +462,8 @@ func (e *Engine) Stop() {
 }
 
 func (e *Engine) spoofLoop() {
+	defer e.wg.Done()
+
 	// Poison immediately instead of waiting for the first 2s tick.
 	if !e.IsPaused() {
 		if err := e.sendSpoofPackets(); err != nil {
@@ -352,14 +520,20 @@ func (e *Engine) IsPaused() bool {
 // UpdateTargetMAC replaces the cached target MAC (e.g. after the target
 // reconnects with a different NIC / DHCP lease reuses the IP). IPv6 state is
 // per-NIC, so a real change resets the learned link-local/global addresses and
-// restores the old addresses at the gateway. Nil is ignored.
+// restores the old addresses at the gateway. Invalid, non-unicast, host, or
+// gateway MACs are ignored.
 func (e *Engine) UpdateTargetMAC(mac net.HardwareAddr) {
-	if mac == nil {
+	if !arpcap.IsValidUnicastMAC(mac) {
 		return
 	}
 	macCopy := append(net.HardwareAddr(nil), mac...)
 
 	e.mu.Lock()
+	if (len(e.HostMAC) == 6 && bytes.Equal(macCopy, e.HostMAC)) ||
+		(len(e.GatewayMAC) == 6 && bytes.Equal(macCopy, e.GatewayMAC)) {
+		e.mu.Unlock()
+		return
+	}
 	oldMAC := e.TargetMAC
 	changed := oldMAC != nil && !bytes.Equal(oldMAC, macCopy)
 	var oldTargets []netip.Addr
@@ -556,6 +730,9 @@ func buildARPFrameFrom(op uint16, ethSrc, arpSrcMAC net.HardwareAddr, srcIP net.
 	dIP := dstIP.To4()
 	if len(ethSrc) != 6 || len(arpSrcMAC) != 6 || len(dstMAC) != 6 || len(targetMAC) != 6 || sIP == nil || dIP == nil {
 		return frame, fmt.Errorf("invalid ARP address lengths")
+	}
+	if !arpcap.IsValidUnicastMAC(ethSrc) || !arpcap.IsValidUnicastMAC(arpSrcMAC) {
+		return frame, fmt.Errorf("invalid non-unicast ARP sender MAC")
 	}
 	// Ethernet header (14 bytes)
 	copy(frame[0:6], dstMAC)

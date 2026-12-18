@@ -36,9 +36,24 @@ func TestParseFrameAndUnicastMAC(t *testing.T) {
 
 	for _, vlan := range []bool{false, true} {
 		raw := buildARPBytes(vlan, OpReply, mac, ip)
+		copy(raw[6:12], mac)
+		off := 14
+		if vlan {
+			off = 18
+		}
+		tha := []byte{0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01}
+		tpa := []byte{192, 168, 1, 1}
+		copy(raw[off+18:off+24], tha)
+		copy(raw[off+24:off+28], tpa)
+
 		op, gotIP, gotMAC, ok := ParseFrame(raw, layers.LinkTypeEthernet)
 		if !ok || op != OpReply || !bytes.Equal(gotIP, ip) || !bytes.Equal(gotMAC, mac) {
 			t.Fatalf("vlan=%v: ok=%v op=%d ip=%v mac=%v", vlan, ok, op, gotIP, gotMAC)
+		}
+		f, ok := ParseARPFrame(raw, layers.LinkTypeEthernet)
+		if !ok || f.Op != OpReply || !bytes.Equal(f.EthSrc, mac) || !bytes.Equal(f.SHA, mac) ||
+			!bytes.Equal(f.SPA, ip) || !bytes.Equal(f.THA, tha) || !bytes.Equal(f.TPA, tpa) {
+			t.Fatalf("ParseARPFrame vlan=%v failed: %+v ok=%v", vlan, f, ok)
 		}
 	}
 

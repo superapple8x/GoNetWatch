@@ -12,6 +12,8 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+
+	"gonetwatch/internal/arpcap"
 )
 
 const (
@@ -144,6 +146,17 @@ func hexNibble(c byte) (byte, bool) {
 	return 0, false
 }
 
+func pureIPv6(ip net.IP) net.IP {
+	if ip == nil || ip.To4() != nil {
+		return nil
+	}
+	v6 := ip.To16()
+	if len(v6) != net.IPv6len || v6.IsUnspecified() {
+		return nil
+	}
+	return v6
+}
+
 // buildNAFrame encodes an Ethernet + IPv6 + ICMPv6 Neighbor Advertisement
 // (with a Target Link-Layer Address option) into a fixed 86-byte frame with
 // zero heap allocations. ethSrc is the transmitter; tlla is the address the
@@ -151,11 +164,17 @@ func hexNibble(c byte) (byte, bool) {
 // host's own capture filter can exclude them.
 func buildNAFrame(ethSrc, dstMAC, tlla net.HardwareAddr, srcIP, dstIP, targetIP net.IP, flags byte) ([naFrameLen]byte, error) {
 	var frame [naFrameLen]byte
-	src := srcIP.To16()
-	dst := dstIP.To16()
-	target := targetIP.To16()
+	src := pureIPv6(srcIP)
+	dst := pureIPv6(dstIP)
+	target := pureIPv6(targetIP)
 	if len(ethSrc) != 6 || len(dstMAC) != 6 || len(tlla) != 6 || src == nil || dst == nil || target == nil {
-		return frame, fmt.Errorf("invalid NDP address lengths")
+		return frame, fmt.Errorf("invalid NDP address lengths or non-IPv6 address")
+	}
+	if !arpcap.IsValidUnicastMAC(ethSrc) || !arpcap.IsValidUnicastMAC(tlla) {
+		return frame, fmt.Errorf("invalid non-unicast NDP MAC address")
+	}
+	if src.IsMulticast() || target.IsMulticast() {
+		return frame, fmt.Errorf("invalid multicast NDP source or target address")
 	}
 
 	copy(frame[0:6], dstMAC)

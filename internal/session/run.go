@@ -30,10 +30,10 @@ type Monitor struct {
 	Export                        bool
 
 	// TargetMAC (lowercase) enables IPv6 target-address learning in MITM mode.
-	// Every IPv6 source observed from this MAC is added to TrafficStats as a
-	// local IP and reported to ObserveTargetIPv6 so the gateway can be poisoned.
+	// Every on-link IPv6 source observed from this MAC that ObserveTargetIPv6
+	// accepts is added to TrafficStats as a local IP so the gateway can be poisoned.
 	TargetMAC         string
-	ObserveTargetIPv6 func(ip string)
+	ObserveTargetIPv6 func(ip string) bool
 
 	// OnStart runs after capture state and session context are created,
 	// before packet capture and Display begin (e.g. target liveness supervisor).
@@ -192,16 +192,44 @@ func Run(parent context.Context, m Monitor) (*storage.Snapshot, error) {
 	}()
 	accept := stats.ProcessPacket
 	if targetMAC := strings.ToLower(strings.TrimSpace(m.TargetMAC)); targetMAC != "" {
+		var onLinkV6 []netip.Prefix
+		if m.ObserveTargetIPv6 == nil {
+			for _, p := range localSubnets(m.Interface) {
+				if p.Addr().Is6() && !p.Addr().Is4In6() && p.Addr().IsGlobalUnicast() && p.Bits() > 0 {
+					onLinkV6 = append(onLinkV6, p)
+				}
+			}
+		}
+		learnedIP6 := make(map[string]struct{}, 16)
 		accept = func(pkt models.PacketData) {
 			// MAC, not IP, identifies the target: Android cycles privacy
 			// addresses and may source DNS/QUIC from a different IPv6 than the
-			// stream. Add the address before ProcessPacket so directionLocked
-			// classifies this packet as target upload. Only first sightings are
-			// reported to the engine; known addresses are refreshed by its
-			// periodic NDP loop, keeping the per-packet path allocation-free.
-			if pkt.SrcMAC == targetMAC && strings.Contains(pkt.SrcIP, ":") &&
-				stats.AddLocalIP(pkt.SrcIP) && m.ObserveTargetIPv6 != nil {
-				m.ObserveTargetIPv6(pkt.SrcIP)
+			// stream. Validate via ObserveTargetIPv6 (or interface on-link
+			// prefixes) before adding to TrafficStats so an off-link spoofed
+			// IPv6 cannot poison the gateway or pollute local traffic stats.
+			if pkt.SrcMAC == targetMAC && strings.Contains(pkt.SrcIP, ":") {
+				if _, seen := learnedIP6[pkt.SrcIP]; !seen {
+					accepted := false
+					if m.ObserveTargetIPv6 != nil {
+						accepted = m.ObserveTargetIPv6(pkt.SrcIP)
+					} else if addr, err := netip.ParseAddr(strings.TrimSpace(pkt.SrcIP)); err == nil && addr.Is6() && !addr.Is4In6() {
+						addr = addr.WithZone("")
+						if addr.IsLinkLocalUnicast() {
+							accepted = true
+						} else if addr.IsGlobalUnicast() {
+							for _, p := range onLinkV6 {
+								if p.Contains(addr) {
+									accepted = true
+									break
+								}
+							}
+						}
+					}
+					if accepted {
+						stats.AddLocalIP(pkt.SrcIP)
+						learnedIP6[pkt.SrcIP] = struct{}{}
+					}
+				}
 			}
 			stats.ProcessPacket(pkt)
 		}

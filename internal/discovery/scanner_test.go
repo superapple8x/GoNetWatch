@@ -145,18 +145,25 @@ func TestScanWithTransportDiscoversAndFiltersHosts(t *testing.T) {
 	otherMAC := net.HardwareAddr{0xde, 0xad, 0xbe, 0xef, 0x00, 0x01}
 	mcastMAC := net.HardwareAddr{0x01, 0x00, 0x5e, 0x00, 0x00, 0x01}
 
-	// Inject valid passive ARP request/announcement (.13) plus noise:
-	// an RFC 5227 ARP probe (0.0.0.0), multicast sender MAC, out-of-subnet reply, and self reply.
-	validRequest := buildARPPacket(layers.ARPRequest, mac3, net.IPv4(192, 168, 1, 13), net.HardwareAddr{0xff, 0xff, 0xff, 0xff, 0xff, 0xff}, localIP)
+	// Inject noise that must all be rejected:
+	// an ARP request (cannot poison discovery), an RFC 5227 ARP probe (0.0.0.0),
+	// multicast sender MAC, out-of-subnet reply, unsolicited reply to another host,
+	// Ethernet-source/ARP-SHA mismatch, and self reply.
+	noiseRequest := buildARPPacket(layers.ARPRequest, mac3, net.IPv4(192, 168, 1, 13), net.HardwareAddr{0xff, 0xff, 0xff, 0xff, 0xff, 0xff}, localIP)
 	noiseProbe := buildARPPacket(layers.ARPRequest, otherMAC, net.IPv4(0, 0, 0, 0), net.HardwareAddr{0xff, 0xff, 0xff, 0xff, 0xff, 0xff}, net.IPv4(192, 168, 1, 12))
 	noiseMulticastMAC := buildARPPacket(layers.ARPReply, mcastMAC, net.IPv4(192, 168, 1, 11), localMAC, localIP)
 	noiseOutOfSubnet := buildARPPacket(layers.ARPReply, otherMAC, net.IPv4(10, 0, 0, 5), localMAC, localIP)
+	noiseThirdParty := buildARPPacket(layers.ARPReply, mac3, net.IPv4(192, 168, 1, 13), otherMAC, net.IPv4(192, 168, 1, 12))
 	noiseSelf := buildARPPacket(layers.ARPReply, localMAC, localIP, localMAC, localIP)
+
+	// Forged reply where Ethernet source MAC differs from ARP SHA.
+	forgedEth := buildARPPacket(layers.ARPReply, mac3, net.IPv4(192, 168, 1, 13), localMAC, localIP)
+	copy(forgedEth[6:12], otherMAC)
 
 	tr := newFakeTransport(map[string]net.HardwareAddr{
 		"192.168.1.14": mac2,
 		"192.168.1.9":  mac1,
-	}, validRequest, noiseProbe, noiseMulticastMAC, noiseOutOfSubnet, noiseSelf)
+	}, noiseRequest, noiseProbe, noiseMulticastMAC, noiseOutOfSubnet, noiseThirdParty, forgedEth, noiseSelf)
 
 	cfg := ScanConfig{
 		RateLimit: time.Millisecond,
@@ -169,17 +176,51 @@ func TestScanWithTransportDiscoversAndFiltersHosts(t *testing.T) {
 	if err != nil {
 		t.Fatalf("scanWithTransport returned error: %v", err)
 	}
-	if len(hosts) != 3 {
-		t.Fatalf("got %d hosts, want 3: %+v", len(hosts), hosts)
+	if len(hosts) != 2 {
+		t.Fatalf("got %d hosts, want 2: %+v", len(hosts), hosts)
 	}
-	if hosts[0].IP.String() != "192.168.1.9" || hosts[0].MAC.String() != mac1.String() {
-		t.Fatalf("hosts[0] = %+v, want 192.168.1.9 / %s", hosts[0], mac1)
+	if hosts[0].IP.String() != "192.168.1.9" || hosts[0].MAC.String() != mac1.String() || hosts[0].Conflict {
+		t.Fatalf("hosts[0] = %+v, want 192.168.1.9 / %s (no conflict)", hosts[0], mac1)
 	}
-	if hosts[1].IP.String() != "192.168.1.13" || hosts[1].MAC.String() != mac3.String() {
-		t.Fatalf("hosts[1] = %+v, want 192.168.1.13 / %s", hosts[1], mac3)
+	if hosts[1].IP.String() != "192.168.1.14" || hosts[1].MAC.String() != mac2.String() || hosts[1].Conflict {
+		t.Fatalf("hosts[1] = %+v, want 192.168.1.14 / %s (no conflict)", hosts[1], mac2)
 	}
-	if hosts[2].IP.String() != "192.168.1.14" || hosts[2].MAC.String() != mac2.String() {
-		t.Fatalf("hosts[2] = %+v, want 192.168.1.14 / %s", hosts[2], mac2)
+}
+
+func TestScanWithTransportFlagsARPConflict(t *testing.T) {
+	localMAC := net.HardwareAddr{0x00, 0x11, 0x22, 0x33, 0x44, 0x55}
+	localIP := net.IPv4(192, 168, 1, 10).To4()
+	_, localNet, _ := net.ParseCIDR("192.168.1.10/29")
+
+	realMAC := net.HardwareAddr{0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01}
+	spoofMAC := net.HardwareAddr{0xde, 0xad, 0xbe, 0xef, 0x00, 0x99}
+
+	// Competing solicited ARP reply for 192.168.1.9 from a different MAC.
+	competing := buildARPPacket(layers.ARPReply, spoofMAC, net.IPv4(192, 168, 1, 9), localMAC, localIP)
+	tr := newFakeTransport(map[string]net.HardwareAddr{
+		"192.168.1.9": realMAC,
+	}, competing)
+
+	cfg := ScanConfig{
+		RateLimit: time.Millisecond,
+		IdleWait:  40 * time.Millisecond,
+		MaxHosts:  512,
+		Passes:    1,
+		Promisc:   ptrBool(true),
+	}
+
+	// Inject the legitimate reply after the competing reply arrives so both are observed.
+	tr.extra = append(tr.extra, buildARPPacket(layers.ARPReply, realMAC, net.IPv4(192, 168, 1, 9), localMAC, localIP))
+
+	hosts, err := scanWithTransport(context.Background(), tr, localMAC, localIP, localNet, cfg)
+	if err != nil {
+		t.Fatalf("scanWithTransport returned error: %v", err)
+	}
+	if len(hosts) != 1 || hosts[0].IP.String() != "192.168.1.9" {
+		t.Fatalf("unexpected hosts: %+v", hosts)
+	}
+	if !hosts[0].Conflict {
+		t.Fatalf("expected Conflict=true when two MACs answer for 192.168.1.9, got %+v", hosts[0])
 	}
 }
 
@@ -359,7 +400,7 @@ func TestParseARPReplyVLAN(t *testing.T) {
 	vlan = append(vlan, 0x81, 0x00, 0x00, 0x0a)
 	vlan = append(vlan, base[12:]...)
 
-	gotIP, gotMAC, ok := parseARPHost(vlan, layers.LinkTypeEthernet)
+	gotIP, gotMAC, ok := parseARPHost(vlan, layers.LinkTypeEthernet, dstMAC, dstIP)
 	if !ok || net.IP(gotIP).String() != "192.168.1.9" || net.HardwareAddr(gotMAC).String() != srcMAC.String() {
 		t.Fatalf("VLAN parse failed: ok=%v ip=%v mac=%v", ok, net.IP(gotIP), net.HardwareAddr(gotMAC))
 	}
@@ -488,7 +529,7 @@ func BenchmarkARPProbeTemplateAndParse(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		binary.BigEndian.PutUint32(frame[38:42], uint32(0xc0a80101+i%254))
-		ip, mac, ok := parseARPHost(reply, layers.LinkTypeEthernet)
+		ip, mac, ok := parseARPHost(reply, layers.LinkTypeEthernet, localMAC, localIP)
 		if !ok || len(ip) != 4 || len(mac) != 6 {
 			b.Fatal("parse failed")
 		}

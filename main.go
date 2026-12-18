@@ -155,7 +155,11 @@ func run() error {
 
 			fmt.Println("\nAvailable Targets:")
 			for i, host := range hosts {
-				fmt.Printf("[%d] IP: %s\tMAC: %s\n", i+1, host.IP, host.MAC)
+				suffix := ""
+				if host.Conflict {
+					suffix = " [ARP CONFLICT]"
+				}
+				fmt.Printf("[%d] IP: %s\tMAC: %s%s\n", i+1, host.IP, host.MAC, suffix)
 			}
 
 			reader := bufio.NewReader(os.Stdin)

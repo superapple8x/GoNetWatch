@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"fmt"
 	"net"
+	"net/netip"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/gopacket"
 	"github.com/google/gopacket/layers"
@@ -137,6 +139,35 @@ func TestBuildNAFrameRejectsShortAddresses(t *testing.T) {
 	if _, err := buildNAFrame(mac, mac, nil, ip, ip, ip, naFlagOverride); err == nil {
 		t.Fatal("accepted nil TLLA")
 	}
+	// Reject IPv4 and IPv4-mapped IPv6 (4-in-6) addresses.
+	for _, bad := range []net.IP{
+		net.ParseIP("192.168.1.1"),
+		net.IPv4(192, 168, 1, 1),
+		net.ParseIP("::ffff:192.168.1.1"),
+		net.IPv6unspecified,
+	} {
+		if _, err := buildNAFrame(mac, mac, mac, bad, ip, ip, naFlagOverride); err == nil {
+			t.Fatalf("accepted invalid srcIP %v", bad)
+		}
+		if _, err := buildNAFrame(mac, mac, mac, ip, bad, ip, naFlagOverride); err == nil {
+			t.Fatalf("accepted invalid dstIP %v", bad)
+		}
+		if _, err := buildNAFrame(mac, mac, mac, ip, ip, bad, naFlagOverride); err == nil {
+			t.Fatalf("accepted invalid targetIP %v", bad)
+		}
+	}
+	// Reject multicast source or target, and non-unicast ethSrc/TLLA.
+	mcast := net.ParseIP("ff02::1")
+	if _, err := buildNAFrame(mac, mac, mac, mcast, ip, ip, naFlagOverride); err == nil {
+		t.Fatal("accepted multicast srcIP")
+	}
+	if _, err := buildNAFrame(mac, mac, mac, ip, ip, mcast, naFlagOverride); err == nil {
+		t.Fatal("accepted multicast targetIP")
+	}
+	mcastMAC := net.HardwareAddr{0x33, 0x33, 0x00, 0x00, 0x00, 0x01}
+	if _, err := buildNAFrame(mac, mac, mcastMAC, ip, ip, ip, naFlagOverride); err == nil {
+		t.Fatal("accepted multicast TLLA")
+	}
 }
 
 func TestBuildNAFrameCorrectiveTLLA(t *testing.T) {
@@ -166,15 +197,35 @@ func TestObserveTargetIPv6(t *testing.T) {
 	gatewayMAC, _ := net.ParseMAC("02:00:00:00:00:fe")
 	targetMAC, _ := net.ParseMAC("02:00:00:00:00:02")
 	e := &Engine{
-		HostMAC:     hostMAC,
-		GatewayMAC:  gatewayMAC,
-		GatewayIPv6: net.ParseIP("fe80::1"),
-		TargetMAC:   targetMAC,
-		stopChan:    make(chan struct{}),
+		HostMAC:      hostMAC,
+		GatewayMAC:   gatewayMAC,
+		GatewayIPv6:  net.ParseIP("fe80::1"),
+		TargetMAC:    targetMAC,
+		ipv6Prefixes: []netip.Prefix{netip.MustParsePrefix("2001:db8::/64")},
+		hostIP6: map[netip.Addr]struct{}{
+			netip.MustParseAddr("2001:db8::9999"): {},
+			netip.MustParseAddr("fe80::9999"):     {},
+		},
+		stopChan: make(chan struct{}),
 	}
 
 	if e.ObserveTargetIPv6("192.168.1.5") {
 		t.Fatal("IPv4 address accepted as target IPv6")
+	}
+	if e.ObserveTargetIPv6("2606:4700::1") {
+		t.Fatal("off-link global IPv6 address accepted as target IPv6")
+	}
+	if e.ObserveTargetIPv6("2001:db8:1::abcd") {
+		t.Fatal("adjacent-prefix off-link IPv6 address accepted as target IPv6")
+	}
+	if e.ObserveTargetIPv6("fe80::1") {
+		t.Fatal("gateway IPv6 address accepted as target IPv6")
+	}
+	if e.ObserveTargetIPv6("2001:db8::9999") {
+		t.Fatal("host's own global IPv6 address accepted as target IPv6")
+	}
+	if e.ObserveTargetIPv6("fe80::9999") {
+		t.Fatal("host's own link-local IPv6 address accepted as target IPv6")
 	}
 	if !e.ObserveTargetIPv6("fe80::abcd") {
 		t.Fatal("link-local not learned")
@@ -183,7 +234,7 @@ func TestObserveTargetIPv6(t *testing.T) {
 		t.Fatal("link-local reported new twice")
 	}
 	if !e.ObserveTargetIPv6("2001:db8::abcd") {
-		t.Fatal("global address not learned")
+		t.Fatal("on-link global address not learned")
 	}
 	if e.ObserveTargetIPv6("2001:db8::abcd") {
 		t.Fatal("duplicate global address reported new")
@@ -201,6 +252,59 @@ func TestObserveTargetIPv6(t *testing.T) {
 	}
 	if len(e.targetIP6Order) != maxTargetIPv6 {
 		t.Fatalf("order length = %d, want %d", len(e.targetIP6Order), maxTargetIPv6)
+	}
+}
+
+func TestObserveTargetIPv6FailClosedAndRefresh(t *testing.T) {
+	hostMAC, _ := net.ParseMAC("02:00:00:00:00:01")
+	gatewayMAC, _ := net.ParseMAC("02:00:00:00:00:fe")
+	targetMAC, _ := net.ParseMAC("02:00:00:00:00:02")
+
+	// Empty on-link prefix set must fail closed for global addresses.
+	e := &Engine{
+		HostMAC:     hostMAC,
+		GatewayMAC:  gatewayMAC,
+		GatewayIPv6: net.ParseIP("fe80::1"),
+		TargetMAC:   targetMAC,
+		stopChan:    make(chan struct{}),
+	}
+	if e.ObserveTargetIPv6("2001:db8::1") {
+		t.Fatal("global IPv6 accepted with no configured on-link prefixes")
+	}
+	if e.TargetIPv6Count() != 0 {
+		t.Fatalf("count = %d, want 0", e.TargetIPv6Count())
+	}
+
+	// Rate-limited prefix refresh picks up a newly assigned prefix without
+	// spamming interface lookups on repeated off-link attacks.
+	origAddrs := interfaceAddrs
+	t.Cleanup(func() { interfaceAddrs = origAddrs })
+
+	lookups := 0
+	interfaceAddrs = func(name string) ([]net.Addr, error) {
+		lookups++
+		_, ipnet, _ := net.ParseCIDR("fd00:1234::1/64")
+		return []net.Addr{ipnet}, nil
+	}
+
+	e.InterfaceName = "eth0"
+	e.lastPrefixRefresh = time.Now().Add(-prefixRefreshInterval - time.Second)
+
+	if !e.ObserveTargetIPv6("fd00:1234::42") {
+		t.Fatal("expected refreshed on-link ULA prefix to be accepted")
+	}
+	if lookups != 1 {
+		t.Fatalf("interfaceAddrs lookups = %d, want 1", lookups)
+	}
+	// Immediate off-link probes must not trigger another refresh within the cooldown.
+	if e.ObserveTargetIPv6("2606:4700::1") {
+		t.Fatal("off-link IPv6 accepted after refresh")
+	}
+	if e.ObserveTargetIPv6("2001:4860:4860::8888") {
+		t.Fatal("second off-link IPv6 accepted after refresh")
+	}
+	if lookups != 1 {
+		t.Fatalf("off-link flood triggered extra lookups: got %d, want 1", lookups)
 	}
 }
 

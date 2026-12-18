@@ -236,9 +236,101 @@ func TestExtractARPReplyMACVLAN(t *testing.T) {
 	vlanFrame = append(vlanFrame, 0x81, 0x00, 0x00, 0x64)
 	vlanFrame = append(vlanFrame, base[12:]...)
 
-	got := extractARPReplyMAC(vlanFrame, layers.LinkTypeEthernet, targetIP)
+	got := extractARPReplyMAC(vlanFrame, layers.LinkTypeEthernet, srcMAC, srcIP, targetIP)
 	if got.String() != targetMAC.String() {
 		t.Fatalf("VLAN ARP MAC = %v, want %v", got, targetMAC)
+	}
+}
+
+func TestExtractARPReplyMACRejectsInvalidOrSpoofedFrames(t *testing.T) {
+	srcMAC := net.HardwareAddr{0x00, 0x11, 0x22, 0x33, 0x44, 0x55}
+	srcIP := net.IPv4(192, 168, 100, 10).To4()
+	targetIP := net.IPv4(192, 168, 100, 1).To4()
+	validMAC := net.HardwareAddr{0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01}
+	otherMAC := net.HardwareAddr{0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x02}
+	otherIP := net.IPv4(192, 168, 100, 99).To4()
+
+	makeReply := func(ethSrc, sha, tha net.HardwareAddr, spa, tpa net.IP) []byte {
+		eth := layers.Ethernet{
+			SrcMAC:       ethSrc,
+			DstMAC:       tha,
+			EthernetType: layers.EthernetTypeARP,
+		}
+		arp := layers.ARP{
+			AddrType:          layers.LinkTypeEthernet,
+			Protocol:          layers.EthernetTypeIPv4,
+			HwAddressSize:     6,
+			ProtAddressSize:   4,
+			Operation:         layers.ARPReply,
+			SourceHwAddress:   []byte(sha),
+			SourceProtAddress: []byte(spa),
+			DstHwAddress:      []byte(tha),
+			DstProtAddress:    []byte(tpa),
+		}
+		buf := gopacket.NewSerializeBuffer()
+		_ = gopacket.SerializeLayers(buf, gopacket.SerializeOptions{FixLengths: true}, &eth, &arp)
+		return buf.Bytes()
+	}
+
+	cases := []struct {
+		name  string
+		frame []byte
+	}{
+		{"zero SHA", makeReply(zeroEthMAC, zeroEthMAC, srcMAC, targetIP, srcIP)},
+		{"broadcast SHA", makeReply(broadcastEthMAC, broadcastEthMAC, srcMAC, targetIP, srcIP)},
+		{"multicast SHA", makeReply(net.HardwareAddr{0x01, 0x00, 0x5e, 0, 0, 1}, net.HardwareAddr{0x01, 0x00, 0x5e, 0, 0, 1}, srcMAC, targetIP, srcIP)},
+		{"self MAC reflection", makeReply(srcMAC, srcMAC, srcMAC, targetIP, srcIP)},
+		{"ethernet src mismatch", makeReply(otherMAC, validMAC, srcMAC, targetIP, srcIP)},
+		{"wrong TPA", makeReply(validMAC, validMAC, srcMAC, targetIP, otherIP)},
+		{"wrong THA", makeReply(validMAC, validMAC, otherMAC, targetIP, srcIP)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := extractARPReplyMAC(tc.frame, layers.LinkTypeEthernet, srcMAC, srcIP, targetIP); got != nil {
+				t.Fatalf("expected nil MAC for %s, got %v", tc.name, got)
+			}
+		})
+	}
+}
+
+type conflictARPHandle struct {
+	replies [][]byte
+	idx     int
+}
+
+func (c *conflictARPHandle) LinkType() layers.LinkType      { return layers.LinkTypeEthernet }
+func (c *conflictARPHandle) Close()                         {}
+func (c *conflictARPHandle) WritePacketData(_ []byte) error { return nil }
+func (c *conflictARPHandle) ReadPacketData() ([]byte, gopacket.CaptureInfo, error) {
+	if c.idx < len(c.replies) {
+		pkt := c.replies[c.idx]
+		c.idx++
+		return pkt, gopacket.CaptureInfo{Timestamp: time.Now(), CaptureLength: len(pkt), Length: len(pkt)}, nil
+	}
+	time.Sleep(10 * time.Millisecond)
+	return nil, gopacket.CaptureInfo{}, pcap.NextErrorTimeoutExpired
+}
+
+func TestResolveMACDetectsConflictingReplies(t *testing.T) {
+	srcMAC := net.HardwareAddr{0x00, 0x11, 0x22, 0x33, 0x44, 0x55}
+	srcIP := net.IPv4(192, 168, 100, 10).To4()
+	targetIP := net.IPv4(192, 168, 100, 1).To4()
+	realGW := net.HardwareAddr{0x02, 0x00, 0x00, 0x00, 0x00, 0x01}
+	attacker := net.HardwareAddr{0x02, 0x00, 0x00, 0x00, 0x00, 0x99}
+
+	f1, err := buildARPFrame(layers.ARPReply, attacker, targetIP, srcMAC, srcMAC, srcIP)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f2, err := buildARPFrame(layers.ARPReply, realGW, targetIP, srcMAC, srcMAC, srcIP)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	h := &conflictARPHandle{replies: [][]byte{f1[:], f2[:]}}
+	_, err = resolveMACWithHandle(h, srcMAC, srcIP, targetIP, 300*time.Millisecond, 25*time.Millisecond)
+	if !errors.Is(err, ErrARPConflict) {
+		t.Fatalf("expected ErrARPConflict, got %v", err)
 	}
 }
 

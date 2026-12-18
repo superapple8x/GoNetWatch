@@ -57,45 +57,88 @@ func OpenHandle(interfaceName string, promisc bool, bufferSize int, pollTimeout 
 	return handle, nil
 }
 
-// ParseFrame extracts the ARP opcode, sender IPv4, and sender MAC directly from
-// raw Ethernet (including optional 802.1Q VLAN) bytes without heap allocation;
-// non-Ethernet link types fall back to gopacket. Returned slices alias data.
-func ParseFrame(data []byte, linkType layers.LinkType) (op uint16, srcIP, srcMAC []byte, ok bool) {
+// ARPFrame holds zero-copy slices parsed from an Ethernet/802.1Q IPv4 ARP packet.
+// Returned slices alias the input packet buffer.
+type ARPFrame struct {
+	Op     uint16
+	EthSrc []byte // 6-byte Ethernet source MAC when LinkTypeEthernet, nil otherwise
+	SHA    []byte // 6-byte ARP sender hardware address
+	SPA    []byte // 4-byte ARP sender protocol address
+	THA    []byte // 6-byte ARP target hardware address
+	TPA    []byte // 4-byte ARP target protocol address
+}
+
+// ParseARPFrame extracts the full Ethernet source and ARP sender/target fields
+// directly from raw Ethernet (including optional 802.1Q VLAN) bytes without heap
+// allocation; non-Ethernet link types fall back to gopacket.
+func ParseARPFrame(data []byte, linkType layers.LinkType) (ARPFrame, bool) {
 	if linkType == layers.LinkTypeEthernet {
 		off := 14
 		if len(data) < 42 {
-			return 0, nil, nil, false
+			return ARPFrame{}, false
 		}
 		ethType := binary.BigEndian.Uint16(data[12:14])
 		if ethType == 0x8100 { // 802.1Q VLAN
 			if len(data) < 46 {
-				return 0, nil, nil, false
+				return ARPFrame{}, false
 			}
 			ethType = binary.BigEndian.Uint16(data[16:18])
 			off = 18
 		}
 		if ethType != 0x0806 {
-			return 0, nil, nil, false
+			return ARPFrame{}, false
 		}
 		arp := data[off:]
 		if binary.BigEndian.Uint16(arp[0:2]) != 1 || // Ethernet
 			binary.BigEndian.Uint16(arp[2:4]) != 0x0800 || // IPv4
 			arp[4] != 6 || arp[5] != 4 {
-			return 0, nil, nil, false
+			return ARPFrame{}, false
 		}
-		return binary.BigEndian.Uint16(arp[6:8]), arp[14:18], arp[8:14], true
+		return ARPFrame{
+			Op:     binary.BigEndian.Uint16(arp[6:8]),
+			EthSrc: data[6:12],
+			SHA:    arp[8:14],
+			SPA:    arp[14:18],
+			THA:    arp[18:24],
+			TPA:    arp[24:28],
+		}, true
 	}
 
 	packet := gopacket.NewPacket(data, linkType, gopacket.NoCopy)
 	arpLayer := packet.Layer(layers.LayerTypeARP)
 	if arpLayer == nil {
-		return 0, nil, nil, false
+		return ARPFrame{}, false
 	}
 	arp := arpLayer.(*layers.ARP)
-	if len(arp.SourceProtAddress) != 4 || len(arp.SourceHwAddress) != 6 {
+	if len(arp.SourceProtAddress) != 4 || len(arp.SourceHwAddress) != 6 ||
+		len(arp.DstProtAddress) != 4 || len(arp.DstHwAddress) != 6 {
+		return ARPFrame{}, false
+	}
+	var ethSrc []byte
+	if ethLayer := packet.Layer(layers.LayerTypeEthernet); ethLayer != nil {
+		if src := ethLayer.(*layers.Ethernet).SrcMAC; len(src) == 6 {
+			ethSrc = src
+		}
+	}
+	return ARPFrame{
+		Op:     arp.Operation,
+		EthSrc: ethSrc,
+		SHA:    arp.SourceHwAddress,
+		SPA:    arp.SourceProtAddress,
+		THA:    arp.DstHwAddress,
+		TPA:    arp.DstProtAddress,
+	}, true
+}
+
+// ParseFrame extracts the ARP opcode, sender IPv4, and sender MAC directly from
+// raw Ethernet (including optional 802.1Q VLAN) bytes without heap allocation;
+// non-Ethernet link types fall back to gopacket. Returned slices alias data.
+func ParseFrame(data []byte, linkType layers.LinkType) (op uint16, srcIP, srcMAC []byte, ok bool) {
+	f, ok := ParseARPFrame(data, linkType)
+	if !ok {
 		return 0, nil, nil, false
 	}
-	return arp.Operation, arp.SourceProtAddress, arp.SourceHwAddress, true
+	return f.Op, f.SPA, f.SHA, true
 }
 
 // IsValidUnicastMAC reports whether mac is a 6-byte non-zero unicast MAC address.

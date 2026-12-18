@@ -111,7 +111,7 @@ func TestPassiveResumeRefreshesMAC(t *testing.T) {
 	engine := testEngine()
 	engine.Pause()
 
-	wantMAC, _ := net.ParseMAC("11:22:33:44:55:66")
+	wantMAC, _ := net.ParseMAC("12:22:33:44:55:66")
 	cfg := DefaultConfig()
 	cfg.TargetTimeout = time.Hour // passive path only: idle stays below timeout
 	cfg.ProbeInterval = 10 * time.Millisecond
