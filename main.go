@@ -10,12 +10,13 @@ import (
 	"gonetwatch/internal/discovery"
 	"gonetwatch/internal/reporting"
 	"gonetwatch/internal/session"
+	"gonetwatch/internal/spoofer"
 	"gonetwatch/internal/supervisor"
 	"gonetwatch/internal/tui"
-	"log"
 	"log/slog"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"syscall"
@@ -38,6 +39,8 @@ func run() error {
 		switch args[0] {
 		case "sessions", "history", "report":
 			return query(args[0], args[1:])
+		case "restore":
+			return runRestore(args[1:])
 		case "monitor":
 			monitor = true
 			args = args[1:]
@@ -93,10 +96,16 @@ func run() error {
 		fmt.Println("Saved monitoring settings cleared.")
 		return nil
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	defer stop()
 	interactive := flag.NFlag() == 0 || *setup || (flag.NFlag() == 1 && *db != "")
-	runCapture := func(settings tui.Settings) error {
+	runCapture := func(settings tui.Settings) (retErr error) {
+		defer func() {
+			if r := recover(); r != nil {
+				slog.Error("panic during capture; cleanup completed", "panic", r, "stack", string(debug.Stack()))
+				retErr = fmt.Errorf("internal panic: %v", r)
+			}
+		}()
 		// Each launch owns its flag overrides; a previous run must not affect the next.
 		iface, target, gateway, historyPath, disabled := *interfaceName, *targetIP, *gatewayIP, *db, *noHistory
 		interfaceName, targetIP, gatewayIP, db, noHistory := &iface, &target, &gateway, &historyPath, &disabled
@@ -129,8 +138,8 @@ func run() error {
 		if *targetIP == "" && *discover {
 			fmt.Printf("No target specified. Scanning network on %s...\n", *interfaceName)
 
-			// Create a context with a timeout for the scan
-			scanCtx, scanCancel := context.WithTimeout(context.Background(), *scanTimeout)
+			// Create a context with a timeout for the scan, honoring shutdown signals.
+			scanCtx, scanCancel := context.WithTimeout(ctx, *scanTimeout)
 			defer scanCancel()
 
 			hosts, err := discovery.Scan(scanCtx, *interfaceName, &discovery.ScanConfig{
@@ -144,7 +153,7 @@ func run() error {
 				if err == context.DeadlineExceeded {
 					fmt.Println("Scan timed out.")
 				} else {
-					log.Fatalf("Network scan failed: %v", err)
+					return fmt.Errorf("network scan failed: %w", err)
 				}
 			}
 
@@ -168,7 +177,7 @@ func run() error {
 			input = strings.TrimSpace(input)
 			index, err := strconv.Atoi(input)
 			if err != nil || index < 1 || index > len(hosts) {
-				log.Fatal("Invalid selection")
+				return fmt.Errorf("invalid target selection %q", input)
 			}
 
 			selectedHost := hosts[index-1]
@@ -269,4 +278,25 @@ func run() error {
 	}
 	settings.Options = opts
 	return runCapture(settings)
+}
+
+func runRestore(args []string) error {
+	f := flag.NewFlagSet("restore", flag.ContinueOnError)
+	force := f.Bool("force", false, "Restore saved forwarding state even if the recorded PID appears active")
+	if err := f.Parse(args); err != nil {
+		return err
+	}
+	if f.NArg() != 0 {
+		return fmt.Errorf("unexpected argument %q; see restore --help", f.Arg(0))
+	}
+	restored, err := spoofer.RecoverStaleForwarding(*force)
+	if err != nil {
+		return err
+	}
+	if restored {
+		fmt.Println("Restored saved MITM kernel forwarding state.")
+	} else {
+		fmt.Println("No stale MITM forwarding state found.")
+	}
+	return nil
 }

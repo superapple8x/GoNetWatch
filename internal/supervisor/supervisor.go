@@ -81,6 +81,13 @@ func Run(ctx context.Context, iface, target string, engine *spoofer.Engine, stat
 	if target == "" || engine == nil || stats == nil {
 		return
 	}
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("Supervisor panic for %s: %v — pausing spoofer", target, r)
+			engine.Pause()
+			engine.HealGateway()
+		}
+	}()
 	if cfg.TargetTimeout <= 0 {
 		cfg.TargetTimeout = DefaultTargetTimeout
 	}

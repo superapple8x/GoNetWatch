@@ -236,9 +236,15 @@ func Run(parent context.Context, m Monitor) (*storage.Snapshot, error) {
 	}
 	done := make(chan error, 1)
 	go func() {
-		err := capture(ctx, m.Interface, m.Filter, accept, stats.RecordParseError)
-		cancel()
-		done <- err
+		var err error
+		defer func() {
+			if r := recover(); r != nil {
+				err = fmt.Errorf("capture panic: %v", r)
+			}
+			cancel()
+			done <- err
+		}()
+		err = capture(ctx, m.Interface, m.Filter, accept, stats.RecordParseError)
 	}()
 	save := m.Export
 	var uiErr error
