@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"gonetwatch/internal/models"
 	"math"
+	"os"
 	"os/exec"
 	"strings"
 	"time"
@@ -139,6 +140,90 @@ func (si *stringInterner) getLower(b []byte) string {
 		}
 	}
 	return si.get(b)
+}
+
+func streamPipeline(ctx context.Context, dumpcapCmd, tsharkCmd *exec.Cmd, accept func(models.PacketData), rejected func(), withSLL bool) error {
+	pipeR, pipeW, err := os.Pipe()
+	if err != nil {
+		return fmt.Errorf("capture pipe: %w", err)
+	}
+
+	var dumpcapStderr, tsharkStderr diagnostics
+	dumpcapCmd.Stdout = pipeW
+	dumpcapCmd.Stderr = &dumpcapStderr
+	tsharkCmd.Stdin = pipeR
+	tsharkCmd.Stderr = &tsharkStderr
+
+	out, err := tsharkCmd.StdoutPipe()
+	if err != nil {
+		_ = pipeR.Close()
+		_ = pipeW.Close()
+		return fmt.Errorf("tshark stdout: %w", err)
+	}
+	if err := startWithZeroCaps(tsharkCmd); err != nil {
+		_ = pipeR.Close()
+		_ = pipeW.Close()
+		return fmt.Errorf("start tshark: %w", err)
+	}
+	if err := dumpcapCmd.Start(); err != nil {
+		_ = pipeR.Close()
+		_ = pipeW.Close()
+		_ = tsharkCmd.Process.Kill()
+		_ = tsharkCmd.Wait()
+		return fmt.Errorf("start dumpcap: %w", err)
+	}
+	// Close the parent's pipe ends so EOF propagates cleanly if either child exits.
+	_ = pipeR.Close()
+	_ = pipeW.Close()
+
+	scanner := bufio.NewScanner(out)
+	scanner.Buffer(make([]byte, scannerInitBuf), scannerMaxBuf)
+	var ips, hosts, macs, fps stringInterner
+	for scanner.Scan() {
+		if ctx.Err() != nil {
+			break
+		}
+		pkt, err := parseFingerprintPacket(scanner.Bytes(), &ips, &hosts, &macs, &fps, withSLL)
+		if err != nil {
+			rejected()
+			continue
+		}
+		accept(pkt)
+	}
+	if ctx.Err() != nil || scanner.Err() != nil {
+		if dumpcapCmd.Process != nil {
+			_ = dumpcapCmd.Process.Kill()
+		}
+		if tsharkCmd.Process != nil {
+			_ = tsharkCmd.Process.Kill()
+		}
+	}
+	tsharkErr := tsharkCmd.Wait()
+	if dumpcapCmd.Process != nil {
+		_ = dumpcapCmd.Process.Kill()
+	}
+	dumpcapErr := dumpcapCmd.Wait()
+
+	switch {
+	case ctx.Err() != nil:
+		return nil
+	case scanner.Err() != nil:
+		return fmt.Errorf("read tshark: %w", scanner.Err())
+	case dumpcapErr != nil:
+		msg := strings.TrimSpace(dumpcapStderr.String())
+		if msg == "" {
+			msg = strings.TrimSpace(tsharkStderr.String())
+		}
+		return fmt.Errorf("dumpcap: %w: %s", dumpcapErr, msg)
+	case tsharkErr != nil:
+		return fmt.Errorf("tshark: %w: %s", tsharkErr, strings.TrimSpace(tsharkStderr.String()))
+	default:
+		msg := strings.TrimSpace(tsharkStderr.String())
+		if msg == "" {
+			msg = strings.TrimSpace(dumpcapStderr.String())
+		}
+		return fmt.Errorf("tshark stopped unexpectedly: %s", msg)
+	}
 }
 
 func stream(ctx context.Context, cmd *exec.Cmd, accept func(models.PacketData), rejected func(), withSLL bool) error {

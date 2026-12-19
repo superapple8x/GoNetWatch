@@ -434,13 +434,17 @@ memory; use `history` to stream large time ranges.
 
 ## Running under systemd
 
-The [example unit](deployments/gonetwatch.service) starts a fresh session
-every 24 hours. Install the binary at `/usr/local/bin/gonetwatch` and create
-a `gonetwatch` system account with permission to run `dumpcap` on the chosen
-interface. Set `INTERFACE` in the unit before installation. Optional shared
-settings go in `/etc/gonetwatch/config.json`.
+The [example unit](deployments/gonetwatch.service) starts a fresh passive
+session every 24 hours under a dedicated unprivileged `gonetwatch` account.
+It grants only `CAP_NET_RAW` (`AmbientCapabilities=CAP_NET_RAW`) and `wireshark`
+group membership so `dumpcap` can capture packets, while GoNetWatch clears
+ambient capabilities and enables `NoNewPrivs` before spawning `tshark`
+dissectors. Set `INTERFACE` in the unit before installation. Optional shared
+settings go in `/etc/gonetwatch/config.json` (owned by `root:gonetwatch`, mode
+`0640`).
 
 ```bash
+sudo useradd --system --no-create-home --shell /usr/sbin/nologin -G wireshark gonetwatch
 sudo install -m 0755 gonetwatch /usr/local/bin/gonetwatch
 sudo install -m 0644 deployments/gonetwatch.service /etc/systemd/system/
 sudo systemctl daemon-reload

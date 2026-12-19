@@ -8,7 +8,6 @@ import (
 	"os/exec"
 
 	"gonetwatch/internal/models"
-	"gonetwatch/internal/safeexec"
 )
 
 const (
@@ -74,12 +73,47 @@ func fingerprintCaptureArgs(iface, filter string) []string {
 }
 
 // CaptureWithFingerprints pairs the passive DNS + fingerprint field layout with its decoder.
+// When running as root (e.g. MITM mode), it enforces privilege separation by
+// running dumpcap as an unprivileged user with only CAP_NET_RAW piped into an
+// unprivileged tshark (-r -) with zero capabilities. When non-root and a
+// sibling dumpcap is executable (e.g. systemd service or wireshark group), it
+// uses the same split pipeline with tshark stripped of ambient capabilities.
 func CaptureWithFingerprints(ctx context.Context, iface, filter string, accept func(models.PacketData), rejected func()) error {
-	tsharkPath, err := safeexec.LookPath("tshark")
+	tsharkPath, err := lookPathBinary("tshark")
 	if err != nil {
 		return fmt.Errorf("resolve tshark: %w", err)
 	}
-	return stream(ctx, exec.CommandContext(ctx, tsharkPath, fingerprintCaptureArgs(iface, filter)...), accept, rejected, iface == "any")
+	withSLL := iface == "any"
+
+	if geteuid() == 0 {
+		dumpcapPath, err := lookPathBinary("dumpcap")
+		if err != nil {
+			return fmt.Errorf("resolve dumpcap for privilege-separated capture: %w", err)
+		}
+		uid, gid, err := resolveUnprivilegedAccount()
+		if err != nil {
+			return err
+		}
+		dumpcapCmd := exec.CommandContext(ctx, dumpcapPath, dumpcapCaptureArgs(iface, filter)...)
+		configureElevatedDumpcap(dumpcapCmd, dumpcapPath, uid, gid)
+
+		tsharkCmd := exec.CommandContext(ctx, tsharkPath, fingerprintDissectArgs(withSLL)...)
+		configureElevatedTShark(tsharkCmd, uid, gid)
+
+		return streamPipeline(ctx, dumpcapCmd, tsharkCmd, accept, rejected, withSLL)
+	}
+
+	if dumpcapPath, ok := findSiblingDumpcap(tsharkPath); ok {
+		dumpcapCmd := exec.CommandContext(ctx, dumpcapPath, dumpcapCaptureArgs(iface, filter)...)
+		dumpcapCmd.Env = dumpcapEnv
+
+		tsharkCmd := exec.CommandContext(ctx, tsharkPath, fingerprintDissectArgs(withSLL)...)
+		tsharkCmd.Env = unprivilegedTSharkEnv
+
+		return streamPipeline(ctx, dumpcapCmd, tsharkCmd, accept, rejected, withSLL)
+	}
+
+	return stream(ctx, exec.CommandContext(ctx, tsharkPath, fingerprintCaptureArgs(iface, filter)...), accept, rejected, withSLL)
 }
 
 func parseFingerprintPacket(line []byte, ips, hosts, macs, fps *stringInterner, withSLL bool) (models.PacketData, error) {
