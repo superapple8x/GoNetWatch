@@ -8,16 +8,25 @@ import (
 	"html/template"
 	"io"
 	"os"
+	"os/user"
+	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"gonetwatch/internal/storage"
 )
 
+var (
+	geteuid        = os.Geteuid
+	lookupUserByID = user.LookupId
+)
+
 // Save never truncates an existing destination (especially the history database).
-// Reports are created world-readable (0644, in 0755 directories) and chowned to
-// SUDO_UID/SUDO_GID when run under sudo so non-root users can open them.
+// Reports and auto-created report directories are restricted to owner-only
+// permissions (0600 files in 0700 directories) to match the SQLite history DB,
+// and chowned to a verified invoking sudo user when run as root.
 func Save(s storage.Snapshot, format, dir, path string) (string, error) {
 	if format != "html" && format != "csv" && format != "json" {
 		return "", fmt.Errorf("unsupported format: %s", format)
@@ -26,21 +35,21 @@ func Save(s storage.Snapshot, format, dir, path string) (string, error) {
 	var err error
 	if path == "" {
 		_, statErr := os.Stat(dir)
-		if err = os.MkdirAll(dir, 0755); err != nil {
+		if err = os.MkdirAll(dir, 0o700); err != nil {
 			return "", err
 		}
 		if errors.Is(statErr, os.ErrNotExist) {
-			_ = os.Chmod(dir, 0755)
+			_ = os.Chmod(dir, 0o700)
 			chownToSudoUser(dir)
 		}
 		f, err = os.CreateTemp(dir, "report_"+s.End.Format("20060102_150405")+"_*."+format)
 	} else {
-		f, err = os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0644)
+		f, err = os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY|syscall.O_NOFOLLOW, 0o600)
 	}
 	if err != nil {
 		return "", err
 	}
-	if err = f.Chmod(0644); err != nil {
+	if err = f.Chmod(0o600); err != nil {
 		f.Close()
 		os.Remove(f.Name())
 		return "", err
@@ -69,17 +78,36 @@ func Save(s storage.Snapshot, format, dir, path string) (string, error) {
 	return f.Name(), nil
 }
 
+// sudoOwner returns the validated non-root UID/GID of the invoking sudo user.
+// It cross-checks SUDO_USER, SUDO_UID, and SUDO_GID against the system user
+// database instead of blindly trusting numeric environment variables.
 func sudoOwner() (uid, gid int, ok bool) {
-	if os.Geteuid() != 0 {
+	if geteuid() != 0 {
 		return 0, 0, false
 	}
-	u, err := strconv.Atoi(os.Getenv("SUDO_UID"))
+	sudoUser := strings.TrimSpace(os.Getenv("SUDO_USER"))
+	if sudoUser == "" || sudoUser == "root" {
+		return 0, 0, false
+	}
+	uidStr := strings.TrimSpace(os.Getenv("SUDO_UID"))
+	u, err := strconv.Atoi(uidStr)
 	if err != nil || u <= 0 {
 		return 0, 0, false
 	}
-	g, err := strconv.Atoi(os.Getenv("SUDO_GID"))
+	gidStr := strings.TrimSpace(os.Getenv("SUDO_GID"))
+	g, err := strconv.Atoi(gidStr)
 	if err != nil || g < 0 {
 		return 0, 0, false
+	}
+	acct, err := lookupUserByID(strconv.Itoa(u))
+	if err != nil || acct == nil || acct.Username != sudoUser {
+		return 0, 0, false
+	}
+	if acct.Gid != strconv.Itoa(g) {
+		groups, err := acct.GroupIds()
+		if err != nil || !slices.Contains(groups, strconv.Itoa(g)) {
+			return 0, 0, false
+		}
 	}
 	return u, g, true
 }

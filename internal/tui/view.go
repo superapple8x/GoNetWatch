@@ -4,7 +4,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
-	"unicode"
+
+	"gonetwatch/internal/models"
 
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
@@ -31,12 +32,7 @@ var (
 )
 
 func isPlainASCII(s string) bool {
-	for i := 0; i < len(s); i++ {
-		if s[i] < 0x20 || s[i] >= 0x7f {
-			return false
-		}
-	}
-	return true
+	return models.IsPlainASCII(s)
 }
 
 func spaces(n int) string {
@@ -50,15 +46,7 @@ func spaces(n int) string {
 }
 
 func clean(s string) string {
-	if isPlainASCII(s) {
-		return s
-	}
-	return strings.Map(func(r rune) rune {
-		if unicode.IsControl(r) {
-			return ' '
-		}
-		return r
-	}, s)
+	return models.SanitizeText(s)
 }
 
 func humanBytes(n int64) string {

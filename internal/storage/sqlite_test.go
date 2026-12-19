@@ -2,6 +2,7 @@ package storage
 
 import (
 	"database/sql"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -136,5 +137,44 @@ PRAGMA user_version=1;`
 	s2, err := ro.Load(m.ID)
 	if err != nil || s2.Target != "192.168.1.50" || s2.Interface != "wlan0" {
 		t.Fatalf("mitm session: %+v %v", s2, err)
+	}
+}
+
+func TestOpenRejectsSymlinks(t *testing.T) {
+	dir := t.TempDir()
+	victim := filepath.Join(dir, "victim.txt")
+	if err := os.WriteFile(victim, []byte("keep-me"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "history.db")
+	if err := os.Symlink(victim, link); err != nil {
+		t.Fatal(err)
+	}
+	if s, err := Open(link, true); err == nil {
+		s.Close()
+		t.Fatal("Open(write=true) followed symlink")
+	}
+	if s, err := Open(link, false); err == nil {
+		s.Close()
+		t.Fatal("Open(write=false) followed symlink")
+	}
+	// Verify victim was untouched.
+	got, err := os.ReadFile(victim)
+	if err != nil || string(got) != "keep-me" {
+		t.Fatalf("victim modified: %q err=%v", got, err)
+	}
+
+	// Symlink parent directory must also be rejected on write.
+	realSub := filepath.Join(dir, "real-sub")
+	if err := os.MkdirAll(realSub, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	linkDir := filepath.Join(dir, "link-sub")
+	if err := os.Symlink(realSub, linkDir); err != nil {
+		t.Fatal(err)
+	}
+	if s, err := Open(filepath.Join(linkDir, "history.db"), true); err == nil {
+		s.Close()
+		t.Fatal("Open(write=true) allowed symlink parent directory")
 	}
 }

@@ -192,6 +192,29 @@ type osEvidence struct {
 	source     string // DHCP, stack, JA4, UA
 }
 
+const maxDHCPVersionLen = 16
+
+// sanitizeVersionToken extracts a safe leading version token ([A-Za-z0-9._-])
+// bounded to maxDHCPVersionLen bytes so attacker-controlled DHCP option bytes
+// can never be embedded verbatim into display labels.
+func sanitizeVersionToken(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	end := 0
+	for end < len(raw) && end < maxDHCPVersionLen {
+		c := raw[end]
+		ok := (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+			c == '.' || c == '_' || c == '-'
+		if !ok {
+			break
+		}
+		end++
+	}
+	return strings.Trim(raw[:end], "._-")
+}
+
 // classifyDHCPVendorClass parses DHCP option 60 (Vendor Class Identifier).
 func classifyDHCPVendorClass(vc string) (osEvidence, bool) {
 	s := strings.TrimSpace(vc)
@@ -201,7 +224,7 @@ func classifyDHCPVendorClass(vc string) (osEvidence, bool) {
 	lower := strings.ToLower(s)
 
 	if strings.HasPrefix(lower, "android-dhcp-") {
-		ver := strings.TrimSpace(s[len("android-dhcp-"):])
+		ver := sanitizeVersionToken(s[len("android-dhcp-"):])
 		label := "Android"
 		if ver != "" {
 			label = "Android " + ver

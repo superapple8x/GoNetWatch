@@ -8,6 +8,7 @@ import (
 	"os/exec"
 
 	"gonetwatch/internal/models"
+	"gonetwatch/internal/safeexec"
 )
 
 const (
@@ -74,7 +75,11 @@ func fingerprintCaptureArgs(iface, filter string) []string {
 
 // CaptureWithFingerprints pairs the passive DNS + fingerprint field layout with its decoder.
 func CaptureWithFingerprints(ctx context.Context, iface, filter string, accept func(models.PacketData), rejected func()) error {
-	return stream(ctx, exec.CommandContext(ctx, "tshark", fingerprintCaptureArgs(iface, filter)...), accept, rejected, iface == "any")
+	tsharkPath, err := safeexec.LookPath("tshark")
+	if err != nil {
+		return fmt.Errorf("resolve tshark: %w", err)
+	}
+	return stream(ctx, exec.CommandContext(ctx, tsharkPath, fingerprintCaptureArgs(iface, filter)...), accept, rejected, iface == "any")
 }
 
 func parseFingerprintPacket(line []byte, ips, hosts, macs, fps *stringInterner, withSLL bool) (models.PacketData, error) {

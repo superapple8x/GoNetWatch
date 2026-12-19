@@ -4,6 +4,7 @@ import (
 	"encoding/csv"
 	"encoding/json"
 	"os"
+	"os/user"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -50,7 +51,7 @@ func TestHistoricalExports(t *testing.T) {
 	}
 }
 
-func TestSavedReportsAreReadable(t *testing.T) {
+func TestSavedReportsArePrivate(t *testing.T) {
 	start := time.Unix(123456, 0).UTC()
 	s := storage.Snapshot{
 		Summary: storage.Summary{ID: 1, Start: start, End: start.Add(time.Second), Status: "complete"},
@@ -64,15 +65,15 @@ func TestSavedReportsAreReadable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if dirInfo.Mode().Perm()&0055 == 0 {
-		t.Fatalf("report dir not readable/traversable by non-owner: %04o", dirInfo.Mode().Perm())
+	if dirInfo.Mode().Perm() != 0o700 {
+		t.Fatalf("report dir mode = %04o, want 0700", dirInfo.Mode().Perm())
 	}
 	autoInfo, err := os.Stat(autoPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if autoInfo.Mode().Perm() != 0644 {
-		t.Fatalf("auto report mode = %04o, want 0644", autoInfo.Mode().Perm())
+	if autoInfo.Mode().Perm() != 0o600 {
+		t.Fatalf("auto report mode = %04o, want 0600", autoInfo.Mode().Perm())
 	}
 
 	explicitPath := filepath.Join(reportDir, "custom.json")
@@ -83,7 +84,69 @@ func TestSavedReportsAreReadable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if explicitInfo.Mode().Perm() != 0644 {
-		t.Fatalf("explicit report mode = %04o, want 0644", explicitInfo.Mode().Perm())
+	if explicitInfo.Mode().Perm() != 0o600 {
+		t.Fatalf("explicit report mode = %04o, want 0600", explicitInfo.Mode().Perm())
+	}
+
+	// Symlink at explicit destination must be rejected.
+	target := filepath.Join(reportDir, "target.json")
+	link := filepath.Join(reportDir, "link.json")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Save(s, "json", reportDir, link); err == nil {
+		t.Fatal("expected symlink explicit report destination to fail")
+	}
+}
+
+func TestSudoOwnerValidation(t *testing.T) {
+	origEuid := geteuid
+	origLookup := lookupUserByID
+	t.Cleanup(func() {
+		geteuid = origEuid
+		lookupUserByID = origLookup
+	})
+
+	geteuid = func() int { return 0 }
+	lookupUserByID = func(uid string) (*user.User, error) {
+		if uid == "1000" {
+			return &user.User{Uid: "1000", Gid: "1000", Username: "alice"}, nil
+		}
+		return nil, user.UnknownUserIdError(9999)
+	}
+
+	// Valid consistent SUDO_USER/SUDO_UID/SUDO_GID.
+	t.Setenv("SUDO_USER", "alice")
+	t.Setenv("SUDO_UID", "1000")
+	t.Setenv("SUDO_GID", "1000")
+	uid, gid, ok := sudoOwner()
+	if !ok || uid != 1000 || gid != 1000 {
+		t.Fatalf("sudoOwner() = (%d, %d, %v), want (1000, 1000, true)", uid, gid, ok)
+	}
+
+	// Missing SUDO_USER must be rejected.
+	t.Setenv("SUDO_USER", "")
+	if _, _, ok := sudoOwner(); ok {
+		t.Fatal("accepted SUDO_UID without SUDO_USER")
+	}
+
+	// Mismatched SUDO_USER vs SUDO_UID must be rejected.
+	t.Setenv("SUDO_USER", "bob")
+	if _, _, ok := sudoOwner(); ok {
+		t.Fatal("accepted mismatched SUDO_USER/SUDO_UID")
+	}
+
+	// Mismatched SUDO_GID must be rejected.
+	t.Setenv("SUDO_USER", "alice")
+	t.Setenv("SUDO_GID", "0")
+	if _, _, ok := sudoOwner(); ok {
+		t.Fatal("accepted unrelated SUDO_GID")
+	}
+
+	// Non-root caller never trusts SUDO_* env vars.
+	geteuid = func() int { return 1000 }
+	t.Setenv("SUDO_GID", "1000")
+	if _, _, ok := sudoOwner(); ok {
+		t.Fatal("trusted SUDO_* when non-root")
 	}
 }

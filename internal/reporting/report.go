@@ -1,7 +1,6 @@
 package reporting
 
 import (
-	"encoding/json"
 	"fmt"
 	"gonetwatch/internal/analysis"
 	"gonetwatch/internal/storage"
@@ -11,6 +10,13 @@ import (
 	"strings"
 	"time"
 )
+
+type chartPayload struct {
+	ProtoLabels  []string `json:"protoLabels"`
+	ProtoCounts  []int64  `json:"protoCounts"`
+	TalkerLabels []string `json:"talkerLabels"`
+	TalkerBytes  []int    `json:"talkerBytes"`
+}
 
 // SessionMeta carries session context for the report. Zero values are
 // filled in from stats/time.Now so callers can pass a partial struct.
@@ -107,7 +113,7 @@ type reportData struct {
 	Alerts                     []alertRow
 	ProtoSVG                   template.HTML
 	TalkerSVG                  template.HTML
-	ChartJSON                  template.JS
+	ChartData                  chartPayload
 	HasTalkers                 bool
 	HasProtocols               bool
 	HasPorts                   bool
@@ -273,10 +279,12 @@ func buildReportData(meta SessionMeta, start, end, now time.Time, fileStamp stri
 		talkerLabels = append(talkerLabels, t.IP)
 		talkerBytes = append(talkerBytes, t.Bytes)
 	}
-	chartPayload, _ := json.Marshal(map[string]any{
-		"protoLabels": protoLabels, "protoCounts": protoCounts,
-		"talkerLabels": talkerLabels, "talkerBytes": talkerBytes,
-	})
+	chartData := chartPayload{
+		ProtoLabels:  protoLabels,
+		ProtoCounts:  protoCounts,
+		TalkerLabels: talkerLabels,
+		TalkerBytes:  talkerBytes,
+	}
 
 	return reportData{
 		Title:         "GoNetWatch Session Report",
@@ -306,7 +314,7 @@ func buildReportData(meta SessionMeta, start, end, now time.Time, fileStamp stri
 		Alerts:        aRows,
 		ProtoSVG:      template.HTML(buildDonutSVG(pRows)),
 		TalkerSVG:     template.HTML(buildTalkerBarsSVG(tRows)),
-		ChartJSON:     template.JS(chartPayload),
+		ChartData:     chartData,
 		HasTalkers:    len(tRows) > 0,
 		HasProtocols:  len(pRows) > 0,
 		HasPorts:      len(portRows) > 0,
@@ -717,7 +725,7 @@ a{color:var(--blue)}
 
 <footer>GoNetWatch session report &middot; {{.GeneratedAt}} &middot; static SVG charts always available; interactive charts require network access for the Chart.js CDN.</footer>
 </div>
-<script id="report-data" type="application/json">{{.ChartJSON}}</script>
+<script id="report-data" type="application/json">{{.ChartData}}</script>
 <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js" defer onerror="window.__chartFailed=true"></script>
 <script>
 (function(){

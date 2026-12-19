@@ -98,6 +98,22 @@ func (si *stringInterner) get(b []byte) string {
 	if len(b) == 0 {
 		return ""
 	}
+	if !models.IsPlainASCIIBytes(b) {
+		s := models.SanitizeText(string(b))
+		if si == nil || s == "" {
+			return s
+		}
+		if existing, ok := si.m[s]; ok {
+			return existing
+		}
+		if len(si.m) < maxInternEntries {
+			if si.m == nil {
+				si.m = make(map[string]string, 256)
+			}
+			si.m[s] = s
+		}
+		return s
+	}
 	if si == nil {
 		return string(b)
 	}

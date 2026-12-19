@@ -84,16 +84,36 @@ func Open(path string, write bool) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	mode, flags := "ro", os.O_RDONLY
+	mode, flags := "ro", os.O_RDONLY|syscall.O_NOFOLLOW
 	if write {
-		if err = os.MkdirAll(filepath.Dir(p), 0700); err != nil {
+		dir := filepath.Dir(p)
+		if err = os.MkdirAll(dir, 0o700); err != nil {
 			return nil, err
 		}
-		mode, flags = "rw", os.O_CREATE|os.O_RDWR
+		dirInfo, err := os.Lstat(dir)
+		if err != nil {
+			return nil, err
+		}
+		if dirInfo.Mode()&os.ModeSymlink != 0 || !dirInfo.IsDir() {
+			return nil, fmt.Errorf("database directory %s is not a real directory", dir)
+		}
+		if os.Geteuid() == 0 && dirInfo.Mode().Perm()&0o002 != 0 {
+			return nil, fmt.Errorf("refusing to open writable database in world-writable directory %s as root", dir)
+		}
+		mode, flags = "rw", os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW
 	}
-	f, err := os.OpenFile(p, flags, 0600)
+	f, err := os.OpenFile(p, flags, 0o600)
 	if err != nil {
 		return nil, err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		f.Close()
+		return nil, fmt.Errorf("database path %s is not a regular file", p)
 	}
 	s := &Store{lock: f, writer: write}
 	ok := false

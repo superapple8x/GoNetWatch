@@ -197,8 +197,11 @@ func TestRowCountAndCleanFastPath(t *testing.T) {
 	if got := clean("192.168.1.10 example.org"); got != "192.168.1.10 example.org" {
 		t.Fatalf("clean ASCII: %q", got)
 	}
-	if got := clean("a\x1bb\nc\u0085d"); got != "a b c d" {
+	if got := clean("a\nb\rc\u0085d"); got != "a b c d" {
 		t.Fatalf("clean control: %q", got)
+	}
+	if got := clean("x\x1b[31mred\x1b[0m\x1b]52;c;SGVsbG8=\x07y"); got != "xredy" {
+		t.Fatalf("clean ANSI CSI/OSC: %q", got)
 	}
 
 	m := NewAnalysisModel(nil, "eth0", "", 0)

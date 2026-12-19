@@ -13,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+
+	"gonetwatch/internal/safeexec"
 )
 
 const (
@@ -442,7 +444,7 @@ func redirectRuleArgs(iface string, withComment bool) []string {
 // removeIP6tablesRedirectDrop idempotently deletes any lingering ICMPv6
 // Redirect (137) drop rule installed for iface (commented or fallback).
 func removeIP6tablesRedirectDrop(iface string) {
-	path, err := exec.LookPath("ip6tables")
+	path, err := safeexec.LookPath("ip6tables")
 	if err != nil {
 		return
 	}
@@ -457,9 +459,9 @@ func removeIP6tablesRedirectDrop(iface string) {
 // back out the receiving interface makes the kernel tell the target that the
 // real router MAC is a better next hop, which instantly undoes the NDP poison.
 func installIP6tablesRedirectDrop(iface string) (func(), error) {
-	path, err := exec.LookPath("ip6tables")
+	path, err := safeexec.LookPath("ip6tables")
 	if err != nil {
-		return nil, errors.New("ip6tables not found")
+		return nil, fmt.Errorf("ip6tables not found: %w", err)
 	}
 	base := redirectRuleArgs(iface, true)
 	check := append([]string{"-C"}, base...)

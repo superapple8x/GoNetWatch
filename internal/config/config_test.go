@@ -65,3 +65,77 @@ func TestDNSAlertOptions(t *testing.T) {
 		}
 	}
 }
+
+func TestElevatedIgnoresEnvPaths(t *testing.T) {
+	origEuid := geteuid
+	origCfg := rootConfigDir
+	origState := rootStateDir
+	t.Cleanup(func() {
+		geteuid = origEuid
+		rootConfigDir = origCfg
+		rootStateDir = origState
+	})
+
+	geteuid = func() int { return 0 }
+	rootConfigDir = "/etc/gonetwatch"
+	rootStateDir = "/var/lib/gonetwatch"
+
+	t.Setenv("HOME", "/tmp/attacker")
+	t.Setenv("XDG_CONFIG_HOME", "/tmp/attacker/cfg")
+	t.Setenv("XDG_STATE_HOME", "/tmp/attacker/state")
+
+	cfgPath, err := Path()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfgPath != "/etc/gonetwatch/config.json" {
+		t.Fatalf("root Path() = %q, want /etc/gonetwatch/config.json", cfgPath)
+	}
+
+	dbPath, err := Default().Database()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dbPath != "/var/lib/gonetwatch/history.db" {
+		t.Fatalf("root Database() = %q, want /var/lib/gonetwatch/history.db", dbPath)
+	}
+}
+
+func TestReadFileRejectsSymlinkAndUnsafePermissions(t *testing.T) {
+	dir := t.TempDir()
+	realCfg := filepath.Join(dir, "real.json")
+	if err := os.WriteFile(realCfg, []byte(`{}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadFile(realCfg); err != nil {
+		t.Fatalf("valid 0600 config rejected: %v", err)
+	}
+
+	// Group-writable config must be rejected.
+	if err := os.Chmod(realCfg, 0o660); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadFile(realCfg); err == nil {
+		t.Fatal("accepted group-writable config file")
+	}
+
+	// World-writable config must be rejected.
+	if err := os.Chmod(realCfg, 0o666); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadFile(realCfg); err == nil {
+		t.Fatal("accepted world-writable config file")
+	}
+
+	// Symlink config must be rejected (O_NOFOLLOW).
+	if err := os.Chmod(realCfg, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	linkCfg := filepath.Join(dir, "link.json")
+	if err := os.Symlink(realCfg, linkCfg); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadFile(linkCfg); err == nil {
+		t.Fatal("accepted symlink config file")
+	}
+}

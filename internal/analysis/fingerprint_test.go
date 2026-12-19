@@ -138,6 +138,15 @@ func TestFingerprintAgreementAndroidLinuxAndJA4Rotation(t *testing.T) {
 	const mac = "00:aa:bb:cc:dd:01"
 
 	// DHCP says Android 14 (+40)
+	if ev, ok := classifyDHCPVendorClass("android-dhcp-14\x1b]52;c;SGVsbG8=\x07;evil"); !ok || ev.label != "Android 14" {
+		t.Fatalf("DHCP version label leaked untrusted bytes: ok=%v ev=%+v", ok, ev)
+	}
+	if ev, ok := classifyDHCPVendorClass("android-dhcp-12345678901234567890"); !ok || len(ev.label) > len("Android ")+maxDHCPVersionLen {
+		t.Fatalf("DHCP version label unbounded: ok=%v ev=%+v", ok, ev)
+	}
+	if ev, ok := classifyDHCPVendorClass("android-dhcp-\x1b[31m"); !ok || ev.label != "Android" {
+		t.Fatalf("DHCP non-version escape sequence accepted: ok=%v ev=%+v", ok, ev)
+	}
 	s.ProcessPacket(models.PacketData{
 		Timestamp: start,
 		SrcIP:     "10.0.0.44",

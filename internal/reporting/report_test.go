@@ -1,6 +1,7 @@
 package reporting
 
 import (
+	"encoding/json"
 	"gonetwatch/internal/analysis"
 	"gonetwatch/internal/models"
 	"gonetwatch/internal/storage"
@@ -149,7 +150,8 @@ func TestReportReadableFormatting(t *testing.T) {
 func TestReportEscapesHTML(t *testing.T) {
 	stats := analysis.NewTrafficStats()
 	evil := `<script>alert("x")</script>.example.com`
-	stats.ProcessPacket(models.PacketData{SrcIP: "10.0.0.9", DstIP: "1.1.1.1", Length: 100, Protocol: "TCP", DstPort: 443, Hostname: evil})
+	evilIP := `</script><script>alert(1)</script>`
+	stats.ProcessPacket(models.PacketData{SrcIP: evilIP, DstIP: "1.1.1.1", Length: 100, Protocol: "TCP", DstPort: 443, Hostname: evil})
 	stats.Close()
 
 	filename, err := generateTestReport(stats, SessionMeta{}, "html")
@@ -159,11 +161,29 @@ func TestReportEscapesHTML(t *testing.T) {
 	defer os.Remove(filename)
 	raw, _ := os.ReadFile(filename)
 	html := string(raw)
-	if strings.Contains(html, evil) {
-		t.Error("report contains unescaped hostname")
+	if strings.Contains(html, evil) || strings.Contains(html, evilIP) {
+		t.Error("report contains unescaped script payload")
 	}
 	if !strings.Contains(html, "&lt;script&gt;") {
 		t.Error("expected escaped <script> in report")
+	}
+	// Verify the embedded <script id="report-data"> JSON parses cleanly and preserves data safely.
+	const marker = `<script id="report-data" type="application/json">`
+	start := strings.Index(html, marker)
+	if start < 0 {
+		t.Fatal("missing report-data script tag")
+	}
+	rest := html[start+len(marker):]
+	end := strings.Index(rest, "</script>")
+	if end < 0 {
+		t.Fatal("unterminated report-data script tag")
+	}
+	var payload chartPayload
+	if err := json.Unmarshal([]byte(rest[:end]), &payload); err != nil {
+		t.Fatalf("report-data JSON invalid: %v (raw=%q)", err, rest[:end])
+	}
+	if len(payload.TalkerLabels) == 0 || payload.TalkerLabels[0] != evilIP {
+		t.Fatalf("report-data talkerLabels = %v, want %q", payload.TalkerLabels, evilIP)
 	}
 }
 

@@ -532,15 +532,15 @@ func (f *fingerprintAnalyzer) observeLocked(pkt models.PacketData, srcLocal bool
 
 		// Client DHCP only (option 53 in {1,3,4,7,8} + valid chaddr).
 		if dhcpClient {
-			if fp.DHCPHostname != "" && rec.addName(fp.DHCPHostname, true) {
+			if host := strings.TrimSpace(models.SanitizeText(fp.DHCPHostname)); host != "" && rec.addName(host, true) {
 				metadataChanged = true
 			}
-			if fp.DHCPVendorClass != "" {
-				if rec.vendorClass != fp.DHCPVendorClass {
-					rec.vendorClass = fp.DHCPVendorClass
+			if vc := strings.TrimSpace(models.SanitizeText(fp.DHCPVendorClass)); vc != "" {
+				if rec.vendorClass != vc {
+					rec.vendorClass = vc
 					metadataChanged = true
 				}
-				if ev, ok := classifyDHCPVendorClass(fp.DHCPVendorClass); ok {
+				if ev, ok := classifyDHCPVendorClass(vc); ok {
 					if !rec.hasDHCP || rec.dhcpEv != ev {
 						rec.hasDHCP = true
 						rec.dhcpEv = ev
@@ -551,16 +551,16 @@ func (f *fingerprintAnalyzer) observeLocked(pkt models.PacketData, srcLocal bool
 		}
 
 		// NBNS broadcast name (identity only, never an OS claim).
-		if fp.NBNSName != "" && rec.addName(fp.NBNSName, false) {
+		if nbns := strings.TrimSpace(models.SanitizeText(fp.NBNSName)); nbns != "" && rec.addName(nbns, false) {
 			metadataChanged = true
 		}
 
 		// TLS JA4 (primary) and JA3 (secondary reference metadata).
-		if fp.JA4 != "" {
-			if rec.addJA4(fp.JA4) {
+		if ja4 := strings.TrimSpace(models.SanitizeText(fp.JA4)); ja4 != "" {
+			if rec.addJA4(ja4) {
 				metadataChanged = true
 			}
-			if jm := classifyTLSJA4(fp.JA4); jm.matched {
+			if jm := classifyTLSJA4(ja4); jm.matched {
 				if !rec.hasJA4 || rec.ja4Match != jm {
 					rec.hasJA4 = true
 					rec.ja4Match = jm
@@ -568,7 +568,7 @@ func (f *fingerprintAnalyzer) observeLocked(pkt models.PacketData, srcLocal bool
 				}
 			}
 		}
-		if fp.JA3 != "" && rec.addJA3(fp.JA3) {
+		if ja3 := strings.TrimSpace(models.SanitizeText(fp.JA3)); ja3 != "" && rec.addJA3(ja3) {
 			metadataChanged = true
 		}
 
