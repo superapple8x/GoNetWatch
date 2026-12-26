@@ -18,14 +18,16 @@ import (
 )
 
 const (
-	ipv4ForwardRel    = "net/ipv4/ip_forward"
-	ipv6AllForwardRel = "net/ipv6/conf/all/forwarding"
-	ipv6AcceptRARel   = "net/ipv6/conf/%s/accept_ra"
-	ipv6IfaceFwdRel   = "net/ipv6/conf/%s/forwarding"
+	ipv4ForwardRel            = "net/ipv4/ip_forward"
+	ipv4SendRedirectsAllRel   = "net/ipv4/conf/all/send_redirects"
+	ipv4SendRedirectsIfaceRel = "net/ipv4/conf/%s/send_redirects"
+	ipv6AllForwardRel         = "net/ipv6/conf/all/forwarding"
+	ipv6AcceptRARel           = "net/ipv6/conf/%s/accept_ra"
+	ipv6IfaceFwdRel           = "net/ipv6/conf/%s/forwarding"
 
-	redirectComment        = "gonetwatch-mitm-redirect"
-	forwardingJournalVer   = 1
-	maxJournalBytes        = 16 * 1024
+	redirectComment      = "gonetwatch-mitm-redirect"
+	forwardingJournalVer = 1
+	maxJournalBytes      = 16 * 1024
 )
 
 // procSysRoot, forwardingJournalPath, redirect helpers, and process checks are
@@ -88,6 +90,8 @@ func isValidInterfaceName(iface string) bool {
 func isAllowedSysctlRel(rel, iface string) bool {
 	switch rel {
 	case ipv4ForwardRel, ipv6AllForwardRel,
+		ipv4SendRedirectsAllRel,
+		fmt.Sprintf(ipv4SendRedirectsIfaceRel, iface),
 		fmt.Sprintf(ipv6AcceptRARel, iface),
 		fmt.Sprintf(ipv6IfaceFwdRel, iface):
 		return true
@@ -348,6 +352,17 @@ func EnableForwarding(iface string, ipv6 bool) (*ForwardingState, error) {
 	// changes per-interface forwarding, so save-iface-after-global would save
 	// the wrong baseline.
 	if err := f.remember(ipv4ForwardRel, "1", true); err != nil {
+		return nil, err
+	}
+	// Disable IPv4 ICMP redirects while MITM is active: when we forward a
+	// packet back out the receiving interface the kernel would otherwise tell
+	// the target the real router is a better next hop, undoing the ARP poison.
+	// Both all and per-interface are cleared so the setting holds under either
+	// kernel AND/OR semantics for send_redirects.
+	if err := f.remember(ipv4SendRedirectsAllRel, "0", true); err != nil {
+		return nil, err
+	}
+	if err := f.remember(fmt.Sprintf(ipv4SendRedirectsIfaceRel, iface), "0", true); err != nil {
 		return nil, err
 	}
 	if ipv6 {
