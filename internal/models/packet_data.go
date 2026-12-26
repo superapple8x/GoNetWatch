@@ -40,6 +40,10 @@ type FingerprintData struct {
 	DHCPVendorClass string
 	DHCPHostname    string
 	NBNSName        string
+	// NBNSNetbiosName carries the NBSTAT RDATA names table (tshark field
+	// nbns.netbios_name): the responder's own registered names. NBNSName is
+	// the echoed query name, which active probes turn into wildcard garbage.
+	NBNSNetbiosName string
 }
 
 // IsInitialSYN reports whether the packet is a TCP initial SYN (SYN=1, ACK=0).

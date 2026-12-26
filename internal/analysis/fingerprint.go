@@ -481,8 +481,11 @@ func (f *fingerprintAnalyzer) observeLocked(pkt models.PacketData, srcLocal bool
 	// 0. Instant OS hint from TTL observed on the first packets. Only exact
 	// standard initial TTLs seen on-link are unambiguous; 64 is family-ambiguous
 	// (Linux/Android/Apple all use it) so it emits nothing, as do decremented
-	// (off-link) observations and initial TTL 32. SYN-flagged packets are
-	// skipped: stack classification below already derives the OS family from
+	// (off-link) observations and initial TTL 32. Initial TTL 255 also emits
+	// nothing: it is protocol-mandated on mDNS (RFC 6762) and IPv6 Neighbor
+	// Discovery (RFC 4861), not an OS default, so it produced false Embedded
+	// evidence and bogus conflict notes on ordinary phones. SYN-flagged packets
+	// are skipped: stack classification below already derives the OS family from
 	// TTL+options+window for them, so emitting TTL evidence too would
 	// double-count TTL and inflate confidence.
 	if pkt.TTL > 0 && !pkt.IsSYN() {
@@ -491,8 +494,6 @@ func (f *fingerprintAnalyzer) observeLocked(pkt models.PacketData, srcLocal bool
 			switch initial {
 			case 128:
 				ev = osEvidence{baseFamily: "Windows", label: "Windows", class: "workstation", weight: 10, source: "ttl"}
-			case 255:
-				ev = osEvidence{baseFamily: "Embedded", label: "Embedded", class: "embedded", weight: 8, source: "ttl"}
 			}
 			if ev.baseFamily != "" && (!rec.hasTTL || rec.ttlEv != ev) {
 				rec.hasTTL = true
@@ -564,7 +565,7 @@ func (f *fingerprintAnalyzer) observeLocked(pkt models.PacketData, srcLocal bool
 
 		// Client DHCP only (option 53 in {1,3,4,7,8} + valid chaddr).
 		if dhcpClient {
-			if host := strings.TrimSpace(models.SanitizeText(fp.DHCPHostname)); host != "" && rec.addName(host, true) {
+			if host := strings.TrimSpace(models.SanitizeText(fp.DHCPHostname)); validDeviceName(host, 64) && rec.addName(host, true) {
 				metadataChanged = true
 			}
 			if vc := strings.TrimSpace(models.SanitizeText(fp.DHCPVendorClass)); vc != "" {
@@ -582,9 +583,22 @@ func (f *fingerprintAnalyzer) observeLocked(pkt models.PacketData, srcLocal bool
 			}
 		}
 
-		// NBNS broadcast name (identity only, never an OS claim).
-		if nbns := strings.TrimSpace(models.SanitizeText(fp.NBNSName)); nbns != "" && rec.addName(nbns, false) {
-			metadataChanged = true
+		// NBNS names (identity only, never an OS claim). Prefer the NBSTAT RDATA
+		// names table (nbns.netbios_name → FP.NBNSNetbiosName), which carries the
+		// responder's own registered names; fall back to the echoed query name
+		// (nbns.name → FP.NBNSName). Both are validated: tshark renders
+		// non-printable bytes inside field values as literal "<XX>" text, and an
+		// NBSTAT reply echoes the probe's wildcard query name as "*<00><00>...".
+		// Multiple names arrive comma-joined from tshark's field aggregator.
+		nbnsNames := fp.NBNSNetbiosName
+		if nbnsNames == "" {
+			nbnsNames = fp.NBNSName
+		}
+		for _, nbns := range strings.Split(nbnsNames, ",") {
+			nbns = strings.TrimSpace(models.SanitizeText(nbns))
+			if validNBNSName(nbns) && rec.addName(nbns, false) {
+				metadataChanged = true
+			}
 		}
 
 		// TLS JA4 (primary) and JA3 (secondary reference metadata).
@@ -748,6 +762,30 @@ func (r *deviceRecord) addName(name string, preferPrimary bool) bool {
 		return true
 	}
 	return changed
+}
+
+// validDeviceName reports whether s is a plausible device name learned from
+// NBNS or DHCP metadata. tshark renders non-printable bytes inside field
+// values as literal "<XX>" escape text (an NBNS wildcard echo comes through
+// as "*<00><00>..."), and such artifacts must never become a device hostname.
+// maxLen bounds the name (15 for NetBIOS names, 64 for DHCP hostnames).
+func validDeviceName(s string, maxLen int) bool {
+	if s == "" || len(s) > maxLen {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < 0x20 || c >= 0x7f || c == '<' || c == '>' {
+			return false
+		}
+	}
+	return true
+}
+
+// validNBNSName applies NetBIOS naming rules on top of validDeviceName:
+// computer names are at most 15 chars and cannot contain \ / : * ? " < > |.
+func validNBNSName(s string) bool {
+	return validDeviceName(s, 15) && s != "*" && !strings.ContainsAny(s, `\/:*?"|`)
 }
 
 func (r *deviceRecord) addJA4(ja4 string) bool {

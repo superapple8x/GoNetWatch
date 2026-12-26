@@ -2,6 +2,7 @@ package analysis
 
 import (
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -121,13 +122,28 @@ func TestProbeTTL127DecrementedEmitsNothing(t *testing.T) {
 	}
 }
 
-// TestProbeTTL255EmitsEmbeddedEvidence: an on-link non-SYN packet with TTL 255
-// instantly yields Embedded (weight 8, source "ttl").
-func TestProbeTTL255EmitsEmbeddedEvidence(t *testing.T) {
+// TestProbeTTL255EmitsNothing: TTL/hlim 255 is protocol-mandated on mDNS
+// (RFC 6762) and IPv6 Neighbor Discovery (RFC 4861), not an OS default, so it
+// must not produce TTL evidence. It previously yielded a bogus Embedded hint
+// that conflicted with Android/Linux profiles (confidence capped at 40).
+func TestProbeTTL255EmitsNothing(t *testing.T) {
 	s := newTestFPStats("10.0.0.0/24")
 	start := s.GetStartTime()
+	// mDNS-style discovery packet (UDP 5353) with the mandated TTL 255.
 	s.ProcessPacket(models.PacketData{
 		Timestamp: start.Add(time.Second),
+		SrcIP:     "10.0.0.53",
+		DstIP:     "224.0.0.251",
+		SrcMAC:    "00:aa:bb:cc:dd:53",
+		Protocol:  "UDP",
+		SrcPort:   5353,
+		DstPort:   5353,
+		Length:    120,
+		TTL:       255,
+	})
+	// Generic non-SYN packet with TTL 255.
+	s.ProcessPacket(models.PacketData{
+		Timestamp: start.Add(2 * time.Second),
 		SrcIP:     "10.0.0.53",
 		DstIP:     "10.0.0.1",
 		SrcMAC:    "00:aa:bb:cc:dd:53",
@@ -137,14 +153,14 @@ func TestProbeTTL255EmitsEmbeddedEvidence(t *testing.T) {
 		TTL:       255,
 	})
 	s.Close()
-	snap := s.FingerprintSnapshot(start.Add(2 * time.Second))
+	snap := s.FingerprintSnapshot(start.Add(3 * time.Second))
 	if len(snap.Devices) != 1 {
 		t.Fatalf("got %d devices, want 1: %+v", len(snap.Devices), snap.Devices)
 	}
 	d := snap.Devices[0]
-	if d.OSFamily != "Embedded" || d.BaseFamily != "Embedded" || d.Class != "embedded" ||
-		d.Confidence != 8 || d.Conflict || !slices.Contains(d.Evidence, "ttl") {
-		t.Fatalf("unexpected TTL-255 profile: %+v", d)
+	if d.OSFamily != "" || d.BaseFamily != "" || d.Confidence != 0 || d.Conflict ||
+		slices.Contains(d.Evidence, "ttl") {
+		t.Fatalf("TTL 255 must emit no evidence, got %+v", d)
 	}
 }
 
@@ -336,5 +352,149 @@ func TestProbeInitialSYNBehaviorUnchanged(t *testing.T) {
 	}
 	if d.StackHash == 0 {
 		t.Fatal("initial SYN must set stackKey")
+	}
+}
+
+// TestProbeMDNS255KeepsAndroidConflictFree: regression test for the false
+// "ttl=Embedded" conflict seen on an Android target. mDNS/IPv6-ND packets
+// carry protocol-mandated TTL/hlim 255; they must not add Embedded evidence
+// that conflicts with the stack=Linux + SNI/DNS=Android profile.
+func TestProbeMDNS255KeepsAndroidConflictFree(t *testing.T) {
+	s := newTestFPStats("10.0.0.0/24")
+	start := s.GetStartTime()
+	linuxOpts, linuxLen := mustHexOpts(t, probeLinuxOptsHex)
+	const mac = "00:aa:bb:cc:dd:71"
+	// Initial SYN with a Linux/Android kernel layout -> stack=Linux (30).
+	s.ProcessPacket(models.PacketData{
+		Timestamp: start.Add(time.Second),
+		SrcIP:     "10.0.0.71",
+		DstIP:     "142.250.72.14",
+		SrcMAC:    mac,
+		Protocol:  "TCP",
+		SrcPort:   51234,
+		DstPort:   443,
+		Length:    74,
+		TTL:       64,
+		DF:        true,
+		TCPFlags:  0x0002,
+		TCPWindow: 65535,
+		FP:        &models.FingerprintData{TCPOptions: linuxOpts, TCPOptionsLen: linuxLen},
+	})
+	// Android-exclusive endpoint -> SNI/DNS=Android (25), refining Linux.
+	s.ProcessPacket(models.PacketData{
+		Timestamp: start.Add(2 * time.Second),
+		SrcIP:     "10.0.0.71",
+		DstIP:     "142.250.72.14",
+		SrcMAC:    mac,
+		Protocol:  "TCP",
+		SrcPort:   51234,
+		DstPort:   443,
+		Length:    517,
+		TTL:       64,
+		DF:        true,
+		TCPFlags:  0x0018,
+		SNI:       "mtalk.google.com",
+	})
+	// mDNS discovery packet with protocol-mandated TTL 255: must not emit
+	// ttl=Embedded evidence (the bug behind the conflict note).
+	s.ProcessPacket(models.PacketData{
+		Timestamp: start.Add(3 * time.Second),
+		SrcIP:     "10.0.0.71",
+		DstIP:     "224.0.0.251",
+		SrcMAC:    mac,
+		Protocol:  "UDP",
+		SrcPort:   5353,
+		DstPort:   5353,
+		Length:    120,
+		TTL:       255,
+	})
+	s.Close()
+	snap := s.FingerprintSnapshot(start.Add(4 * time.Second))
+	if len(snap.Devices) != 1 {
+		t.Fatalf("got %d devices, want 1: %+v", len(snap.Devices), snap.Devices)
+	}
+	d := snap.Devices[0]
+	if d.BaseFamily != "Android" || d.OSFamily != "Android" || d.Conflict || d.Confidence != 55 ||
+		!slices.Contains(d.Evidence, "stack") || !slices.Contains(d.Evidence, "SNI/DNS") ||
+		slices.Contains(d.Evidence, "ttl") {
+		t.Fatalf("Android profile must stay conflict-free at 55, got %+v", d)
+	}
+}
+
+// TestProbeDeviceNameValidation: tshark renders non-printable bytes inside
+// field values as literal "<XX>" text, and an NBSTAT reply echoes the probe's
+// wildcard query name — neither may ever become a device hostname. Real names
+// (NBSTAT RDATA table, DHCP hostname, plain NBNS names) must still be learned.
+func TestProbeDeviceNameValidation(t *testing.T) {
+	const mac = "00:aa:bb:cc:dd:72"
+	newPkt := func(s *TrafficStats, start time.Time, ts time.Duration, fp *models.FingerprintData) models.PacketData {
+		return models.PacketData{
+			Timestamp: start.Add(ts),
+			SrcIP:     "10.0.0.72",
+			DstIP:     "10.0.0.1",
+			SrcMAC:    mac,
+			Protocol:  "UDP",
+			SrcPort:   137,
+			DstPort:   137,
+			Length:    100,
+			TTL:       64,
+			FP:        fp,
+		}
+	}
+	onlyDevice := func(s *TrafficStats, start time.Time) Device {
+		t.Helper()
+		s.Close()
+		snap := s.FingerprintSnapshot(start.Add(10 * time.Second))
+		if len(snap.Devices) != 1 {
+			t.Fatalf("got %d devices, want 1: %+v", len(snap.Devices), snap.Devices)
+		}
+		return snap.Devices[0]
+	}
+
+	// Garbage artifacts must be rejected.
+	s := newTestFPStats("10.0.0.0/24")
+	start := s.GetStartTime()
+	// Literal "<XX>" escape text (what tshark emits for the echoed wildcard).
+	s.ProcessPacket(newPkt(s, start, time.Second, &models.FingerprintData{NBNSName: "*<00><00><00><00>"}))
+	// Raw NUL-padded wildcard: SanitizeText maps NULs to spaces, TrimSpace
+	// leaves "*", which the NetBIOS rules reject.
+	s.ProcessPacket(newPkt(s, start, 2*time.Second, &models.FingerprintData{NBNSName: "*" + strings.Repeat("\x00", 15)}))
+	// DHCP hostname carrying the same escape artifact.
+	s.ProcessPacket(newPkt(s, start, 3*time.Second, &models.FingerprintData{
+		DHCPMsgType: 1, DHCPClientMAC: mac, DHCPHostname: "bad<00>name",
+	}))
+	if d := onlyDevice(s, start); d.Hostname != "" {
+		t.Fatalf("garbage names must not become hostname, got %q", d.Hostname)
+	}
+
+	// The NBSTAT RDATA names table is preferred over the echoed query name,
+	// and comma-joined multiple names are split and learned individually.
+	s2 := newTestFPStats("10.0.0.0/24")
+	start2 := s2.GetStartTime()
+	s2.ProcessPacket(newPkt(s2, start2, time.Second, &models.FingerprintData{
+		NBNSName:        "*<00><00><00>",
+		NBNSNetbiosName: "DERRY-PC,WORKGROUP",
+	}))
+	if d := onlyDevice(s2, start2); d.Hostname != "DERRY-PC" {
+		t.Fatalf("netbios table name must win, got hostname %q", d.Hostname)
+	}
+
+	// Fallback: a plain NBNS name (e.g. from the target's own registration
+	// broadcast) is still learned when no RDATA table is present.
+	s3 := newTestFPStats("10.0.0.0/24")
+	start3 := s3.GetStartTime()
+	s3.ProcessPacket(newPkt(s3, start3, time.Second, &models.FingerprintData{NBNSName: "DERRY-PC"}))
+	if d := onlyDevice(s3, start3); d.Hostname != "DERRY-PC" {
+		t.Fatalf("plain NBNS name must be learned, got hostname %q", d.Hostname)
+	}
+
+	// A valid DHCP hostname is still learned.
+	s4 := newTestFPStats("10.0.0.0/24")
+	start4 := s4.GetStartTime()
+	s4.ProcessPacket(newPkt(s4, start4, time.Second, &models.FingerprintData{
+		DHCPMsgType: 1, DHCPClientMAC: mac, DHCPHostname: "pixel-7",
+	}))
+	if d := onlyDevice(s4, start4); d.Hostname != "pixel-7" {
+		t.Fatalf("valid DHCP hostname must be learned, got %q", d.Hostname)
 	}
 }

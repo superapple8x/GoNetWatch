@@ -38,11 +38,15 @@ var fpRareFields = [...]string{
 	"dhcp.hw.mac_addr",
 	"dhcp.option.vendor_class_id",
 	"dhcp.option.hostname",
+	// nbns.name is the echoed query name (active NBSTAT probes turn it into
+	// wildcard garbage like "*<00><00>..."); nbns.netbios_name is the NBSTAT
+	// RDATA names table carrying the responder's own registered names.
 	"nbns.name",
+	"nbns.netbios_name",
 }
 
-// len(fpRareFields)-1 tabs represents 8 empty trailing columns.
-var emptyRareTail = []byte("\t\t\t\t\t\t\t")
+// len(fpRareFields)-1 tabs: the all-empty rare tail used by the fast path.
+var emptyRareTail = []byte("\t\t\t\t\t\t\t\t")
 
 const (
 	fpScalarStart     = len(fields) + len(dnsFields)
@@ -233,6 +237,7 @@ func parseFingerprintPacket(line []byte, ips, hosts, macs, fps *stringInterner, 
 		fp.DHCPVendorClass = fps.get(r[5])
 		fp.DHCPHostname = fps.get(r[6])
 		fp.NBNSName = fps.get(r[7])
+		fp.NBNSNetbiosName = fps.get(r[8])
 	}
 	p.FP = fp
 	return p, nil

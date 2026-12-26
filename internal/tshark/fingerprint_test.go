@@ -49,7 +49,7 @@ func TestFingerprintCaptureArgs(t *testing.T) {
 	}
 }
 
-func makeFPLine(base string, dns []string, scalars [6]string, sll string, withSLL bool, rare [8]string) string {
+func makeFPLine(base string, dns []string, scalars [6]string, sll string, withSLL bool, rare [9]string) string {
 	var parts []string
 	parts = append(parts, base)
 	if len(dns) == 0 {
@@ -68,7 +68,7 @@ func TestParseFingerprintPacket(t *testing.T) {
 	tcpBase := "1700000000.123456789\t74\t10.0.0.5\t10.0.0.1\t51234\t443\t\t\t\t\t\t00:11:22:33:44:55\t\t\t\t\taa:bb:cc:dd:ee:01"
 
 	// 1. Non-SYN TCP data packet with TCP timestamp options and empty rare tail -> fast path, p.FP == nil.
-	nonSYN := makeFPLine(tcpBase, nil, [6]string{"64", "True", "", "0x0010", "501", "0101080a0102030405060708"}, "", false, [8]string{})
+	nonSYN := makeFPLine(tcpBase, nil, [6]string{"64", "True", "", "0x0010", "501", "0101080a0102030405060708"}, "", false, [9]string{})
 	p, err := parseFingerprintPacket([]byte(nonSYN), nil, nil, nil, nil, false)
 	if err != nil {
 		t.Fatalf("non-SYN parse failed: %v", err)
@@ -78,7 +78,7 @@ func TestParseFingerprintPacket(t *testing.T) {
 	}
 
 	// 2. Initial SYN with MSS,NOP,WS,NOP,NOP,SACK -> decodes options.
-	synLine := makeFPLine(tcpBase, nil, [6]string{"128", "True", "", "0x0002", "64240", "020405b40103030701010402"}, "", false, [8]string{})
+	synLine := makeFPLine(tcpBase, nil, [6]string{"128", "True", "", "0x0002", "64240", "020405b40103030701010402"}, "", false, [9]string{})
 	p, err = parseFingerprintPacket([]byte(synLine), nil, nil, nil, nil, false)
 	if err != nil {
 		t.Fatalf("SYN parse failed: %v", err)
@@ -93,7 +93,7 @@ func TestParseFingerprintPacket(t *testing.T) {
 
 	// 2b. SYN-ACK (SYN=1, ACK=1) also decodes TCP options so active probes can
 	// classify the responder's stack from its reply.
-	synackLine := makeFPLine(tcpBase, nil, [6]string{"128", "True", "", "0x0012", "65535", "020405b40103030801010402"}, "", false, [8]string{})
+	synackLine := makeFPLine(tcpBase, nil, [6]string{"128", "True", "", "0x0012", "65535", "020405b40103030801010402"}, "", false, [9]string{})
 	p, err = parseFingerprintPacket([]byte(synackLine), nil, nil, nil, nil, false)
 	if err != nil {
 		t.Fatalf("SYN-ACK parse failed: %v", err)
@@ -109,7 +109,7 @@ func TestParseFingerprintPacket(t *testing.T) {
 
 	// 3. IPv6 hop limit fallback when ip.ttl is empty.
 	v6Base := "1700000000.5\t86\t\t\t51234\t443\t\t\t\t\t\t00:11:22:33:44:55\t\t\t2001:db8::5\t2001:db8::1\taa:bb:cc:dd:ee:02"
-	v6Line := makeFPLine(v6Base, nil, [6]string{"", "", "64", "0x0012", "65535", ""}, "", false, [8]string{})
+	v6Line := makeFPLine(v6Base, nil, [6]string{"", "", "64", "0x0012", "65535", ""}, "", false, [9]string{})
 	p, err = parseFingerprintPacket([]byte(v6Line), nil, nil, nil, nil, false)
 	if err != nil || p.TTL != 64 || p.DF || p.IsInitialSYN() || p.FP != nil {
 		t.Fatalf("unexpected IPv6 packet: %+v err=%v", p, err)
@@ -117,7 +117,7 @@ func TestParseFingerprintPacket(t *testing.T) {
 
 	// 4. TLS + DHCP + NBNS rare tail and buffer-alias safety.
 	var ips, hosts, macs, fps stringInterner
-	rareLine := makeFPLine(tcpBase, nil, [6]string{"64", "False", "", "0x0018", "32768", ""}, "", false, [8]string{
+	rareLine := makeFPLine(tcpBase, nil, [6]string{"64", "False", "", "0x0018", "32768", ""}, "", false, [9]string{
 		"t13d1516h2_8daaf6152771_e5627efa2ab1",
 		"3bfdb2fe0123456789abcdef01234567",
 		"Mozilla/5.0",
@@ -148,7 +148,7 @@ func TestParseFingerprintPacket(t *testing.T) {
 
 	// 5. -i any (SLL2) fallback MAC + empty rare tail fast path.
 	noEthBase := strings.TrimSuffix(tcpBase, "aa:bb:cc:dd:ee:01")
-	anyLine := makeFPLine(noEthBase, nil, [6]string{"64", "1", "", "0x0010", "501", ""}, "AA:BB:CC:DD:EE:77", true, [8]string{})
+	anyLine := makeFPLine(noEthBase, nil, [6]string{"64", "1", "", "0x0010", "501", ""}, "AA:BB:CC:DD:EE:77", true, [9]string{})
 	p, err = parseFingerprintPacket([]byte(anyLine), &ips, &hosts, &macs, &fps, true)
 	if err != nil || p.SrcMAC != "aa:bb:cc:dd:ee:77" || !p.DF || p.FP != nil {
 		t.Fatalf("any/SLL2 packet failed: %+v err=%v", p, err)
@@ -161,14 +161,14 @@ func TestParseFingerprintPacket(t *testing.T) {
 		"extra_rare_column": rareLine + "\textra",
 		"legacy_line":       sample,
 		"dns_line":          sample + questionFields,
-		"bad_ttl":           makeFPLine(tcpBase, nil, [6]string{"256", "True", "", "0x0010", "501", ""}, "", false, [8]string{}),
-		"bad_df":            makeFPLine(tcpBase, nil, [6]string{"64", "maybe", "", "0x0010", "501", ""}, "", false, [8]string{}),
-		"bad_tcp_flags":     makeFPLine(tcpBase, nil, [6]string{"64", "True", "", "0xzzzz", "501", ""}, "", false, [8]string{}),
-		"bad_tcp_window":    makeFPLine(tcpBase, nil, [6]string{"64", "True", "", "0x0010", "70000", ""}, "", false, [8]string{}),
-		"bad_syn_opts_hex":  makeFPLine(tcpBase, nil, [6]string{"64", "True", "", "0x0002", "64240", "0204zz"}, "", false, [8]string{}),
-		"bad_syn_opts_odd":  makeFPLine(tcpBase, nil, [6]string{"64", "True", "", "0x0002", "64240", "020"}, "", false, [8]string{}),
-		"bad_syn_opts_long": makeFPLine(tcpBase, nil, [6]string{"64", "True", "", "0x0002", "64240", strings.Repeat("01", 41)}, "", false, [8]string{}),
-		"bad_dhcp_type":     makeFPLine(tcpBase, nil, [6]string{"64", "False", "", "", "", ""}, "", false, [8]string{"", "", "", "999", "", "", "", ""}),
+		"bad_ttl":           makeFPLine(tcpBase, nil, [6]string{"256", "True", "", "0x0010", "501", ""}, "", false, [9]string{}),
+		"bad_df":            makeFPLine(tcpBase, nil, [6]string{"64", "maybe", "", "0x0010", "501", ""}, "", false, [9]string{}),
+		"bad_tcp_flags":     makeFPLine(tcpBase, nil, [6]string{"64", "True", "", "0xzzzz", "501", ""}, "", false, [9]string{}),
+		"bad_tcp_window":    makeFPLine(tcpBase, nil, [6]string{"64", "True", "", "0x0010", "70000", ""}, "", false, [9]string{}),
+		"bad_syn_opts_hex":  makeFPLine(tcpBase, nil, [6]string{"64", "True", "", "0x0002", "64240", "0204zz"}, "", false, [9]string{}),
+		"bad_syn_opts_odd":  makeFPLine(tcpBase, nil, [6]string{"64", "True", "", "0x0002", "64240", "020"}, "", false, [9]string{}),
+		"bad_syn_opts_long": makeFPLine(tcpBase, nil, [6]string{"64", "True", "", "0x0002", "64240", strings.Repeat("01", 41)}, "", false, [9]string{}),
+		"bad_dhcp_type":     makeFPLine(tcpBase, nil, [6]string{"64", "False", "", "", "", ""}, "", false, [9]string{"", "", "", "999", "", "", "", ""}),
 	} {
 		if _, err := parseFingerprintPacket([]byte(bad), nil, nil, nil, nil, false); err == nil {
 			t.Errorf("%s: expected error, accepted %q", name, bad)
@@ -441,11 +441,11 @@ func buildLargeTLSClientHello() []byte {
 	writeExt(51, ksData)
 
 	var body bytes.Buffer
-	body.Write([]byte{0x03, 0x03})            // legacy_version TLS 1.2
-	body.Write(bytes.Repeat([]byte{0x11}, 32)) // random
-	body.WriteByte(0)                         // session_id len
+	body.Write([]byte{0x03, 0x03})                         // legacy_version TLS 1.2
+	body.Write(bytes.Repeat([]byte{0x11}, 32))             // random
+	body.WriteByte(0)                                      // session_id len
 	body.Write([]byte{0x00, 0x04, 0x13, 0x01, 0x13, 0x02}) // cipher suites
-	body.Write([]byte{0x01, 0x00})            // compression null
+	body.Write([]byte{0x01, 0x00})                         // compression null
 	_ = binary.Write(&body, binary.BigEndian, uint16(exts.Len()))
 	body.Write(exts.Bytes())
 
@@ -518,11 +518,11 @@ func TestOfflineFingerprintLargeClientHelloSnapLen(t *testing.T) {
 
 func BenchmarkParseFingerprintEmptyRareTail(b *testing.B) {
 	rawSamples := []string{
-		makeFPLine(benchSamples[0], nil, [6]string{"64", "True", "", "0x0010", "501", "0101080a0102030405060708"}, "", false, [8]string{}),
-		makeFPLine(benchSamples[1], nil, [6]string{"64", "True", "", "", "", ""}, "", false, [8]string{}),
-		makeFPLine(benchSamples[2], nil, [6]string{"64", "True", "", "0x0018", "501", ""}, "", false, [8]string{}),
-		makeFPLine(benchSamples[3], nil, [6]string{"", "", "64", "0x0010", "501", ""}, "", false, [8]string{}),
-		makeFPLine(benchSamples[4], nil, [6]string{"", "", "", "", "", ""}, "", false, [8]string{}),
+		makeFPLine(benchSamples[0], nil, [6]string{"64", "True", "", "0x0010", "501", "0101080a0102030405060708"}, "", false, [9]string{}),
+		makeFPLine(benchSamples[1], nil, [6]string{"64", "True", "", "", "", ""}, "", false, [9]string{}),
+		makeFPLine(benchSamples[2], nil, [6]string{"64", "True", "", "0x0018", "501", ""}, "", false, [9]string{}),
+		makeFPLine(benchSamples[3], nil, [6]string{"", "", "64", "0x0010", "501", ""}, "", false, [9]string{}),
+		makeFPLine(benchSamples[4], nil, [6]string{"", "", "", "", "", ""}, "", false, [9]string{}),
 	}
 	lines := make([][]byte, len(rawSamples))
 	for i, s := range rawSamples {
@@ -548,7 +548,7 @@ func BenchmarkParseFingerprintEmptyRareTail(b *testing.B) {
 }
 
 func BenchmarkParseFingerprintSYN(b *testing.B) {
-	line := []byte(makeFPLine(benchSamples[0], nil, [6]string{"64", "True", "", "0x0002", "64240", "020405b40103030701010402"}, "", false, [8]string{}))
+	line := []byte(makeFPLine(benchSamples[0], nil, [6]string{"64", "True", "", "0x0002", "64240", "020405b40103030701010402"}, "", false, [9]string{}))
 	var ips, hosts, macs, fps stringInterner
 	if _, err := parseFingerprintPacket(line, &ips, &hosts, &macs, &fps, false); err != nil {
 		b.Fatal(err)
@@ -564,4 +564,68 @@ func BenchmarkParseFingerprintSYN(b *testing.B) {
 		sink = p
 	}
 	_ = sink
+}
+
+// TestParseFingerprintNBSTATNames verifies the two NBNS rare columns: the
+// echoed query name (nbns.name) may be wildcard escape garbage while the
+// RDATA names table (nbns.netbios_name) carries the responder's real names.
+func TestParseFingerprintNBSTATNames(t *testing.T) {
+	tcpBase := "1700000000.123456789\t74\t10.0.0.71\t10.0.0.1\t137\t137\t\t\t\t\t\t00:11:22:33:44:55\t\t\t\t\taa:bb:cc:dd:ee:71"
+	line := makeFPLine(tcpBase, nil, [6]string{"64", "False", "", "0x0010", "501", ""}, "", false, [9]string{
+		"", "", "", "", "", "", "",
+		"*<00><00><00><00><00><00><00><00><00><00><00><00><00><00><00>",
+		"DERRY-PC",
+	})
+	var ips, hosts, macs, fps stringInterner
+	p, err := parseFingerprintPacket([]byte(line), &ips, &hosts, &macs, &fps, false)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if p.FP == nil {
+		t.Fatal("expected FP metadata for NBNS packet")
+	}
+	if p.FP.NBNSName == "" || p.FP.NBNSNetbiosName != "DERRY-PC" {
+		t.Fatalf("NBNS columns: name=%q netbios=%q, want garbage name + DERRY-PC",
+			p.FP.NBNSName, p.FP.NBNSNetbiosName)
+	}
+}
+
+// TestOfflineFingerprintNBSTATNames runs a crafted RFC 1002 NBSTAT response
+// (echoed wildcard query name + RDATA names table with the real computer
+// name) through the real tshark binary and asserts the extractor picks up
+// the RDATA name, not the wildcard echo.
+func TestOfflineFingerprintNBSTATNames(t *testing.T) {
+	// Encoded wildcard query name: "*" + 15 NULs (32 nibbles).
+	encName := append([]byte{0x20}, []byte("CK"+strings.Repeat("A", 30))...)
+	encName = append(encName, 0x00)
+	// RDATA: 1 name, "DERRY-PC" space-padded to 15, suffix 0, flags 0x0004.
+	name15 := append([]byte("DERRY-PC"), bytes.Repeat([]byte{' '}, 7)...)
+	rdata := append([]byte{0x01}, name15...)
+	rdata = append(rdata, 0x00, 0x00, 0x04)
+	payload := []byte{0x80, 0xf0, 0x85, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00}
+	payload = append(payload, encName...)
+	payload = append(payload, 0x00, 0x21, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, byte(len(rdata)))
+	payload = append(payload, rdata...)
+
+	srcMAC := [6]byte{0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x71}
+	dstMAC := [6]byte{0x00, 0x11, 0x22, 0x33, 0x44, 0x55}
+	frame := buildEth(dstMAC, srcMAC, 0x0800,
+		buildIPv4([4]byte{10, 0, 0, 71}, [4]byte{10, 0, 0, 1}, 17, 64, false,
+			buildUDP(137, 137, payload)))
+	file := filepath.Join(t.TempDir(), "nbstat.pcap")
+	writePCAP(t, file, 1, []pcapFrame{{tsSec: 1700000000, data: frame}})
+
+	lines := runOfflineFingerprintTShark(t, "eth0", file)
+	if len(lines) != 1 {
+		t.Fatalf("got %d lines, want 1", len(lines))
+	}
+	var ips, hosts, macs, fps stringInterner
+	p, err := parseFingerprintPacket(lines[0], &ips, &hosts, &macs, &fps, false)
+	if err != nil || p.FP == nil {
+		t.Fatalf("NBSTAT: %+v err=%v", p, err)
+	}
+	if p.FP.NBNSNetbiosName != "DERRY-PC" {
+		t.Fatalf("netbios name = %q, want DERRY-PC (echoed query name was %q)",
+			p.FP.NBNSNetbiosName, p.FP.NBNSName)
+	}
 }
