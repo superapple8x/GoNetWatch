@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"net"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -158,7 +159,7 @@ func expectedPoisonBurst(e *Engine) []arpFields {
 // iterations of two op=2 replies advertising the REAL gateway/target MACs.
 func expectedCleanupBurst(e *Engine) []arpFields {
 	var out []arpFields
-	for i := 0; i < 3; i++ {
+	for range 3 {
 		out = append(out,
 			// Advertise the real gateway MAC to the target.
 			arpFields{ethDst: e.TargetMAC, ethSrc: e.HostMAC, op: 2, sha: e.GatewayMAC, spa: e.GatewayIP, tha: e.TargetMAC, tpa: e.TargetIP},
@@ -214,13 +215,7 @@ func TestSpoofLoopSendsARPRequestsAlongsideReplies(t *testing.T) {
 	// request or op=2 reply sourced from HostMAC), never a heal frame.
 	for i, raw := range frames[:cleanupStart] {
 		got := decodeARPFields(t, raw)
-		poison := false
-		for _, want := range wantPoison {
-			if got.matches(want) {
-				poison = true
-				break
-			}
-		}
+		poison := slices.ContainsFunc(wantPoison, got.matches)
 		if !poison {
 			t.Errorf("frame %d before cleanup is not a poison frame: %s", i, got)
 		}

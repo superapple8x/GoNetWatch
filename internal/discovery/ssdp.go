@@ -16,11 +16,11 @@ import (
 )
 
 const (
-	ssdpMulticastIP    = "239.255.255.250"
-	ssdpPort           = 1900
-	ssdpFetchTimeout   = 1500 * time.Millisecond
-	ssdpMaxXMLBytes    = 64 * 1024
-	ssdpRetryDelay     = 3 * time.Second
+	ssdpMulticastIP  = "239.255.255.250"
+	ssdpPort         = 1900
+	ssdpFetchTimeout = 1500 * time.Millisecond
+	ssdpMaxXMLBytes  = 64 * 1024
+	ssdpRetryDelay   = 3 * time.Second
 )
 
 var ssdpMSearchRoot = []byte(
@@ -87,9 +87,7 @@ func watchSSDP(
 	}
 
 	var readWG sync.WaitGroup
-	readWG.Add(1)
-	go func() {
-		defer readWG.Done()
+	readWG.Go(func() {
 		buf := make([]byte, 2048)
 		for {
 			n, src, err := conn.ReadFromUDP(buf)
@@ -127,7 +125,7 @@ func watchSSDP(
 				}
 			}(ipStr, loc)
 		}
-	}()
+	})
 
 	dst := &net.UDPAddr{IP: net.ParseIP(ssdpMulticastIP), Port: ssdpPort}
 	delays := []time.Duration{0, ssdpRetryDelay}

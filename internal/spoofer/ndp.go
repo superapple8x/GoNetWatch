@@ -120,7 +120,7 @@ func parseIPv6Hex(s string) net.IP {
 		return nil
 	}
 	ip := make(net.IP, net.IPv6len)
-	for i := 0; i < net.IPv6len; i++ {
+	for i := range net.IPv6len {
 		hi, ok := hexNibble(s[i*2])
 		if !ok {
 			return nil

@@ -1,7 +1,6 @@
 package supervisor
 
 import (
-	"context"
 	"errors"
 	"net"
 	"sync"
@@ -77,8 +76,7 @@ func TestAsymmetricPathAlertFiresOnceAndRearms(t *testing.T) {
 	engine := testEngine()
 	cfg := asymmetricTestConfig()
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	go Run(ctx, "eth0", asymTarget, engine, stats, cfg)
 
 	// Download-only: router -> target. The target never uploads.
@@ -118,8 +116,7 @@ func TestNoAsymmetricAlertWhenBidirectional(t *testing.T) {
 	engine := testEngine()
 	cfg := asymmetricTestConfig()
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	go Run(ctx, "eth0", asymTarget, engine, stats, cfg)
 
 	stopDownload := startFeeder(stats, models.PacketData{SrcIP: "10.0.0.1", DstIP: asymTarget, Length: 600, Protocol: "TCP"})
@@ -158,8 +155,7 @@ func TestNoAsymmetricAlertWhilePaused(t *testing.T) {
 		return nil, errors.New("timeout waiting for ARP reply")
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	go Run(ctx, "eth0", asymTarget, engine, stats, cfg)
 
 	// Heavy download-only traffic while paused must not alert.

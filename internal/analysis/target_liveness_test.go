@@ -72,7 +72,7 @@ func TestLocalIPv6RefreshesTargetLiveness(t *testing.T) {
 func TestAddLocalIPBounded(t *testing.T) {
 	stats := NewTrafficStats()
 	stats.SetLocalIPs([]string{"192.168.100.240"})
-	for i := 0; i < maxLocalIPs+10; i++ {
+	for i := range maxLocalIPs + 10 {
 		stats.AddLocalIP(fmt.Sprintf("2001:db8::%x", i+1))
 	}
 	if len(stats.localIPs) != maxLocalIPs {
@@ -92,7 +92,7 @@ func TestTargetIdleIgnoresDownlinkTrickle(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 	// Trickle of packets addressed TO the target (gateway downlink for a
 	// dead host, "who-has?" ARPs via the arp.dst fallback).
-	for i := 0; i < 5; i++ {
+	for range 5 {
 		stats.ProcessPacket(models.PacketData{SrcIP: "10.0.0.1", DstIP: "10.0.0.7", Length: 60, Protocol: "TCP"})
 		time.Sleep(10 * time.Millisecond)
 	}

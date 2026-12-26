@@ -50,8 +50,7 @@ func TestPauseAfterConsecutiveProbeFailures(t *testing.T) {
 		return nil, errors.New("timeout waiting for ARP reply")
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	go Run(ctx, "eth0", "10.0.0.5", engine, stats, cfg)
 
 	// Needs two consecutive failures: single interval must not pause.
@@ -121,8 +120,7 @@ func TestPassiveResumeRefreshesMAC(t *testing.T) {
 		return wantMAC, nil
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	go Run(ctx, "eth0", "10.0.0.5", engine, stats, cfg)
 
 	// Traffic reappears -> resume with refreshed MAC.
@@ -150,8 +148,7 @@ func TestDownlinkTrickleStillPauses(t *testing.T) {
 		return nil, errors.New("timeout waiting for ARP reply")
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	go Run(ctx, "eth0", "10.0.0.5", engine, stats, cfg)
 
 	// Intermittent downlink-only trickle must not reset liveness.
@@ -197,8 +194,7 @@ func TestPassiveIdentityMismatchPausesActiveTarget(t *testing.T) {
 		}
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	go Run(ctx, "eth0", "10.0.0.5", engine, stats, cfg)
 
 	// Stranger claims target IP while target IP is active (no silence timeout).
@@ -265,8 +261,7 @@ func TestActiveProbeMismatchRefusesToAdoptNewMAC(t *testing.T) {
 		}
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	go Run(ctx, "eth0", "10.0.0.5", engine, stats, cfg)
 
 	waitFor(t, 5*time.Second, mismatchSeen.Load, "active probe mismatch was not triggered")

@@ -7,6 +7,7 @@ import (
 	"html"
 	"html/template"
 	"io"
+	"slices"
 	"strings"
 	"time"
 )
@@ -241,8 +242,7 @@ func buildReportData(meta SessionMeta, start, end, now time.Time, fileStamp stri
 
 	// Alerts, newest first
 	aRows := make([]alertRow, 0, len(alerts))
-	for i := len(alerts) - 1; i >= 0; i-- {
-		a := alerts[i]
+	for _, a := range slices.Backward(alerts) {
 		class, label := severityForAlert(string(a.Type))
 		if a.Severity != "" {
 			label = a.Severity

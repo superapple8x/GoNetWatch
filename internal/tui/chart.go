@@ -159,7 +159,7 @@ func (m AnalysisModel) chart(width, height int) []string {
 
 	var row strings.Builder
 	row.Grow(cols * 4)
-	for y := 0; y < height; y++ {
+	for y := range height {
 		label := ""
 		for i := 0; i <= levels; i++ {
 			if y == i*(height-1)/levels {
@@ -175,7 +175,7 @@ func (m AnalysisModel) chart(width, height int) []string {
 		row.WriteString(suffixes[cellBoth])
 		runKind := cellBlank
 		base := y * cols
-		for x := 0; x < cols; x++ {
+		for x := range cols {
 			l, r := left[base+x], right[base+x]
 			var kind uint8
 			var ch rune

@@ -49,7 +49,7 @@ func TestDomainsLayout(t *testing.T) {
 		m.width, m.height = size[0], size[1]
 		v := ansi.Strip(m.View())
 		if m.width >= 80 {
-			for _, line := range strings.Split(v, "\n") {
+			for line := range strings.SplitSeq(v, "\n") {
 				if strings.Contains(line, ".example") && lipgloss.Width(line) != m.width-2 {
 					t.Fatalf("misaligned %q", line)
 				}

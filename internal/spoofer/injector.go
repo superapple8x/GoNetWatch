@@ -593,7 +593,7 @@ func (e *Engine) HealGateway() {
 		return
 	}
 	log.Printf("Healing gateway ARP for %s", targetIP)
-	for i := 0; i < 3; i++ {
+	for range 3 {
 		// Advertise the real target MAC in the ARP payload, but source the
 		// frame from HostMAC so it cannot be mistaken for target liveness.
 		if err := e.sendARPFrom(hostMAC, targetMAC, targetIP, gatewayMAC, gatewayIP); err != nil {
@@ -721,7 +721,7 @@ func (e *Engine) cleanup() {
 	e.mu.RUnlock()
 	// Tell Target the REAL Gateway MAC and restore both IPv6 mappings. Frames
 	// are sourced from HostMAC so the capture filter ignores them.
-	for i := 0; i < 3; i++ {
+	for range 3 {
 		_ = e.sendARPFrom(hostMAC, gatewayMAC, gatewayIP, targetMAC, targetIP)
 		_ = e.sendARPFrom(hostMAC, targetMAC, targetIP, gatewayMAC, gatewayIP)
 		e.healNDP()

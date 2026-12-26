@@ -1,6 +1,7 @@
 package analysis
 
 import (
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -132,13 +133,7 @@ func (s *TrafficStats) analyzeNamesBatch(pkts []models.PacketData) {
 		}
 		return
 	}
-	anyNames := false
-	for i := range pkts {
-		if hasNameMetadata(pkts[i]) {
-			anyNames = true
-			break
-		}
-	}
+	anyNames := slices.ContainsFunc(pkts, hasNameMetadata)
 	if !anyNames {
 		return
 	}

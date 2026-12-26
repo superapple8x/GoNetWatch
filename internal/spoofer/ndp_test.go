@@ -244,7 +244,7 @@ func TestObserveTargetIPv6(t *testing.T) {
 	}
 
 	// The bounded set must evict the oldest address, not grow forever.
-	for i := 0; i < maxTargetIPv6+5; i++ {
+	for i := range maxTargetIPv6 + 5 {
 		e.ObserveTargetIPv6(fmt.Sprintf("2001:db8::%x", i+1))
 	}
 	if got := e.TargetIPv6Count(); got != maxTargetIPv6 {

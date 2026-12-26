@@ -184,8 +184,7 @@ func (m AnalysisModel) domainRows(w int) ([]tableRow, string) {
 	var groups []domainGroup
 	index := map[string]int{}
 	reverse, local := 0, 0
-	for i := len(m.domainLog) - 1; i >= 0; i-- {
-		d := m.domainLog[i]
+	for _, d := range slices.Backward(m.domainLog) {
 		name := clean(d.Hostname)
 		if !m.raw {
 			name = strings.ToLower(strings.TrimSuffix(name, "."))
@@ -273,8 +272,7 @@ func (m AnalysisModel) tableData() ([]tableRow, string) {
 	case tabDomains:
 		rows, summary = m.domainRows(w)
 	case tabAlerts:
-		for i := len(m.alerts) - 1; i >= 0; i-- {
-			a := m.alerts[i]
+		for _, a := range slices.Backward(m.alerts) {
 			stamp := a.Timestamp.Format("15:04:05")
 			message := alertMessage(a)
 			detail := fmt.Sprintf("%s   %s\n\n%s", stamp, a.Type, message)

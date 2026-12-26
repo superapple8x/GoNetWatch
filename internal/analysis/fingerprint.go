@@ -596,7 +596,7 @@ func (f *fingerprintAnalyzer) observeLocked(pkt models.PacketData, srcLocal bool
 		if nbnsNames == "" {
 			nbnsNames = fp.NBNSName
 		}
-		for _, nbns := range strings.Split(nbnsNames, ",") {
+		for nbns := range strings.SplitSeq(nbnsNames, ",") {
 			nbns = strings.TrimSpace(models.SanitizeText(nbns))
 			if validNBNSName(nbns) && rec.addName(nbns, false) {
 				metadataChanged = true
@@ -1161,7 +1161,7 @@ func parseDeviceMAC(raw string) (mac string, valid, randomized bool) {
 	}
 	var b [6]byte
 	allZero := true
-	for i := 0; i < 6; i++ {
+	for i := range 6 {
 		if i > 0 && raw[i*3-1] != ':' {
 			return "", false, false
 		}

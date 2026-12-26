@@ -16,16 +16,14 @@ import (
 func TestDeviceExportsHTMLJSONAndCSV(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Second)
 	snap := storage.Snapshot{
-		Summary: storage.Summary{
-			ID:        7,
-			Interface: "eth0",
-			Status:    "complete",
-			Start:     now.Add(-time.Minute),
-			End:       now,
-			Bytes:     8192,
-			Packets:   40,
-			Protocols: []analysis.ProtocolStat{{Protocol: "TCP", Count: 30}, {Protocol: "UDP", Count: 10}},
-		},
+		ID:        7,
+		Interface: "eth0",
+		Status:    "complete",
+		Start:     now.Add(-time.Minute),
+		End:       now,
+		Bytes:     8192,
+		Packets:   40,
+		Protocols: []analysis.ProtocolStat{{Protocol: "TCP", Count: 30}, {Protocol: "UDP", Count: 10}},
 		Intervals: []analysis.Interval{
 			{Start: now.Add(-time.Minute), DurationNS: int64(time.Second), Bytes: 8192, Packets: 40},
 		},

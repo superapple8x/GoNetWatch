@@ -169,7 +169,7 @@ func TestScanWithTransportDiscoversAndFiltersHosts(t *testing.T) {
 		RateLimit: time.Millisecond,
 		IdleWait:  40 * time.Millisecond,
 		MaxHosts:  512,
-		Promisc:   ptrBool(true),
+		Promisc:   new(true),
 	}
 
 	hosts, err := scanWithTransport(context.Background(), tr, localMAC, localIP, localNet, cfg)
@@ -206,7 +206,7 @@ func TestScanWithTransportFlagsARPConflict(t *testing.T) {
 		IdleWait:  40 * time.Millisecond,
 		MaxHosts:  512,
 		Passes:    1,
-		Promisc:   ptrBool(true),
+		Promisc:   new(true),
 	}
 
 	// Inject the legitimate reply after the competing reply arrives so both are observed.
@@ -236,7 +236,7 @@ func TestScanWithTransportReturnsSendErrorWhenAllProbesFail(t *testing.T) {
 		RateLimit: time.Millisecond,
 		IdleWait:  20 * time.Millisecond,
 		MaxHosts:  512,
-		Promisc:   ptrBool(true),
+		Promisc:   new(true),
 	}
 
 	_, err := scanWithTransport(context.Background(), tr, localMAC, localIP, localNet, cfg)
@@ -258,7 +258,7 @@ func TestScanWithTransportRespectsContextCancellation(t *testing.T) {
 		RateLimit: 10 * time.Millisecond,
 		IdleWait:  50 * time.Millisecond,
 		MaxHosts:  512,
-		Promisc:   ptrBool(true),
+		Promisc:   new(true),
 	}
 
 	_, err := scanWithTransport(ctx, tr, localMAC, localIP, localNet, cfg)
@@ -287,7 +287,7 @@ func TestScanWithTransportRetriesUnansweredHosts(t *testing.T) {
 		IdleWait:  40 * time.Millisecond,
 		MaxHosts:  512,
 		Passes:    3,
-		Promisc:   ptrBool(true),
+		Promisc:   new(true),
 	}
 
 	hosts, err := scanWithTransport(context.Background(), tr, localMAC, localIP, localNet, cfg)
@@ -427,12 +427,12 @@ func TestParseARPCache(t *testing.T) {
 
 func TestPassStrideAndOffsetCoversAllHosts(t *testing.T) {
 	for _, n := range []uint64{1, 6, 14, 254, 1022, 4096} {
-		for pass := 0; pass < 6; pass++ {
+		for pass := range 6 {
 			stride, offset := passStrideAndOffset(pass, n)
 			seen := make([]bool, n)
 			pos := offset % n
 			var first, last uint64
-			for i := uint64(0); i < n; i++ {
+			for i := range n {
 				if i == 0 {
 					first = pos
 				}
@@ -474,7 +474,7 @@ func TestScanWithTransportUnicastProbesKnownHosts(t *testing.T) {
 		KnownHosts: []Host{
 			{IP: net.IPv4(192, 168, 1, 14).To4(), MAC: knownMAC},
 		},
-		Promisc: ptrBool(true),
+		Promisc: new(true),
 	}
 
 	hosts, err := scanWithTransport(context.Background(), tr, localMAC, localIP, localNet, cfg)
@@ -505,7 +505,7 @@ func TestScanWithTransportReturnsPartialResultsOnDeadline(t *testing.T) {
 		RateLimit: 2 * time.Millisecond,
 		IdleWait:  100 * time.Millisecond,
 		Passes:    5,
-		Promisc:   ptrBool(true),
+		Promisc:   new(true),
 	}
 	hosts, err := scanWithTransport(ctx, tr, localMAC, localIP, localNet, cfg)
 	if err != nil {

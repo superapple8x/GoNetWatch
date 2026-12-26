@@ -169,18 +169,17 @@ func TestReportEscapesHTML(t *testing.T) {
 	}
 	// Verify the embedded <script id="report-data"> JSON parses cleanly and preserves data safely.
 	const marker = `<script id="report-data" type="application/json">`
-	start := strings.Index(html, marker)
-	if start < 0 {
+	_, rest, ok := strings.Cut(html, marker)
+	if !ok {
 		t.Fatal("missing report-data script tag")
 	}
-	rest := html[start+len(marker):]
-	end := strings.Index(rest, "</script>")
-	if end < 0 {
+	rawJSON, _, ok := strings.Cut(rest, "</script>")
+	if !ok {
 		t.Fatal("unterminated report-data script tag")
 	}
 	var payload chartPayload
-	if err := json.Unmarshal([]byte(rest[:end]), &payload); err != nil {
-		t.Fatalf("report-data JSON invalid: %v (raw=%q)", err, rest[:end])
+	if err := json.Unmarshal([]byte(rawJSON), &payload); err != nil {
+		t.Fatalf("report-data JSON invalid: %v (raw=%q)", err, rawJSON)
 	}
 	if len(payload.TalkerLabels) == 0 || payload.TalkerLabels[0] != evilIP {
 		t.Fatalf("report-data talkerLabels = %v, want %q", payload.TalkerLabels, evilIP)

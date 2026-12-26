@@ -11,7 +11,7 @@ import (
 
 func TestDNSReview(t *testing.T) {
 	start := time.Unix(123456, 0)
-	s := &storage.Snapshot{Summary: storage.Summary{ID: 42, Start: start, End: start.Add(2500 * time.Millisecond)}, Intervals: []analysis.Interval{
+	s := &storage.Snapshot{ID: 42, Start: start, End: start.Add(2500 * time.Millisecond), Intervals: []analysis.Interval{
 		{Start: start, DurationNS: 1e9, DNS: &analysis.DNSHistory{Queries: 2, Responses: 1, Errors: 1, RTT: 10 * time.Millisecond, Samples: 1}},
 		{Start: start.Add(2 * time.Second), DurationNS: 5e8, DNS: &analysis.DNSHistory{Queries: 1, Responses: 3, RTT: 90 * time.Millisecond, Samples: 3}},
 	}}

@@ -23,7 +23,7 @@ func dnsFixture() storage.Snapshot {
 	b.Distribution.Types[2] = 2
 	b.Distribution.Codes[0] = 3
 	b.Distribution.Latency[0] = 3
-	return storage.Snapshot{Summary: storage.Summary{ID: 2, Start: start, End: next.Add(500 * time.Millisecond), Status: "complete"},
+	return storage.Snapshot{ID: 2, Start: start, End: next.Add(500 * time.Millisecond), Status: "complete",
 		Intervals: []analysis.Interval{{Start: start, DurationNS: 1e9, DNS: a}, {Start: next, DurationNS: 5e8, DNS: b}},
 		Alerts:    []analysis.Alert{{Type: analysis.AnomalyDNSFailure, Timestamp: start, Recovered: &next, Message: "DNS error rate"}}}
 }

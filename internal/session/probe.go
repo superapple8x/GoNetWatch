@@ -134,21 +134,15 @@ func runActiveProbeBurst(ctx context.Context, target string, engine *spoofer.Eng
 			probeTCP(ctx, target, port, cfg.DialTimeout)
 		}(port)
 	}
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		probeNBNS(ctx, target, cfg.NBNSPort, cfg.DialTimeout)
-	}()
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	})
+	wg.Go(func() {
 		probeSSDP(ctx, target, cfg.SSDPPort, cfg.DialTimeout)
-	}()
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	})
+	wg.Go(func() {
 		probeICMP(ctx, target, cfg.DialTimeout)
-	}()
+	})
 	wg.Wait()
 }
 

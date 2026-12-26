@@ -18,7 +18,7 @@ func TestHistoricalExports(t *testing.T) {
 	start := time.Unix(123456, 0).UTC()
 	end := start.Add(1500 * time.Millisecond)
 	s := storage.Snapshot{
-		Summary:   storage.Summary{ID: 42, Start: start, End: end, Bytes: 120, Packets: 2, Status: "complete", ParseErrors: 3},
+		ID: 42, Start: start, End: end, Bytes: 120, Packets: 2, Status: "complete", ParseErrors: 3,
 		Intervals: []analysis.Interval{{Start: start, DurationNS: 1e9, Bytes: 20, Packets: 1, ParseErrors: 3}, {Start: start.Add(time.Second), DurationNS: 5e8, Bytes: 100, Packets: 1}},
 		Alerts:    []analysis.Alert{{Timestamp: start, Message: "<script>wrong</script>", Recovered: &end, Severity: "Warning"}},
 	}
@@ -54,7 +54,7 @@ func TestHistoricalExports(t *testing.T) {
 func TestSavedReportsArePrivate(t *testing.T) {
 	start := time.Unix(123456, 0).UTC()
 	s := storage.Snapshot{
-		Summary: storage.Summary{ID: 1, Start: start, End: start.Add(time.Second), Status: "complete"},
+		ID: 1, Start: start, End: start.Add(time.Second), Status: "complete",
 	}
 	reportDir := filepath.Join(t.TempDir(), "reports")
 	autoPath, err := Save(s, "html", reportDir, "")

@@ -167,10 +167,7 @@ func (a *launcher) pickerFrame(w int) string {
 	if len(filtered) == 0 {
 		body = append(body, dim.Render("No matching devices. Esc clears filter."))
 	} else {
-		off := min(max(a.mitm.pickerOff, 0), max(0, len(filtered)-avail))
-		if a.mitm.pickerIndex < off {
-			off = a.mitm.pickerIndex
-		}
+		off := min(a.mitm.pickerIndex, max(a.mitm.pickerOff, 0), max(0, len(filtered)-avail))
 		if a.mitm.pickerIndex >= off+avail {
 			off = a.mitm.pickerIndex - avail + 1
 		}

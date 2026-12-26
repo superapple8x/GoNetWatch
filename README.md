@@ -50,7 +50,7 @@ and domain logs never enter the database. Use `--no-history` for a one-off live 
 ## Requirements
 
 - **Platform:** Linux (required for packet capture privileges, gateway detection, and MITM/IP forwarding)
-- **Go:** 1.25.4 or later
+- **Go:** 1.27 or later
 - **Runtime:** TShark 4.x in `PATH` for live capture (reviewing and exporting saved sessions requires only the compiled binary and database access)
 - **Terminal:** Interactive TUI requires at least **48×15** cells with Unicode and Braille glyph support
 - **Privileges:** Run with `sudo`, or configure `dumpcap` for unprivileged capture (MITM always requires root)

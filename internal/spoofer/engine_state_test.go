@@ -168,14 +168,12 @@ func TestEngineStopWaitsForLoopAndNeverPoisonsAfterHeal(t *testing.T) {
 
 	// Concurrently feed on-link IPv6 observations while Stop is waiting.
 	var obsWG sync.WaitGroup
-	obsWG.Add(1)
-	go func() {
-		defer obsWG.Done()
+	obsWG.Go(func() {
 		for i := 1; i <= 20; i++ {
 			e.ObserveTargetIPv6(fmt.Sprintf("2001:db8::%x", i))
 			time.Sleep(5 * time.Millisecond)
 		}
-	}()
+	})
 
 	// Hold spoofLoop longer than the legacy 100ms sleep to verify WaitGroup sync.
 	time.Sleep(150 * time.Millisecond)

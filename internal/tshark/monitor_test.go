@@ -74,7 +74,7 @@ func TestParsePacketBytesDoesNotAliasInputAndCapsInterner(t *testing.T) {
 	if p.SrcIP != "192.0.2.1" || p.DstIP != "192.0.2.2" || p.Hostname != "example.org" || p.SrcMAC != "aa:bb:cc:dd:ee:ff" {
 		t.Fatalf("strings aliased mutable input buffer: %+v", p)
 	}
-	for i := 0; i < maxInternEntries+500; i++ {
+	for i := range maxInternEntries + 500 {
 		_ = ips.get([]byte(strconv.Itoa(i)))
 	}
 	if len(ips.m) > maxInternEntries {

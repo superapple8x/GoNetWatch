@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -290,8 +291,7 @@ func RecoverStaleForwarding(force bool) (bool, error) {
 		deleteRedirectDrop(j.Interface)
 	}
 	var restoreErr error
-	for i := len(j.Settings) - 1; i >= 0; i-- {
-		s := j.Settings[i]
+	for _, s := range slices.Backward(j.Settings) {
 		p := procSysPath(s.Rel)
 		if err := writeSysctl(p, s.Original); err != nil {
 			restoreErr = errors.Join(restoreErr, fmt.Errorf("restore %s=%s: %w", p, s.Original, err))

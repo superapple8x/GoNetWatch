@@ -106,15 +106,13 @@ func ResolveNames(ctx context.Context, iface, gateway string, hosts []Host) map[
 	close(jobs)
 
 	var (
-		mu       sync.Mutex
-		perHost  = make(map[string]hostSources, len(ips))
-		wg       sync.WaitGroup
+		mu      sync.Mutex
+		perHost = make(map[string]hostSources, len(ips))
+		wg      sync.WaitGroup
 	)
 
 	for range workers {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			for ip := range jobs {
 				if ctx.Err() != nil {
 					return
@@ -155,7 +153,7 @@ func ResolveNames(ctx context.Context, iface, gateway string, hosts []Host) map[
 					mu.Unlock()
 				}
 			}
-		}()
+		})
 	}
 	wg.Wait()
 	mdnsNames := <-mdnsCh
@@ -275,23 +273,17 @@ func WatchNames(ctx context.Context, iface, gateway string, hosts []Host, onUpda
 	var wg sync.WaitGroup
 
 	// 1. Continuous passive + periodic active mDNS listener on iface.
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		mdnsWFn(watchCtx, iface, localIP, ips, isResolved, emit)
-	}()
+	})
 
 	// 2. Continuous UPnP/SSDP <friendlyName> discovery on iface.
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		ssdpWFn(watchCtx, localIP, ips, isResolved, emit)
-	}()
+	})
 
 	// 3. Active per-host probe sweeps (immediate, then every watchRetryInterval).
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		for pass := 0; watchCtx.Err() == nil; pass++ {
 			if pass > 0 {
 				t := time.NewTimer(watchRetryInterval)
@@ -322,9 +314,7 @@ func WatchNames(ctx context.Context, iface, gateway string, hosts []Host, onUpda
 
 			var sweepWG sync.WaitGroup
 			for range workers {
-				sweepWG.Add(1)
-				go func() {
-					defer sweepWG.Done()
+				sweepWG.Go(func() {
 					for ip := range jobs {
 						if watchCtx.Err() != nil || isResolved(ip.String()) {
 							return
@@ -362,11 +352,11 @@ func WatchNames(ctx context.Context, iface, gateway string, hosts []Host, onUpda
 							emit(ip.String(), name)
 						}
 					}
-				}()
+				})
 			}
 			sweepWG.Wait()
 		}
-	}()
+	})
 
 	wg.Wait()
 }
@@ -434,17 +424,13 @@ func watchMDNS(
 	}
 
 	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		readLoop(sendConn)
-	}()
+	})
 	if mcastConn != nil {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			readLoop(mcastConn)
-		}()
+		})
 	}
 
 	dst := &net.UDPAddr{IP: net.ParseIP(mdnsMulticastIP), Port: mdnsPort}
@@ -724,17 +710,13 @@ func lookupMDNSBatch(ctx context.Context, ifaceName string, localIP net.IP, ips 
 	}()
 
 	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		readLoop(sendConn)
-	}()
+	})
 	if mcastConn != nil {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			readLoop(mcastConn)
-		}()
+		})
 	}
 
 	dst := &net.UDPAddr{IP: net.ParseIP(mdnsMulticastIP), Port: mdnsPort}
@@ -841,7 +823,7 @@ func buildDNSPTRQuery(txID, flags uint16, qname string, mdnsQU bool) []byte {
 	binary.BigEndian.PutUint16(pkt[0:2], txID)
 	binary.BigEndian.PutUint16(pkt[2:4], flags)
 	binary.BigEndian.PutUint16(pkt[4:6], 1) // QDCOUNT = 1
-	for _, label := range strings.Split(qname, ".") {
+	for label := range strings.SplitSeq(qname, ".") {
 		if label == "" || len(label) > 63 {
 			continue
 		}

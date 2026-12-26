@@ -66,7 +66,7 @@ func applyDefaults(cfg *ScanConfig) ScanConfig {
 			MaxHosts:  defaultMaxHosts,
 			Passes:    defaultPasses,
 			RetryWait: defaultRetryWait,
-			Promisc:   ptrBool(true),
+			Promisc:   new(true),
 		}
 	}
 
@@ -91,7 +91,7 @@ func applyDefaults(cfg *ScanConfig) ScanConfig {
 		out.RetryWait = defaultRetryWait
 	}
 	if out.Promisc == nil {
-		out.Promisc = ptrBool(true)
+		out.Promisc = new(true)
 	}
 	return out
 }
@@ -180,9 +180,7 @@ func scanWithTransport(
 		linkType = layers.LinkTypeEthernet
 	}
 
-	wgReader.Add(1)
-	go func() {
-		defer wgReader.Done()
+	wgReader.Go(func() {
 		for {
 			select {
 			case <-ctx.Done():
@@ -226,7 +224,7 @@ func scanWithTransport(
 			}
 			mu.Unlock()
 		}
-	}()
+	})
 
 	var stopOnce sync.Once
 	stopReader := func() {
@@ -273,13 +271,7 @@ func scanWithTransport(
 	if config.IdleWait < baseRetryWait {
 		baseRetryWait = config.IdleWait
 	}
-	maxGap := maxRetryWait
-	if config.IdleWait < maxGap {
-		maxGap = config.IdleWait
-	}
-	if maxGap < baseRetryWait {
-		maxGap = baseRetryWait
-	}
+	maxGap := max(min(config.IdleWait, maxRetryWait), baseRetryWait)
 
 	ticker := time.NewTicker(rateLimit)
 	defer ticker.Stop()
@@ -357,7 +349,7 @@ func scanWithTransport(
 		passProbed := 0
 		stride, offset := passStrideAndOffset(pass, totalHosts)
 		pos := offset % totalHosts
-		for i := uint64(0); i < totalHosts; i++ {
+		for range totalHosts {
 			ipKey := uint32(uint64(start) + pos)
 			pos += stride
 			if pos >= totalHosts {
@@ -400,10 +392,7 @@ func scanWithTransport(
 		}
 
 		if pass < passes-1 && baseRetryWait > 0 {
-			wait := baseRetryWait + time.Duration(pass)*(baseRetryWait/2)
-			if wait > maxGap {
-				wait = maxGap
-			}
+			wait := min(baseRetryWait+time.Duration(pass)*(baseRetryWait/2), maxGap)
 			gap := time.NewTimer(wait)
 			select {
 			case <-ctx.Done():
@@ -490,16 +479,12 @@ func scanRange(localIP net.IP, localNet *net.IPNet, maxHosts int) (start, end ui
 	return uint32(firstHost), uint32(lastHost), true
 }
 
-func ptrBool(v bool) *bool {
-	return &v
-}
-
 func initARPRequestTemplate(frame *[60]byte, srcMAC net.HardwareAddr, srcIP4 net.IP) error {
 	if len(srcMAC) != 6 || len(srcIP4) != 4 {
 		return errors.New("invalid local MAC or IPv4 address")
 	}
 	// Ethernet header (14 bytes): broadcast dst, local src, EtherType ARP (0x0806).
-	for i := 0; i < 6; i++ {
+	for i := range 6 {
 		frame[i] = 0xff
 	}
 	copy(frame[6:12], srcMAC)
