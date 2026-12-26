@@ -618,6 +618,52 @@ func TestDrainDirtyDevicesThrottlesCounterOnlyFlushes(t *testing.T) {
 	}
 }
 
+func TestSSDPServerClassification(t *testing.T) {
+	s := newTestFPStats("192.168.100.0/24")
+	start := s.GetStartTime()
+
+	// 1. UDP/1900 SSDP SERVER header classifies the LAN device.
+	s.ProcessPacket(models.PacketData{
+		Timestamp: start.Add(time.Second),
+		SrcIP:     "192.168.100.108",
+		DstIP:     "239.255.255.250",
+		SrcMAC:    "d4:43:0e:07:ba:54",
+		SrcPort:   50360,
+		DstPort:   1900,
+		Protocol:  "UDP",
+		Length:    320,
+		TTL:       64,
+		FP:        &models.FingerprintData{HTTPServer: "Linux/5.15.0 UPnP/1.0 MiniDLNA/1.3.3"},
+	})
+
+	// 2. TCP/80 HTTP Server header must NEVER be attributed to a LAN host.
+	s.ProcessPacket(models.PacketData{
+		Timestamp: start.Add(2 * time.Second),
+		SrcIP:     "192.168.100.109",
+		DstIP:     "192.168.100.1",
+		SrcMAC:    "aa:bb:cc:dd:ee:09",
+		SrcPort:   80,
+		DstPort:   51234,
+		Protocol:  "TCP",
+		Length:    200,
+		TTL:       64,
+		FP:        &models.FingerprintData{HTTPServer: "Microsoft-IIS/10.0"},
+	})
+
+	s.Close()
+	snap := s.FingerprintSnapshot(start.Add(3 * time.Second))
+	byMAC := make(map[string]Device, len(snap.Devices))
+	for _, d := range snap.Devices {
+		byMAC[d.MAC] = d
+	}
+	if d := byMAC["d4:43:0e:07:ba:54"]; d.BaseFamily != "Linux" || d.OSFamily != "Linux" || d.Confidence < 20 || !slices.Contains(d.Evidence, "SSDP") {
+		t.Fatalf("SSDP device not classified as Linux: %+v", d)
+	}
+	if d := byMAC["aa:bb:cc:dd:ee:09"]; d.BaseFamily != "" || d.OSFamily != "" {
+		t.Fatalf("TCP/80 http.server leaked into OS classification: %+v", d)
+	}
+}
+
 func BenchmarkFingerprintObserve(b *testing.B) {
 	s := newTestFPStats("10.0.0.0/24")
 	defer s.Close()

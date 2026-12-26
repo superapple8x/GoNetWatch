@@ -43,10 +43,14 @@ var fpRareFields = [...]string{
 	// RDATA names table carrying the responder's own registered names.
 	"nbns.name",
 	"nbns.netbios_name",
+	// http.server carries SSDP SERVER: headers on UDP/1900 (tshark dissects SSDP
+	// using the HTTP dissector); callers must gate on UDP/1900 so remote web
+	// servers on TCP/80 are never attributed to a LAN device.
+	"http.server",
 }
 
 // len(fpRareFields)-1 tabs: the all-empty rare tail used by the fast path.
-var emptyRareTail = []byte("\t\t\t\t\t\t\t\t")
+var emptyRareTail = []byte("\t\t\t\t\t\t\t\t\t")
 
 const (
 	fpScalarStart     = len(fields) + len(dnsFields)
@@ -238,6 +242,7 @@ func parseFingerprintPacket(line []byte, ips, hosts, macs, fps *stringInterner, 
 		fp.DHCPHostname = fps.get(r[6])
 		fp.NBNSName = fps.get(r[7])
 		fp.NBNSNetbiosName = fps.get(r[8])
+		fp.HTTPServer = fps.get(r[9])
 	}
 	p.FP = fp
 	return p, nil

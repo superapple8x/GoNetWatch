@@ -216,3 +216,31 @@ func TestNBNSNodeStatusQueryFormat(t *testing.T) {
 		t.Fatalf("last 4 bytes = % x, want 00 21 00 01", tail)
 	}
 }
+
+func TestActiveProbeBurstSSDP(t *testing.T) {
+	pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pc.Close()
+	port := pc.LocalAddr().(*net.UDPAddr).Port
+
+	cfg := probeConfig{
+		Delay:       10 * time.Millisecond,
+		DialTimeout: 300 * time.Millisecond,
+		TCPPorts:    []int{closedTCPPort(t)},
+		NBNSPort:    closedUDPPort(t),
+		SSDPPort:    port,
+	}
+	runActiveProbeBurst(context.Background(), "127.0.0.1", probeTestEngine(), cfg)
+
+	pc.SetReadDeadline(time.Now().Add(2 * time.Second))
+	buf := make([]byte, 512)
+	n, _, err := pc.ReadFromUDP(buf)
+	if err != nil {
+		t.Fatalf("no SSDP datagram received: %v", err)
+	}
+	if !bytes.HasPrefix(buf[:n], []byte("M-SEARCH * HTTP/1.1\r\n")) {
+		t.Fatalf("unexpected SSDP probe payload: %q", string(buf[:n]))
+	}
+}

@@ -112,6 +112,8 @@ type deviceRecord struct {
 	endpointEv  osEvidence
 	hasUA       bool
 	uaEv        osEvidence
+	hasSSDP     bool
+	ssdpEv      osEvidence
 	hasJA4      bool
 	ja4Match    ja4Match
 
@@ -628,6 +630,18 @@ func (f *fingerprintAnalyzer) observeLocked(pkt models.PacketData, srcLocal bool
 				}
 			}
 		}
+
+		// SSDP SERVER: header (gated strictly to UDP/1900 so remote HTTP
+		// servers on TCP/80 are never attributed to a LAN host).
+		if fp.HTTPServer != "" && pkt.Protocol == "UDP" && (pkt.SrcPort == 1900 || pkt.DstPort == 1900) {
+			if ev, ok := classifySSDPServer(fp.HTTPServer); ok {
+				if !rec.hasSSDP || rec.ssdpEv != ev {
+					rec.hasSSDP = true
+					rec.ssdpEv = ev
+					profileChanged = true
+				}
+			}
+		}
 	}
 
 	// 3. Client-initiated OS-exclusive SNI / DNS query / mDNS endpoint refinement.
@@ -823,6 +837,9 @@ func (r *deviceRecord) recomputeProfile() {
 	}
 	if r.hasUA {
 		sources = append(sources, r.uaEv)
+	}
+	if r.hasSSDP {
+		sources = append(sources, r.ssdpEv)
 	}
 	if r.hasJA4 && r.ja4Match.baseFamily != "" {
 		sources = append(sources, osEvidence{

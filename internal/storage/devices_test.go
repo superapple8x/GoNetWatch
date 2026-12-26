@@ -158,3 +158,61 @@ INSERT INTO traffic_samples VALUES(1,100,100,50,0,0,1,0,0,NULL);`); err != nil {
 		t.Fatalf("devices did not cascade on Delete: count=%d err=%v", count, err)
 	}
 }
+
+func TestKnownDeviceHintsByMAC(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "known.db")
+	db, err := Open(path, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	base := time.Now().Add(-time.Hour).UTC().Truncate(time.Nanosecond)
+
+	// Session 1: older valid hostname + OS family, plus an OS-only device.
+	s1 := Summary{Interface: "eth0", Start: base}
+	if err = db.Start(&s1); err != nil {
+		t.Fatal(err)
+	}
+	s1.End = base.Add(time.Minute)
+	s1.Status = "complete"
+	if err = db.Save(s1, analysis.Batch{Devices: []analysis.Device{
+		{MAC: "AA:BB:CC:DD:EE:01", IP: "10.0.0.10", Hostname: "old-laptop", OSFamily: "Linux", FirstSeen: base, LastSeen: base.Add(time.Second)},
+		{MAC: "aa:bb:cc:dd:ee:02", IP: "10.0.0.11", Hostname: "pixel-8", OSFamily: "Android 14", FirstSeen: base, LastSeen: base.Add(time.Second)},
+		{MAC: "aa:bb:cc:dd:ee:03", IP: "10.0.0.12", Hostname: "", OSFamily: "iOS / macOS", FirstSeen: base, LastSeen: base.Add(time.Second)},
+		{MAC: "aa:bb:cc:dd:ee:04", IP: "10.0.0.13", Hostname: "*<00><00><00>", OSFamily: "Unknown", FirstSeen: base, LastSeen: base.Add(time.Second)},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Session 2: newer valid hostname for :01, and a bad NBSTAT echo for :02 that must NOT shadow "pixel-8".
+	s2 := Summary{Interface: "eth0", Start: base.Add(10 * time.Minute)}
+	if err = db.Start(&s2); err != nil {
+		t.Fatal(err)
+	}
+	s2.End = base.Add(11 * time.Minute)
+	s2.Status = "complete"
+	if err = db.Save(s2, analysis.Batch{Devices: []analysis.Device{
+		{MAC: "aa:bb:cc:dd:ee:01", IP: "10.0.0.20", Hostname: "new-laptop", OSFamily: "Windows 11", FirstSeen: s2.Start, LastSeen: s2.End},
+		{MAC: "aa:bb:cc:dd:ee:02", IP: "10.0.0.21", Hostname: "*<00><00><00><00>", FirstSeen: s2.Start, LastSeen: s2.End},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := db.KnownDeviceHintsByMAC()
+	if err != nil {
+		t.Fatalf("KnownDeviceHintsByMAC: %v", err)
+	}
+	if got["aa:bb:cc:dd:ee:01"] != (DeviceHint{Hostname: "new-laptop", OSFamily: "Windows 11"}) {
+		t.Errorf("01 = %+v, want new-laptop / Windows 11", got["aa:bb:cc:dd:ee:01"])
+	}
+	if got["aa:bb:cc:dd:ee:02"] != (DeviceHint{Hostname: "pixel-8", OSFamily: "Android 14"}) {
+		t.Errorf("02 = %+v, want pixel-8 / Android 14 (invalid NBSTAT must not shadow)", got["aa:bb:cc:dd:ee:02"])
+	}
+	if got["aa:bb:cc:dd:ee:03"] != (DeviceHint{Hostname: "", OSFamily: "iOS / macOS"}) {
+		t.Errorf("03 = %+v, want OS-only hint iOS / macOS", got["aa:bb:cc:dd:ee:03"])
+	}
+	if _, ok := got["aa:bb:cc:dd:ee:04"]; ok {
+		t.Errorf("04 unexpectedly present: %+v", got["aa:bb:cc:dd:ee:04"])
+	}
+}

@@ -49,7 +49,7 @@ func TestFingerprintCaptureArgs(t *testing.T) {
 	}
 }
 
-func makeFPLine(base string, dns []string, scalars [6]string, sll string, withSLL bool, rare [9]string) string {
+func makeFPLine(base string, dns []string, scalars [6]string, sll string, withSLL bool, rare [len(fpRareFields)]string) string {
 	var parts []string
 	parts = append(parts, base)
 	if len(dns) == 0 {
@@ -68,7 +68,7 @@ func TestParseFingerprintPacket(t *testing.T) {
 	tcpBase := "1700000000.123456789\t74\t10.0.0.5\t10.0.0.1\t51234\t443\t\t\t\t\t\t00:11:22:33:44:55\t\t\t\t\taa:bb:cc:dd:ee:01"
 
 	// 1. Non-SYN TCP data packet with TCP timestamp options and empty rare tail -> fast path, p.FP == nil.
-	nonSYN := makeFPLine(tcpBase, nil, [6]string{"64", "True", "", "0x0010", "501", "0101080a0102030405060708"}, "", false, [9]string{})
+	nonSYN := makeFPLine(tcpBase, nil, [6]string{"64", "True", "", "0x0010", "501", "0101080a0102030405060708"}, "", false, [len(fpRareFields)]string{})
 	p, err := parseFingerprintPacket([]byte(nonSYN), nil, nil, nil, nil, false)
 	if err != nil {
 		t.Fatalf("non-SYN parse failed: %v", err)
@@ -78,7 +78,7 @@ func TestParseFingerprintPacket(t *testing.T) {
 	}
 
 	// 2. Initial SYN with MSS,NOP,WS,NOP,NOP,SACK -> decodes options.
-	synLine := makeFPLine(tcpBase, nil, [6]string{"128", "True", "", "0x0002", "64240", "020405b40103030701010402"}, "", false, [9]string{})
+	synLine := makeFPLine(tcpBase, nil, [6]string{"128", "True", "", "0x0002", "64240", "020405b40103030701010402"}, "", false, [len(fpRareFields)]string{})
 	p, err = parseFingerprintPacket([]byte(synLine), nil, nil, nil, nil, false)
 	if err != nil {
 		t.Fatalf("SYN parse failed: %v", err)
@@ -93,7 +93,7 @@ func TestParseFingerprintPacket(t *testing.T) {
 
 	// 2b. SYN-ACK (SYN=1, ACK=1) also decodes TCP options so active probes can
 	// classify the responder's stack from its reply.
-	synackLine := makeFPLine(tcpBase, nil, [6]string{"128", "True", "", "0x0012", "65535", "020405b40103030801010402"}, "", false, [9]string{})
+	synackLine := makeFPLine(tcpBase, nil, [6]string{"128", "True", "", "0x0012", "65535", "020405b40103030801010402"}, "", false, [len(fpRareFields)]string{})
 	p, err = parseFingerprintPacket([]byte(synackLine), nil, nil, nil, nil, false)
 	if err != nil {
 		t.Fatalf("SYN-ACK parse failed: %v", err)
@@ -109,7 +109,7 @@ func TestParseFingerprintPacket(t *testing.T) {
 
 	// 3. IPv6 hop limit fallback when ip.ttl is empty.
 	v6Base := "1700000000.5\t86\t\t\t51234\t443\t\t\t\t\t\t00:11:22:33:44:55\t\t\t2001:db8::5\t2001:db8::1\taa:bb:cc:dd:ee:02"
-	v6Line := makeFPLine(v6Base, nil, [6]string{"", "", "64", "0x0012", "65535", ""}, "", false, [9]string{})
+	v6Line := makeFPLine(v6Base, nil, [6]string{"", "", "64", "0x0012", "65535", ""}, "", false, [len(fpRareFields)]string{})
 	p, err = parseFingerprintPacket([]byte(v6Line), nil, nil, nil, nil, false)
 	if err != nil || p.TTL != 64 || p.DF || p.IsInitialSYN() || p.FP != nil {
 		t.Fatalf("unexpected IPv6 packet: %+v err=%v", p, err)
@@ -117,7 +117,7 @@ func TestParseFingerprintPacket(t *testing.T) {
 
 	// 4. TLS + DHCP + NBNS rare tail and buffer-alias safety.
 	var ips, hosts, macs, fps stringInterner
-	rareLine := makeFPLine(tcpBase, nil, [6]string{"64", "False", "", "0x0018", "32768", ""}, "", false, [9]string{
+	rareLine := makeFPLine(tcpBase, nil, [6]string{"64", "False", "", "0x0018", "32768", ""}, "", false, [len(fpRareFields)]string{
 		"t13d1516h2_8daaf6152771_e5627efa2ab1",
 		"3bfdb2fe0123456789abcdef01234567",
 		"Mozilla/5.0",
@@ -148,7 +148,7 @@ func TestParseFingerprintPacket(t *testing.T) {
 
 	// 5. -i any (SLL2) fallback MAC + empty rare tail fast path.
 	noEthBase := strings.TrimSuffix(tcpBase, "aa:bb:cc:dd:ee:01")
-	anyLine := makeFPLine(noEthBase, nil, [6]string{"64", "1", "", "0x0010", "501", ""}, "AA:BB:CC:DD:EE:77", true, [9]string{})
+	anyLine := makeFPLine(noEthBase, nil, [6]string{"64", "1", "", "0x0010", "501", ""}, "AA:BB:CC:DD:EE:77", true, [len(fpRareFields)]string{})
 	p, err = parseFingerprintPacket([]byte(anyLine), &ips, &hosts, &macs, &fps, true)
 	if err != nil || p.SrcMAC != "aa:bb:cc:dd:ee:77" || !p.DF || p.FP != nil {
 		t.Fatalf("any/SLL2 packet failed: %+v err=%v", p, err)
@@ -161,14 +161,14 @@ func TestParseFingerprintPacket(t *testing.T) {
 		"extra_rare_column": rareLine + "\textra",
 		"legacy_line":       sample,
 		"dns_line":          sample + questionFields,
-		"bad_ttl":           makeFPLine(tcpBase, nil, [6]string{"256", "True", "", "0x0010", "501", ""}, "", false, [9]string{}),
-		"bad_df":            makeFPLine(tcpBase, nil, [6]string{"64", "maybe", "", "0x0010", "501", ""}, "", false, [9]string{}),
-		"bad_tcp_flags":     makeFPLine(tcpBase, nil, [6]string{"64", "True", "", "0xzzzz", "501", ""}, "", false, [9]string{}),
-		"bad_tcp_window":    makeFPLine(tcpBase, nil, [6]string{"64", "True", "", "0x0010", "70000", ""}, "", false, [9]string{}),
-		"bad_syn_opts_hex":  makeFPLine(tcpBase, nil, [6]string{"64", "True", "", "0x0002", "64240", "0204zz"}, "", false, [9]string{}),
-		"bad_syn_opts_odd":  makeFPLine(tcpBase, nil, [6]string{"64", "True", "", "0x0002", "64240", "020"}, "", false, [9]string{}),
-		"bad_syn_opts_long": makeFPLine(tcpBase, nil, [6]string{"64", "True", "", "0x0002", "64240", strings.Repeat("01", 41)}, "", false, [9]string{}),
-		"bad_dhcp_type":     makeFPLine(tcpBase, nil, [6]string{"64", "False", "", "", "", ""}, "", false, [9]string{"", "", "", "999", "", "", "", ""}),
+		"bad_ttl":           makeFPLine(tcpBase, nil, [6]string{"256", "True", "", "0x0010", "501", ""}, "", false, [len(fpRareFields)]string{}),
+		"bad_df":            makeFPLine(tcpBase, nil, [6]string{"64", "maybe", "", "0x0010", "501", ""}, "", false, [len(fpRareFields)]string{}),
+		"bad_tcp_flags":     makeFPLine(tcpBase, nil, [6]string{"64", "True", "", "0xzzzz", "501", ""}, "", false, [len(fpRareFields)]string{}),
+		"bad_tcp_window":    makeFPLine(tcpBase, nil, [6]string{"64", "True", "", "0x0010", "70000", ""}, "", false, [len(fpRareFields)]string{}),
+		"bad_syn_opts_hex":  makeFPLine(tcpBase, nil, [6]string{"64", "True", "", "0x0002", "64240", "0204zz"}, "", false, [len(fpRareFields)]string{}),
+		"bad_syn_opts_odd":  makeFPLine(tcpBase, nil, [6]string{"64", "True", "", "0x0002", "64240", "020"}, "", false, [len(fpRareFields)]string{}),
+		"bad_syn_opts_long": makeFPLine(tcpBase, nil, [6]string{"64", "True", "", "0x0002", "64240", strings.Repeat("01", 41)}, "", false, [len(fpRareFields)]string{}),
+		"bad_dhcp_type":     makeFPLine(tcpBase, nil, [6]string{"64", "False", "", "", "", ""}, "", false, [len(fpRareFields)]string{"", "", "", "999", "", "", "", ""}),
 	} {
 		if _, err := parseFingerprintPacket([]byte(bad), nil, nil, nil, nil, false); err == nil {
 			t.Errorf("%s: expected error, accepted %q", name, bad)
@@ -518,11 +518,11 @@ func TestOfflineFingerprintLargeClientHelloSnapLen(t *testing.T) {
 
 func BenchmarkParseFingerprintEmptyRareTail(b *testing.B) {
 	rawSamples := []string{
-		makeFPLine(benchSamples[0], nil, [6]string{"64", "True", "", "0x0010", "501", "0101080a0102030405060708"}, "", false, [9]string{}),
-		makeFPLine(benchSamples[1], nil, [6]string{"64", "True", "", "", "", ""}, "", false, [9]string{}),
-		makeFPLine(benchSamples[2], nil, [6]string{"64", "True", "", "0x0018", "501", ""}, "", false, [9]string{}),
-		makeFPLine(benchSamples[3], nil, [6]string{"", "", "64", "0x0010", "501", ""}, "", false, [9]string{}),
-		makeFPLine(benchSamples[4], nil, [6]string{"", "", "", "", "", ""}, "", false, [9]string{}),
+		makeFPLine(benchSamples[0], nil, [6]string{"64", "True", "", "0x0010", "501", "0101080a0102030405060708"}, "", false, [len(fpRareFields)]string{}),
+		makeFPLine(benchSamples[1], nil, [6]string{"64", "True", "", "", "", ""}, "", false, [len(fpRareFields)]string{}),
+		makeFPLine(benchSamples[2], nil, [6]string{"64", "True", "", "0x0018", "501", ""}, "", false, [len(fpRareFields)]string{}),
+		makeFPLine(benchSamples[3], nil, [6]string{"", "", "64", "0x0010", "501", ""}, "", false, [len(fpRareFields)]string{}),
+		makeFPLine(benchSamples[4], nil, [6]string{"", "", "", "", "", ""}, "", false, [len(fpRareFields)]string{}),
 	}
 	lines := make([][]byte, len(rawSamples))
 	for i, s := range rawSamples {
@@ -548,7 +548,7 @@ func BenchmarkParseFingerprintEmptyRareTail(b *testing.B) {
 }
 
 func BenchmarkParseFingerprintSYN(b *testing.B) {
-	line := []byte(makeFPLine(benchSamples[0], nil, [6]string{"64", "True", "", "0x0002", "64240", "020405b40103030701010402"}, "", false, [9]string{}))
+	line := []byte(makeFPLine(benchSamples[0], nil, [6]string{"64", "True", "", "0x0002", "64240", "020405b40103030701010402"}, "", false, [len(fpRareFields)]string{}))
 	var ips, hosts, macs, fps stringInterner
 	if _, err := parseFingerprintPacket(line, &ips, &hosts, &macs, &fps, false); err != nil {
 		b.Fatal(err)
@@ -571,7 +571,7 @@ func BenchmarkParseFingerprintSYN(b *testing.B) {
 // RDATA names table (nbns.netbios_name) carries the responder's real names.
 func TestParseFingerprintNBSTATNames(t *testing.T) {
 	tcpBase := "1700000000.123456789\t74\t10.0.0.71\t10.0.0.1\t137\t137\t\t\t\t\t\t00:11:22:33:44:55\t\t\t\t\taa:bb:cc:dd:ee:71"
-	line := makeFPLine(tcpBase, nil, [6]string{"64", "False", "", "0x0010", "501", ""}, "", false, [9]string{
+	line := makeFPLine(tcpBase, nil, [6]string{"64", "False", "", "0x0010", "501", ""}, "", false, [len(fpRareFields)]string{
 		"", "", "", "", "", "", "",
 		"*<00><00><00><00><00><00><00><00><00><00><00><00><00><00><00>",
 		"DERRY-PC",

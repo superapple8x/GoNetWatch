@@ -54,12 +54,15 @@ func localDevices() ([]device, error) {
 	return devices, nil
 }
 
-const scanTimeout = 25 * time.Second
+const (
+	scanTimeout = 25 * time.Second
+)
 
 // Hooks kept as variables so launcher tests never touch a real network.
 var (
-	scanNetwork = discovery.Scan
-	findGateway = discovery.DefaultGateway
+	scanNetwork    = discovery.Scan
+	findGateway    = discovery.DefaultGateway
+	watchHostNames = discovery.WatchNames
 )
 
 type scanDoneMsg struct {
@@ -68,6 +71,19 @@ type scanDoneMsg struct {
 	hosts   []discovery.Host
 	gateway string
 	err     error
+}
+
+type nameUpdateMsg struct {
+	id    int
+	iface string
+	ip    string
+	name  string
+	hint  string
+}
+
+type namesDoneMsg struct {
+	id    int
+	iface string
 }
 
 type liveConfig struct {
@@ -108,7 +124,16 @@ func mergeHosts(existing, fresh []discovery.Host) []discovery.Host {
 		byIP[h.IP.String()] = h
 	}
 	for _, h := range fresh {
-		byIP[h.IP.String()] = h
+		key := h.IP.String()
+		if prev, ok := byIP[key]; ok && bytes.Equal(prev.MAC, h.MAC) {
+			if h.Name == "" && prev.Name != "" {
+				h.Name = prev.Name
+			}
+			if h.Hint == "" && prev.Hint != "" {
+				h.Hint = prev.Hint
+			}
+		}
+		byIP[key] = h
 	}
 	out := make([]discovery.Host, 0, len(byIP))
 	for _, h := range byIP {

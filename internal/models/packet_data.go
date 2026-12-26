@@ -35,6 +35,7 @@ type FingerprintData struct {
 	TCPOptionsLen   uint8
 	JA4, JA3        string
 	UserAgent       string
+	HTTPServer      string
 	DHCPMsgType     uint8
 	DHCPClientMAC   string
 	DHCPVendorClass string

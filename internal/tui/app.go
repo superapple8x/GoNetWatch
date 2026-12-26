@@ -216,6 +216,10 @@ func (a *launcher) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return a, a.finish(m)
 	case scanDoneMsg:
 		return a, a.finishScan(m)
+	case nameUpdateMsg:
+		return a, a.applyNameUpdate(m)
+	case namesDoneMsg:
+		return a, a.finishNames(m)
 	case tea.KeyMsg:
 		return a, a.key(m)
 	}

@@ -31,6 +31,10 @@ type mitmState struct {
 	scanIface       string
 	scanCancel      context.CancelFunc
 	scanID          int
+	resolvingNames  bool
+	nameCancel      context.CancelFunc
+	nameID          int
+	nameCh          chan nameUpdateMsg
 	picker          bool
 	pickerIface     string
 	pickerFilter    string
@@ -54,6 +58,17 @@ func (m *mitmState) cancelScan() {
 	}
 	m.scanID++
 	m.scanning = false
+	m.cancelNames()
+}
+
+func (m *mitmState) cancelNames() {
+	if m.nameCancel != nil {
+		m.nameCancel()
+		m.nameCancel = nil
+	}
+	m.nameCh = nil
+	m.nameID++
+	m.resolvingNames = false
 }
 
 func (m *mitmState) filteredHosts() []discovery.Host {
@@ -65,7 +80,9 @@ func (m *mitmState) filteredHosts() []discovery.Host {
 	out := make([]discovery.Host, 0, len(all))
 	for _, h := range all {
 		if strings.Contains(strings.ToLower(h.IP.String()), q) ||
-			strings.Contains(strings.ToLower(h.MAC.String()), q) {
+			strings.Contains(strings.ToLower(h.MAC.String()), q) ||
+			strings.Contains(strings.ToLower(h.Name), q) ||
+			strings.Contains(strings.ToLower(h.Hint), q) {
 			out = append(out, h)
 		}
 	}
@@ -580,14 +597,14 @@ func (a *launcher) startExport() tea.Cmd {
 }
 
 func (a *launcher) openOrScan(iface string) tea.Cmd {
-	if len(a.mitm.hosts(iface)) > 0 {
+	if hosts := a.mitm.hosts(iface); len(hosts) > 0 {
 		a.mitm.picker = true
 		a.mitm.pickerIface = iface
 		a.mitm.pickerFilter = ""
 		a.mitm.pickerFiltering = false
 		a.mitm.pickerNotice = ""
 		a.mitm.selectDefaultHost(a.live.settings.Target, a.live.settings.Gateway, a.height)
-		return nil
+		return a.startNameResolve(iface, hosts)
 	}
 	return a.startScan(iface, false)
 }
@@ -614,6 +631,7 @@ func (a *launcher) startScan(iface string, keepPicker bool) tea.Cmd {
 	if a.mitm.scanCancel != nil {
 		a.mitm.scanCancel()
 	}
+	a.mitm.cancelNames()
 	a.mitm.scanID++
 	id := a.mitm.scanID
 	ctx, cancel := context.WithTimeout(context.Background(), scanTimeout)
@@ -687,6 +705,127 @@ func (a *launcher) finishScan(msg scanDoneMsg) tea.Cmd {
 		preferred = prevSelected
 	}
 	a.mitm.selectDefaultHost(preferred, a.live.settings.Gateway, a.height)
+	return a.startNameResolve(iface, merged)
+}
+
+func (a *launcher) startNameResolve(iface string, hosts []discovery.Host) tea.Cmd {
+	a.mitm.cancelNames()
+	if len(hosts) == 0 {
+		return nil
+	}
+	hasUnnamed := false
+	for _, h := range hosts {
+		if h.Name == "" {
+			hasUnnamed = true
+			break
+		}
+	}
+	if !hasUnnamed {
+		return nil
+	}
+
+	id := a.mitm.nameID
+	ctx, cancel := context.WithCancel(context.Background())
+	ch := make(chan nameUpdateMsg, 64)
+	a.mitm.nameCancel = cancel
+	a.mitm.nameCh = ch
+	a.mitm.resolvingNames = true
+
+	snapshot := slices.Clone(hosts)
+	gw := a.live.settings.Gateway
+	dbPath, _ := a.database()
+	watchFn := watchHostNames
+
+	go func() {
+		defer close(ch)
+		defer cancel()
+
+		send := func(msg nameUpdateMsg) {
+			select {
+			case ch <- msg:
+			case <-ctx.Done():
+			}
+		}
+
+		// 1. Fast SQLite MAC fallback so known names and OS hints appear immediately.
+		if dbPath != "" && ctx.Err() == nil {
+			if db, err := storage.Open(dbPath, false); err == nil {
+				if byMAC, err := db.KnownDeviceHintsByMAC(); err == nil && len(byMAC) > 0 {
+					for i := range snapshot {
+						if snapshot[i].Name != "" || len(snapshot[i].MAC) == 0 {
+							continue
+						}
+						prev, ok := byMAC[strings.ToLower(snapshot[i].MAC.String())]
+						if !ok {
+							continue
+						}
+						ipStr := snapshot[i].IP.String()
+						if prev.Hostname != "" {
+							send(nameUpdateMsg{id: id, iface: iface, ip: ipStr, name: prev.Hostname})
+						} else if prev.OSFamily != "" {
+							send(nameUpdateMsg{id: id, iface: iface, ip: ipStr, hint: prev.OSFamily})
+						}
+					}
+				}
+				db.Close()
+			}
+		}
+
+		// 2. Continuous live resolution (mDNS + gateway PTR + rDNS + LLMNR + NBNS)
+		// for all remaining unnamed hosts until picker closes or all are named.
+		watchFn(ctx, iface, gw, snapshot, func(ip, name string) {
+			send(nameUpdateMsg{id: id, iface: iface, ip: ip, name: name})
+		})
+	}()
+
+	return waitForNameUpdate(id, iface, ch)
+}
+
+func waitForNameUpdate(id int, iface string, ch <-chan nameUpdateMsg) tea.Cmd {
+	if ch == nil {
+		return nil
+	}
+	return func() tea.Msg {
+		msg, ok := <-ch
+		if !ok {
+			return namesDoneMsg{id: id, iface: iface}
+		}
+		return msg
+	}
+}
+
+func (a *launcher) applyNameUpdate(msg nameUpdateMsg) tea.Cmd {
+	if msg.id != a.mitm.nameID {
+		return nil
+	}
+	hosts := a.mitm.hosts(msg.iface)
+	for i := range hosts {
+		if hosts[i].IP.String() != msg.ip {
+			continue
+		}
+		if name := discovery.CleanHostName(msg.name, hosts[i].IP); name != "" {
+			hosts[i].Name = name
+			hosts[i].Hint = ""
+		} else if hosts[i].Name == "" {
+			if hint := strings.TrimSpace(clean(msg.hint)); hint != "" {
+				hosts[i].Hint = hint
+			}
+		}
+		break
+	}
+	if a.mitm.picker && a.mitm.pickerIface == msg.iface {
+		a.mitm.clampPicker(a.height)
+	}
+	return waitForNameUpdate(a.mitm.nameID, msg.iface, a.mitm.nameCh)
+}
+
+func (a *launcher) finishNames(msg namesDoneMsg) tea.Cmd {
+	if msg.id != a.mitm.nameID {
+		return nil
+	}
+	a.mitm.resolvingNames = false
+	a.mitm.nameCancel = nil
+	a.mitm.nameCh = nil
 	return nil
 }
 
@@ -740,6 +879,7 @@ func (a *launcher) pickerKey(msg tea.KeyMsg) tea.Cmd {
 			a.mitm.selectDefaultHost(a.live.settings.Target, a.live.settings.Gateway, a.height)
 			return nil
 		}
+		a.mitm.cancelNames()
 		a.mitm.picker = false
 	case "q", "ctrl+c":
 		a.mitm.cancelScan()
@@ -766,6 +906,7 @@ func (a *launcher) pickerKey(msg tea.KeyMsg) tea.Cmd {
 		}
 		a.live.settings.Target = ip
 		a.mitm.cancelScan()
+		a.mitm.cancelNames()
 		a.mitm.picker = false
 		a.mitm.pickerFilter = ""
 		a.mitm.pickerNotice = ""

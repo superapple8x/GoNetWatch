@@ -10,12 +10,14 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
 	_ "github.com/mattn/go-sqlite3"
 	"gonetwatch/internal/analysis"
 	"gonetwatch/internal/config"
+	"gonetwatch/internal/discovery"
 )
 
 type Summary struct {
@@ -615,4 +617,61 @@ func (s *Store) readSamples(tx *sql.Tx, id int64, since time.Time, visit func(an
 		}
 	}
 	return rows.Err()
+}
+
+// DeviceHint holds the most recently observed valid hostname and OS label for a MAC.
+type DeviceHint struct {
+	Hostname string
+	OSFamily string
+}
+
+// KnownDeviceHintsByMAC returns the most recently observed valid hostname and
+// OS family for each normalized (lowercase) MAC address across recorded sessions.
+// Invalid historical hostnames (such as raw NBSTAT wildcard echoes like "*<00>...")
+// are skipped so they never shadow valid entries.
+func (s *Store) KnownDeviceHintsByMAC() (map[string]DeviceHint, error) {
+	if s.version < 4 {
+		return nil, nil
+	}
+	rows, err := s.db.Query(`SELECT mac, hostname, os_family FROM devices
+		WHERE mac != '' AND (hostname != '' OR os_family != '')
+		ORDER BY last_ns DESC, session_id DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]DeviceHint)
+	for rows.Next() {
+		var mac, host, osFam string
+		if err = rows.Scan(&mac, &host, &osFam); err != nil {
+			return nil, err
+		}
+		mac = strings.ToLower(strings.TrimSpace(mac))
+		if mac == "" {
+			continue
+		}
+		cleanHost := discovery.CleanHostName(host, nil)
+		osFam = strings.TrimSpace(osFam)
+		if osFam == "Unknown" {
+			osFam = ""
+		}
+		if cleanHost == "" && osFam == "" {
+			continue
+		}
+		hint := out[mac]
+		if hint.Hostname == "" && cleanHost != "" {
+			hint.Hostname = cleanHost
+		}
+		if hint.OSFamily == "" && osFam != "" {
+			hint.OSFamily = osFam
+		}
+		out[mac] = hint
+	}
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	return out, nil
 }

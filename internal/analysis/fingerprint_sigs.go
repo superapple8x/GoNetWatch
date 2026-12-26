@@ -265,6 +265,61 @@ func classifyDHCPVendorClass(vc string) (osEvidence, bool) {
 	return osEvidence{}, false
 }
 
+// classifySSDPServer extracts OS family/class from an SSDP SERVER: header
+// observed on UDP/1900 (e.g. "Linux/5.15 UPnP/1.0 MiniDLNA/1.3", "Android/14
+// UPnP/1.0 ...", "Microsoft-Windows/10.0 UPnP/1.0 ..."). Callers must only
+// invoke this on UDP/1900 frames so remote HTTP web servers are never misread.
+func classifySSDPServer(server string) (osEvidence, bool) {
+	s := strings.TrimSpace(models.SanitizeText(server))
+	if s == "" {
+		return osEvidence{}, false
+	}
+	lower := strings.ToLower(s)
+
+	switch {
+	case strings.Contains(lower, "android"):
+		label := "Android"
+		if idx := strings.Index(lower, "android/"); idx >= 0 {
+			if ver := sanitizeVersionToken(s[idx+len("android/"):]); ver != "" {
+				label = "Android " + ver
+			}
+		}
+		return osEvidence{baseFamily: "Android", label: label, weight: 20, source: "SSDP"}, true
+
+	case strings.Contains(lower, "windows") || strings.Contains(lower, "winnt"):
+		return osEvidence{baseFamily: "Windows", label: "Windows", class: "workstation", weight: 20, source: "SSDP"}, true
+
+	case strings.Contains(lower, "ios/") || strings.Contains(lower, "iphone") || strings.Contains(lower, "ipad"):
+		return osEvidence{baseFamily: "iOS", label: "iOS", class: "phone", weight: 20, source: "SSDP"}, true
+
+	case strings.Contains(lower, "mac os") || strings.Contains(lower, "macos") || strings.Contains(lower, "os x"):
+		return osEvidence{baseFamily: "macOS", label: "macOS", class: "workstation", weight: 20, source: "SSDP"}, true
+
+	case strings.Contains(lower, "darwin"):
+		return osEvidence{baseFamily: "Apple", label: "Apple", weight: 20, source: "SSDP"}, true
+
+	case strings.Contains(lower, "tizen") || strings.Contains(lower, "webos") ||
+		strings.Contains(lower, "roku") || strings.Contains(lower, "sonos") ||
+		strings.Contains(lower, "freertos") || strings.Contains(lower, "threadx") ||
+		strings.Contains(lower, "vxworks") || strings.Contains(lower, "ecos") ||
+		strings.Contains(lower, "lwip") || strings.Contains(lower, "esp32") ||
+		strings.Contains(lower, "openwrt") || strings.Contains(lower, "dd-wrt") ||
+		strings.Contains(lower, "mikrotik") || strings.Contains(lower, "chromecast") ||
+		strings.Contains(lower, "playstation") || strings.Contains(lower, "xbox") ||
+		strings.Contains(lower, "nintendo"):
+		return osEvidence{baseFamily: "Embedded", label: "Embedded", class: "embedded", weight: 20, source: "SSDP"}, true
+
+	case strings.Contains(lower, "freebsd") || strings.Contains(lower, "openbsd") || strings.Contains(lower, "netbsd"):
+		return osEvidence{baseFamily: "BSD", label: "BSD", weight: 20, source: "SSDP"}, true
+
+	case strings.Contains(lower, "linux") || strings.Contains(lower, "ubuntu") ||
+		strings.Contains(lower, "debian") || strings.Contains(lower, "fedora") ||
+		strings.Contains(lower, "alpine") || strings.Contains(lower, "posix"):
+		return osEvidence{baseFamily: "Linux", label: "Linux", weight: 20, source: "SSDP"}, true
+	}
+	return osEvidence{}, false
+}
+
 // classifyUserAgent extracts verbatim OS family/version from HTTP User-Agent.
 func classifyUserAgent(ua string) (osEvidence, bool) {
 	s := strings.TrimSpace(ua)

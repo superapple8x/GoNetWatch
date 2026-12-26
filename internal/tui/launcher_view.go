@@ -125,7 +125,14 @@ func (a *launcher) pickerFrame(w int) string {
 	if gw != "" {
 		gwText = "Gateway " + clean(gw)
 	}
-	sub := dim.Render(fmt.Sprintf("%s · %d devices found · %s", clean(a.mitm.pickerIface), len(all), gwText))
+	subText := fmt.Sprintf("%s · %d devices found · %s", clean(a.mitm.pickerIface), len(all), gwText)
+	if a.mitm.resolvingNames {
+		withResolving := subText + " · resolving names…"
+		if lipgloss.Width(withResolving) <= w {
+			subText = withResolving
+		}
+	}
+	sub := dim.Render(subText)
 	if a.mitm.scanning {
 		sub = warning.Render(fmt.Sprintf("Rescanning %s… Esc cancels", clean(a.mitm.pickerIface)))
 	}
@@ -169,31 +176,73 @@ func (a *launcher) pickerFrame(w int) string {
 		}
 		end := min(off+avail, len(filtered))
 		target := a.live.settings.Target
+		maxNameLen := 0
+		for i := off; i < end; i++ {
+			lbl := clean(filtered[i].Name)
+			if lbl == "" {
+				lbl = clean(filtered[i].Hint)
+			}
+			if n := lipgloss.Width(lbl); n > maxNameLen {
+				maxNameLen = n
+			}
+		}
+		nameCol := 0
+		if maxNameLen > 0 && w >= 64 {
+			nameCol = min(maxNameLen, min(26, w-38-21))
+		}
 		for i := off; i < end; i++ {
 			host := filtered[i]
 			ip := host.IP.String()
+			name := clean(host.Name)
+			hint := ""
+			if name == "" {
+				hint = clean(host.Hint)
+			}
 			base := ip
 			if w >= 46 {
 				base = fmt.Sprintf("%-15s  %s", ip, host.MAC)
 			}
 			isGW := gw != "" && ip == gw
 			isTarget := target != "" && ip == target
+			suffixPlain := ""
 			suffix := ""
 			if isGW {
-				suffix = dim.Render("   gateway (excluded)")
+				suffixPlain = "   gateway (excluded)"
+				suffix = dim.Render(suffixPlain)
 			} else if isTarget {
-				suffix = good.Render("   current target")
+				suffixPlain = "   current target"
+				suffix = good.Render(suffixPlain)
+			}
+			dimTail := ""
+			if nameCol > 0 {
+				if name != "" {
+					base += "  " + pad(clip(name, nameCol), nameCol)
+				} else if hint != "" {
+					dimTail = "  " + pad(clip(hint, nameCol), nameCol)
+				} else if suffix != "" {
+					base += strings.Repeat(" ", 2+nameCol)
+				}
+			} else if name != "" {
+				availName := w - 2 - lipgloss.Width(base) - len(suffixPlain) - 2
+				if availName >= 6 {
+					base += "  " + clip(name, availName)
+				}
+			} else if hint != "" {
+				availName := w - 2 - lipgloss.Width(base) - len(suffixPlain) - 2
+				if availName >= 6 {
+					dimTail = "  " + clip(hint, availName)
+				}
 			}
 			if i == a.mitm.pickerIndex {
 				if isGW {
-					body = append(body, dim.Render("▸ "+base)+suffix)
+					body = append(body, dim.Render("▸ "+base+dimTail)+suffix)
 				} else {
-					body = append(body, accent.Bold(true).Render("▸ "+base)+suffix)
+					body = append(body, accent.Bold(true).Render("▸ "+base)+dim.Render(dimTail)+suffix)
 				}
 			} else if isGW {
-				body = append(body, dim.Render("  "+base)+suffix)
+				body = append(body, dim.Render("  "+base+dimTail)+suffix)
 			} else {
-				body = append(body, "  "+base+suffix)
+				body = append(body, "  "+base+dim.Render(dimTail)+suffix)
 			}
 		}
 		if len(filtered) > avail {

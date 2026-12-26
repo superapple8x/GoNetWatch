@@ -19,17 +19,30 @@ import (
 // while the target's replies are target-MAC-sourced and captured, so plain
 // net package dials suffice — no raw packet crafting, no spoofer involvement.
 
-// defaultProbeTCPPorts lists the TCP ports dialed during the burst. It is a
-// package-level var so tests can substitute a local listener port.
-var defaultProbeTCPPorts = []int{445, 135, 139}
+// defaultProbeTCPPorts lists the TCP ports dialed during the burst. Covers
+// Windows (445/135/139), Linux/macOS/routers/IoT (22/80/443), Android ADB
+// (5555), Chromecast/Android TV (8008/8009), and iOS/iPadOS lockdownd (62078).
+// Kept as a package-level var so tests can substitute a local listener port.
+var defaultProbeTCPPorts = []int{445, 135, 139, 22, 80, 443, 5555, 8008, 8009, 62078}
 
 const (
 	defaultProbeDelay       = 2 * time.Second // let the ARP poison settle
 	defaultProbeDialTimeout = 1500 * time.Millisecond
 	defaultProbeNBNSPort    = 137
+	defaultProbeSSDPPort    = 1900
 	// probeICMPCtxMargin bounds the ping subprocess context beyond
 	// DialTimeout so ping's own -W timeout fires first.
 	probeICMPCtxMargin = 500 * time.Millisecond
+)
+
+// ssdpMSearchQuery is a standard unicast UPnP/SSDP M-SEARCH request.
+var ssdpMSearchQuery = []byte(
+	"M-SEARCH * HTTP/1.1\r\n" +
+		"HOST: 239.255.255.250:1900\r\n" +
+		"MAN: \"ssdp:discover\"\r\n" +
+		"MX: 1\r\n" +
+		"ST: ssdp:all\r\n" +
+		"\r\n",
 )
 
 // probeConfig tunes runActiveProbeBurst. Zero fields fall back to the
@@ -39,6 +52,7 @@ type probeConfig struct {
 	DialTimeout time.Duration
 	TCPPorts    []int
 	NBNSPort    int
+	SSDPPort    int
 	Disable     bool
 }
 
@@ -54,6 +68,9 @@ func (c probeConfig) withDefaults() probeConfig {
 	}
 	if c.NBNSPort <= 0 {
 		c.NBNSPort = defaultProbeNBNSPort
+	}
+	if c.SSDPPort <= 0 {
+		c.SSDPPort = defaultProbeSSDPPort
 	}
 	return c
 }
@@ -125,6 +142,11 @@ func runActiveProbeBurst(ctx context.Context, target string, engine *spoofer.Eng
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
+		probeSSDP(ctx, target, cfg.SSDPPort, cfg.DialTimeout)
+	}()
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
 		probeICMP(ctx, target, cfg.DialTimeout)
 	}()
 	wg.Wait()
@@ -172,6 +194,35 @@ func probeNBNS(ctx context.Context, target string, port int, timeout time.Durati
 	buf := make([]byte, 256)
 	if _, err := conn.Read(buf); err != nil {
 		slog.Debug("active probe nbns read", "target", target, "port", port, "error", err)
+	}
+}
+
+// probeSSDP sends a unicast UPnP/SSDP M-SEARCH request to the target's SSDP
+// port so UPnP-speaking devices (TVs, routers, printers, Android TV, Windows
+// media sharing) reply with a SERVER: header that tshark extracts as http.server.
+func probeSSDP(ctx context.Context, target string, port int, timeout time.Duration) {
+	if ctx.Err() != nil {
+		return
+	}
+	ip := net.ParseIP(target)
+	if ip == nil {
+		slog.Debug("active probe ssdp: unparsable target", "target", target)
+		return
+	}
+	conn, err := net.DialUDP("udp", nil, &net.UDPAddr{IP: ip, Port: port})
+	if err != nil {
+		slog.Debug("active probe ssdp dial", "target", target, "port", port, "error", err)
+		return
+	}
+	defer conn.Close()
+	if _, err := conn.Write(ssdpMSearchQuery); err != nil {
+		slog.Debug("active probe ssdp write", "target", target, "port", port, "error", err)
+		return
+	}
+	conn.SetReadDeadline(time.Now().Add(timeout))
+	buf := make([]byte, 1024)
+	if _, err := conn.Read(buf); err != nil {
+		slog.Debug("active probe ssdp read", "target", target, "port", port, "error", err)
 	}
 }
 
