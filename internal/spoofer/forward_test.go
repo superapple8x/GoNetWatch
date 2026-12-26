@@ -1,6 +1,8 @@
 package spoofer
 
 import (
+	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -47,11 +49,45 @@ func useTempSysctlRoot(t *testing.T) string {
 	return dir
 }
 
+// writeIPv4Fixtures creates the three IPv4 sysctls EnableForwarding requires:
+// ip_forward plus both send_redirects knobs (all and per-interface).
+func writeIPv4Fixtures(t *testing.T, dir, iface, ipForward, redirectsAll, redirectsIface string) (ipv4Path, allPath, ifacePath string) {
+	t.Helper()
+	ipv4Path = filepath.Join(dir, "net/ipv4/ip_forward")
+	allPath = filepath.Join(dir, "net/ipv4/conf/all/send_redirects")
+	ifacePath = filepath.Join(dir, fmt.Sprintf("net/ipv4/conf/%s/send_redirects", iface))
+	writeFixture(t, ipv4Path, ipForward)
+	writeFixture(t, allPath, redirectsAll)
+	writeFixture(t, ifacePath, redirectsIface)
+	return ipv4Path, allPath, ifacePath
+}
+
+func readJournal(t *testing.T) forwardingJournal {
+	t.Helper()
+	b, err := os.ReadFile(forwardingJournalPath)
+	if err != nil {
+		t.Fatalf("read forwarding journal: %v", err)
+	}
+	var j forwardingJournal
+	if err := json.Unmarshal(b, &j); err != nil {
+		t.Fatalf("parse forwarding journal: %v", err)
+	}
+	return j
+}
+
+func journalHasSetting(j forwardingJournal, rel, original string) bool {
+	for _, s := range j.Settings {
+		if s.Rel == rel && s.Original == original {
+			return true
+		}
+	}
+	return false
+}
+
 func TestForwardingStateRestoresIPv4(t *testing.T) {
 	requireLinux(t)
 	dir := useTempSysctlRoot(t)
-	path := filepath.Join(dir, "net/ipv4/ip_forward")
-	writeFixture(t, path, "0")
+	path, redirectsAll, redirectsIface := writeIPv4Fixtures(t, dir, "test0", "0", "1", "1")
 
 	st, err := EnableForwarding("test0", false)
 	if err != nil {
@@ -60,9 +96,32 @@ func TestForwardingStateRestoresIPv4(t *testing.T) {
 	if got := readFixture(t, path); got != "1\n" {
 		t.Fatalf("ip_forward = %q, want 1", got)
 	}
+	// Both send_redirects knobs must be disabled while MITM is active.
+	for p, want := range map[string]string{redirectsAll: "0\n", redirectsIface: "0\n"} {
+		if got := readFixture(t, p); got != want {
+			t.Fatalf("%s = %q, want %q while MITM active", p, got, want)
+		}
+	}
+	// The journal must persist the original send_redirects values so crash
+	// recovery can restore them.
+	j := readJournal(t)
+	for _, want := range []journalSysctl{
+		{Rel: ipv4ForwardRel, Original: "0"},
+		{Rel: ipv4SendRedirectsAllRel, Original: "1"},
+		{Rel: fmt.Sprintf(ipv4SendRedirectsIfaceRel, "test0"), Original: "1"},
+	} {
+		if !journalHasSetting(j, want.Rel, want.Original) {
+			t.Errorf("journal missing entry %+v; settings: %+v", want, j.Settings)
+		}
+	}
 	st.Restore()
 	if got := readFixture(t, path); got != "0\n" {
 		t.Fatalf("ip_forward after restore = %q, want 0", got)
+	}
+	for p, want := range map[string]string{redirectsAll: "1\n", redirectsIface: "1\n"} {
+		if got := readFixture(t, p); got != want {
+			t.Fatalf("%s after restore = %q, want %q", p, got, want)
+		}
 	}
 	// Double restore must stay harmless.
 	st.Restore()
@@ -71,11 +130,10 @@ func TestForwardingStateRestoresIPv4(t *testing.T) {
 func TestForwardingStateRestoresIPv6AndRedirectRule(t *testing.T) {
 	requireLinux(t)
 	dir := useTempSysctlRoot(t)
-	ipv4 := filepath.Join(dir, "net/ipv4/ip_forward")
+	ipv4, redirectsAll, redirectsIface := writeIPv4Fixtures(t, dir, "test0", "0", "1", "1")
 	acceptRA := filepath.Join(dir, "net/ipv6/conf/test0/accept_ra")
 	allFwd := filepath.Join(dir, "net/ipv6/conf/all/forwarding")
 	ifaceFwd := filepath.Join(dir, "net/ipv6/conf/test0/forwarding")
-	writeFixture(t, ipv4, "0")
 	writeFixture(t, acceptRA, "1")
 	writeFixture(t, allFwd, "0")
 	writeFixture(t, ifaceFwd, "0")
@@ -99,10 +157,12 @@ func TestForwardingStateRestoresIPv6AndRedirectRule(t *testing.T) {
 		t.Fatalf("redirect guard applied %d times, want 1", applied)
 	}
 	for path, want := range map[string]string{
-		ipv4:     "1\n",
-		acceptRA: "2\n",
-		allFwd:   "1\n",
-		ifaceFwd: "1\n",
+		ipv4:           "1\n",
+		redirectsAll:   "0\n",
+		redirectsIface: "0\n",
+		acceptRA:       "2\n",
+		allFwd:         "1\n",
+		ifaceFwd:       "1\n",
 	} {
 		if got := readFixture(t, path); got != want {
 			t.Fatalf("%s = %q, want %q", path, got, want)
@@ -113,10 +173,12 @@ func TestForwardingStateRestoresIPv6AndRedirectRule(t *testing.T) {
 		t.Fatalf("redirect guard removed %d times, want 1", removed)
 	}
 	for path, want := range map[string]string{
-		ipv4:     "0\n",
-		acceptRA: "1\n",
-		allFwd:   "0\n",
-		ifaceFwd: "0\n",
+		ipv4:           "0\n",
+		redirectsAll:   "1\n",
+		redirectsIface: "1\n",
+		acceptRA:       "1\n",
+		allFwd:         "0\n",
+		ifaceFwd:       "0\n",
 	} {
 		if got := readFixture(t, path); got != want {
 			t.Fatalf("%s after restore = %q, want %q", path, got, want)
@@ -127,23 +189,23 @@ func TestForwardingStateRestoresIPv6AndRedirectRule(t *testing.T) {
 func TestEnableForwardingMissingIPv6LeavesIPv4Untouched(t *testing.T) {
 	requireLinux(t)
 	dir := useTempSysctlRoot(t)
-	ipv4 := filepath.Join(dir, "net/ipv4/ip_forward")
-	writeFixture(t, ipv4, "0")
+	ipv4, redirectsAll, redirectsIface := writeIPv4Fixtures(t, dir, "test0", "0", "1", "1")
 	// Missing IPv6 accept_ra makes the required remember step fail before any
 	// write; IPv4 must stay untouched.
 	if _, err := EnableForwarding("test0", true); err == nil {
 		t.Fatal("expected missing IPv6 sysctl to fail")
 	}
-	if got := readFixture(t, ipv4); got != "0\n" {
-		t.Fatalf("ip_forward mutated on failed enable: %q", got)
+	for p, want := range map[string]string{ipv4: "0\n", redirectsAll: "1\n", redirectsIface: "1\n"} {
+		if got := readFixture(t, p); got != want {
+			t.Fatalf("%s mutated on failed enable: %q, want %q", p, got, want)
+		}
 	}
 }
 
 func TestForwardingJournalPersistedAndRemovedOnRestore(t *testing.T) {
 	requireLinux(t)
 	dir := useTempSysctlRoot(t)
-	ipv4 := filepath.Join(dir, "net/ipv4/ip_forward")
-	writeFixture(t, ipv4, "0")
+	writeIPv4Fixtures(t, dir, "test0", "0", "1", "1")
 
 	st, err := EnableForwarding("test0", false)
 	if err != nil {
@@ -165,11 +227,10 @@ func TestForwardingJournalPersistedAndRemovedOnRestore(t *testing.T) {
 func TestRecoverStaleForwardingAfterSimulatedSIGKILL(t *testing.T) {
 	requireLinux(t)
 	dir := useTempSysctlRoot(t)
-	ipv4 := filepath.Join(dir, "net/ipv4/ip_forward")
+	ipv4, redirectsAll, redirectsIface := writeIPv4Fixtures(t, dir, "test0", "0", "1", "1")
 	acceptRA := filepath.Join(dir, "net/ipv6/conf/test0/accept_ra")
 	allFwd := filepath.Join(dir, "net/ipv6/conf/all/forwarding")
 	ifaceFwd := filepath.Join(dir, "net/ipv6/conf/test0/forwarding")
-	writeFixture(t, ipv4, "0")
 	writeFixture(t, acceptRA, "1")
 	writeFixture(t, allFwd, "0")
 	writeFixture(t, ifaceFwd, "0")
@@ -192,6 +253,22 @@ func TestRecoverStaleForwardingAfterSimulatedSIGKILL(t *testing.T) {
 	if _, err := EnableForwarding("test0", true); err != nil {
 		t.Fatal(err)
 	}
+	for p, want := range map[string]string{redirectsAll: "0\n", redirectsIface: "0\n"} {
+		if got := readFixture(t, p); got != want {
+			t.Fatalf("%s = %q, want %q while MITM active", p, got, want)
+		}
+	}
+	// The persisted journal must contain the send_redirects rels; otherwise
+	// readForwardingJournal would reject it and crash recovery would break.
+	j := readJournal(t)
+	for _, want := range []journalSysctl{
+		{Rel: ipv4SendRedirectsAllRel, Original: "1"},
+		{Rel: fmt.Sprintf(ipv4SendRedirectsIfaceRel, "test0"), Original: "1"},
+	} {
+		if !journalHasSetting(j, want.Rel, want.Original) {
+			t.Errorf("journal missing entry %+v; settings: %+v", want, j.Settings)
+		}
+	}
 	// Simulate the recorded process having exited.
 	isProcessAlive = func(int, string) bool { return false }
 
@@ -206,10 +283,12 @@ func TestRecoverStaleForwardingAfterSimulatedSIGKILL(t *testing.T) {
 		t.Fatalf("deleteRedirectDrop called with %q, want test0", deletedIface)
 	}
 	for path, want := range map[string]string{
-		ipv4:     "0\n",
-		acceptRA: "1\n",
-		allFwd:   "0\n",
-		ifaceFwd: "0\n",
+		ipv4:           "0\n",
+		redirectsAll:   "1\n",
+		redirectsIface: "1\n",
+		acceptRA:       "1\n",
+		allFwd:         "0\n",
+		ifaceFwd:       "0\n",
 	} {
 		if got := readFixture(t, path); got != want {
 			t.Fatalf("%s after crash recovery = %q, want %q", path, got, want)
@@ -223,8 +302,7 @@ func TestRecoverStaleForwardingAfterSimulatedSIGKILL(t *testing.T) {
 func TestEnableForwardingRecoversStaleBaselineBeforeCapture(t *testing.T) {
 	requireLinux(t)
 	dir := useTempSysctlRoot(t)
-	ipv4 := filepath.Join(dir, "net/ipv4/ip_forward")
-	writeFixture(t, ipv4, "0")
+	ipv4, redirectsAll, redirectsIface := writeIPv4Fixtures(t, dir, "test0", "0", "1", "1")
 
 	oldAlive := isProcessAlive
 	t.Cleanup(func() { isProcessAlive = oldAlive })
@@ -235,6 +313,11 @@ func TestEnableForwardingRecoversStaleBaselineBeforeCapture(t *testing.T) {
 	}
 	if got := readFixture(t, ipv4); got != "1\n" {
 		t.Fatalf("ip_forward = %q, want 1", got)
+	}
+	for p, want := range map[string]string{redirectsAll: "0\n", redirectsIface: "0\n"} {
+		if got := readFixture(t, p); got != want {
+			t.Fatalf("%s = %q, want %q while run 1 active", p, got, want)
+		}
 	}
 
 	// While run 1 is still alive, a concurrent EnableForwarding must refuse.
@@ -256,6 +339,11 @@ func TestEnableForwardingRecoversStaleBaselineBeforeCapture(t *testing.T) {
 	st2.Restore()
 	if got := readFixture(t, ipv4); got != "0\n" {
 		t.Fatalf("ip_forward after run 2 Restore = %q, want 0 (true pre-crash baseline)", got)
+	}
+	for p, want := range map[string]string{redirectsAll: "1\n", redirectsIface: "1\n"} {
+		if got := readFixture(t, p); got != want {
+			t.Fatalf("%s after run 2 Restore = %q, want %q (true pre-crash baseline)", p, got, want)
+		}
 	}
 }
 
@@ -300,6 +388,16 @@ func TestForwardingJournalRejectsSymlinkAndTamperedEntries(t *testing.T) {
 	}
 	if _, err := RecoverStaleForwarding(true); err == nil {
 		t.Fatal("accepted tampered sysctl value in journal")
+	}
+
+	// send_redirects for a different interface than the journal's must be
+	// rejected: the whitelist entry is interface-scoped.
+	wrongIface := `{"version":1,"pid":999999,"interface":"test0","ipv6":false,"settings":[{"rel":"net/ipv4/conf/other0/send_redirects","original":"0"}]}`
+	if err := os.WriteFile(forwardingJournalPath, []byte(wrongIface), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RecoverStaleForwarding(true); err == nil {
+		t.Fatal("accepted send_redirects rel for a different interface in journal")
 	}
 }
 
