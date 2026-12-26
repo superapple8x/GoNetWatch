@@ -106,6 +106,8 @@ type deviceRecord struct {
 	hasStack    bool
 	stackEv     osEvidence
 	stackKey    uint64
+	hasTTL      bool
+	ttlEv       osEvidence
 	hasEndpoint bool
 	endpointEv  osEvidence
 	hasUA       bool
@@ -476,52 +478,82 @@ func (f *fingerprintAnalyzer) observeLocked(pkt models.PacketData, srcLocal bool
 	profileChanged := false
 	wasConflict := rec.conflict
 
-	// 1. TCP initial-SYN stack classification (SYN=1, ACK=0 ONLY).
-	if pkt.IsInitialSYN() && pkt.TTL > 0 {
-		var optSummary models.TCPOptionSummary
-		if pkt.FP != nil && pkt.FP.TCPOptionsLen > 0 {
-			optSummary = models.DecodeTCPOptions(pkt.FP.TCPOptions[:pkt.FP.TCPOptionsLen])
-		}
-		m := classifyTCPStack(pkt.TTL, pkt.DF, pkt.TCPWindow, optSummary)
-		if m.sigHash != 0 {
-			if rec.stackKey != 0 && rec.stackKey != m.sigHash && !f.targetOnly && !f.ipOnly && devCfg.Enabled {
-				oldFamily := rec.stackEv.baseFamily
-				newFamily := m.family
-				detail := "TCP stack signature changed"
-				if oldFamily != "" && newFamily != "" && oldFamily != newFamily {
-					detail = fmt.Sprintf("TCP stack changed (%s -> %s)", oldFamily, newFamily)
-				}
-				alerts = append(alerts, pendingDevAlert{
-					kind:     AnomalyDeviceStackChanged,
-					source:   effMAC,
-					key:      effMAC,
-					severity: "Warning",
-					msg:      fmt.Sprintf("Device %s: %s", effMAC, detail),
-					at:       ts,
-					cooldown: time.Duration(devCfg.StackCooldownSeconds) * time.Second,
-				})
+	// 0. Instant OS hint from TTL observed on the first packets. Only exact
+	// standard initial TTLs seen on-link are unambiguous; 64 is family-ambiguous
+	// (Linux/Android/Apple all use it) so it emits nothing, as do decremented
+	// (off-link) observations and initial TTL 32. SYN-flagged packets are
+	// skipped: stack classification below already derives the OS family from
+	// TTL+options+window for them, so emitting TTL evidence too would
+	// double-count TTL and inflate confidence.
+	if pkt.TTL > 0 && !pkt.IsSYN() {
+		if initial, _, ambiguous := inferInitialTTL(pkt.TTL); !ambiguous {
+			var ev osEvidence
+			switch initial {
+			case 128:
+				ev = osEvidence{baseFamily: "Windows", label: "Windows", class: "workstation", weight: 10, source: "ttl"}
+			case 255:
+				ev = osEvidence{baseFamily: "Embedded", label: "Embedded", class: "embedded", weight: 8, source: "ttl"}
 			}
-			if rec.stackKey != m.sigHash {
-				rec.stackKey = m.sigHash
-				metadataChanged = true
-			}
-		}
-		if m.matched {
-			weight := 30
-			if m.ambiguous {
-				weight = 20
-			}
-			ev := osEvidence{
-				baseFamily: m.family,
-				label:      m.family,
-				class:      m.class,
-				weight:     weight,
-				source:     "stack",
-			}
-			if !rec.hasStack || rec.stackEv != ev {
-				rec.hasStack = true
-				rec.stackEv = ev
+			if ev.baseFamily != "" && (!rec.hasTTL || rec.ttlEv != ev) {
+				rec.hasTTL = true
+				rec.ttlEv = ev
 				profileChanged = true
+			}
+		}
+	}
+
+	// 1. TCP stack classification from initial SYNs (SYN=1, ACK=0) and SYN-ACK
+	// replies (SYN=1, ACK=1, needed for active probes). SYN-ACKs never override
+	// existing stack evidence and never update stackKey or raise stack-change
+	// alerts (avoids SYN-vs-SYN-ACK layout drift false positives).
+	if (pkt.IsInitialSYN() || pkt.IsSYNACK()) && pkt.TTL > 0 {
+		synack := pkt.IsSYNACK()
+		if !synack || !rec.hasStack {
+			var optSummary models.TCPOptionSummary
+			if pkt.FP != nil && pkt.FP.TCPOptionsLen > 0 {
+				optSummary = models.DecodeTCPOptions(pkt.FP.TCPOptions[:pkt.FP.TCPOptionsLen])
+			}
+			m := classifyTCPStack(pkt.TTL, pkt.DF, pkt.TCPWindow, optSummary)
+			if !synack && m.sigHash != 0 {
+				if rec.stackKey != 0 && rec.stackKey != m.sigHash && !f.targetOnly && !f.ipOnly && devCfg.Enabled {
+					oldFamily := rec.stackEv.baseFamily
+					newFamily := m.family
+					detail := "TCP stack signature changed"
+					if oldFamily != "" && newFamily != "" && oldFamily != newFamily {
+						detail = fmt.Sprintf("TCP stack changed (%s -> %s)", oldFamily, newFamily)
+					}
+					alerts = append(alerts, pendingDevAlert{
+						kind:     AnomalyDeviceStackChanged,
+						source:   effMAC,
+						key:      effMAC,
+						severity: "Warning",
+						msg:      fmt.Sprintf("Device %s: %s", effMAC, detail),
+						at:       ts,
+						cooldown: time.Duration(devCfg.StackCooldownSeconds) * time.Second,
+					})
+				}
+				if rec.stackKey != m.sigHash {
+					rec.stackKey = m.sigHash
+					metadataChanged = true
+				}
+			}
+			if m.matched {
+				weight := 30
+				if m.ambiguous {
+					weight = 20
+				}
+				ev := osEvidence{
+					baseFamily: m.family,
+					label:      m.family,
+					class:      m.class,
+					weight:     weight,
+					source:     "stack",
+				}
+				if !rec.hasStack || rec.stackEv != ev {
+					rec.hasStack = true
+					rec.stackEv = ev
+					profileChanged = true
+				}
 			}
 		}
 	}
@@ -762,6 +794,9 @@ func (r *deviceRecord) recomputeProfile() {
 			source:     "JA4",
 		})
 	}
+	if r.hasTTL {
+		sources = append(sources, r.ttlEv)
+	}
 
 	r.client = ""
 	if r.hasJA4 {
@@ -787,7 +822,7 @@ func (r *deviceRecord) recomputeProfile() {
 		return
 	}
 
-	// Pick the best agreeing cluster by total weight (tie-break: DHCP > stack > UA > JA4).
+	// Pick the best agreeing cluster by total weight (tie-break: DHCP > stack > UA > JA4 > ttl).
 	bestIdx := 0
 	bestWeight := -1
 	for i := range sources {

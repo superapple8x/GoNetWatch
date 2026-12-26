@@ -196,10 +196,11 @@ func parseFingerprintPacket(line []byte, ips, hosts, macs, fps *stringInterner, 
 		p.TCPWindow = uint16(win)
 	}
 
-	// Decode TCP option bytes only on initial SYNs (SYN=1, ACK=0).
+	// Decode TCP option bytes on any SYN-flagged packet (initial SYN or SYN-ACK)
+	// so active probes can classify the responder's stack from its SYN-ACK reply.
 	var synOpts [40]byte
 	var synOptsLen int
-	if p.IsInitialSYN() && len(sc[5]) > 0 {
+	if p.IsSYN() && len(sc[5]) > 0 {
 		n, ok := decodeHexInto(synOpts[:], sc[5])
 		if !ok {
 			return p, fmt.Errorf("invalid TCP options")

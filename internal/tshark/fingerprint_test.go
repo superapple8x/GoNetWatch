@@ -91,6 +91,22 @@ func TestParseFingerprintPacket(t *testing.T) {
 		t.Fatalf("unexpected SYN options: %+v layout=%q", opts, opts.Layout())
 	}
 
+	// 2b. SYN-ACK (SYN=1, ACK=1) also decodes TCP options so active probes can
+	// classify the responder's stack from its reply.
+	synackLine := makeFPLine(tcpBase, nil, [6]string{"128", "True", "", "0x0012", "65535", "020405b40103030801010402"}, "", false, [8]string{})
+	p, err = parseFingerprintPacket([]byte(synackLine), nil, nil, nil, nil, false)
+	if err != nil {
+		t.Fatalf("SYN-ACK parse failed: %v", err)
+	}
+	if !p.IsSYNACK() || p.IsInitialSYN() || !p.IsSYN() || p.TTL != 128 || p.TCPWindow != 65535 ||
+		p.FP == nil || p.FP.TCPOptionsLen == 0 {
+		t.Fatalf("unexpected SYN-ACK packet: %+v fp=%+v", p, p.FP)
+	}
+	synackOpts := models.DecodeTCPOptions(p.FP.TCPOptions[:p.FP.TCPOptionsLen])
+	if synackOpts.Layout() != "MSS,NOP,WS,NOP,NOP,SACK" || synackOpts.MSS != 1460 || synackOpts.WScale != 8 || !synackOpts.SACKPerm {
+		t.Fatalf("unexpected SYN-ACK options: %+v layout=%q", synackOpts, synackOpts.Layout())
+	}
+
 	// 3. IPv6 hop limit fallback when ip.ttl is empty.
 	v6Base := "1700000000.5\t86\t\t\t51234\t443\t\t\t\t\t\t00:11:22:33:44:55\t\t\t2001:db8::5\t2001:db8::1\taa:bb:cc:dd:ee:02"
 	v6Line := makeFPLine(v6Base, nil, [6]string{"", "", "64", "0x0012", "65535", ""}, "", false, [8]string{})
