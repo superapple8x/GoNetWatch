@@ -18,6 +18,7 @@ const (
 	AnomalyDoS            AnomalyType = "POSSIBLE_DOS"
 	AnomalyTargetOffline  AnomalyType = "TARGET_OFFLINE"
 	AnomalyTargetBack     AnomalyType = "TARGET_RECONNECTED"
+	AnomalyAsymmetricPath AnomalyType = "MITM_ASYMMETRIC_PATH"
 )
 
 // Config holds configuration for the anomaly detector.
@@ -72,10 +73,10 @@ type AnomalyDetector struct {
 	dnsCooldown    map[AnomalyType]time.Time
 	deviceCooldown map[deviceAlertKey]time.Time
 	sequence       int64
-	open        map[string]Alert
-	changes     map[int64]Alert
-	overflow    bool
-	mu          sync.Mutex
+	open           map[string]Alert
+	changes        map[int64]Alert
+	overflow       bool
+	mu             sync.Mutex
 
 	config Config
 
@@ -101,6 +102,9 @@ type AnomalyDetector struct {
 	// Target liveness alerts (set once per offline episode, no spam).
 	targetOffline map[string]bool
 
+	// One-way MITM path warnings (set once per episode, no spam).
+	asymmetricPath map[string]bool
+
 	lastCleanup time.Time
 }
 
@@ -119,6 +123,7 @@ func NewAnomalyDetector(cfg Config) *AnomalyDetector {
 		maxAlerts:      uiAlerts, // Keep last 20 alerts
 		allAlerts:      make([]Alert, 0, 64),
 		targetOffline:  make(map[string]bool),
+		asymmetricPath: make(map[string]bool),
 	}
 }
 
@@ -351,6 +356,41 @@ func (ad *AnomalyDetector) ReportTargetBack(ip string) {
 	})
 }
 
+// ReportAsymmetricPath records a MITM_ASYMMETRIC_PATH warning once per
+// episode: download to the target is active (dstBytes) while its upload
+// (srcBytes) is a mere trickle, so the ARP poison is likely one-way.
+// Repeated calls for the same IP are no-ops until ReportAsymmetricResolved.
+func (ad *AnomalyDetector) ReportAsymmetricPath(ip string, srcBytes, dstBytes int64) {
+	ad.mu.Lock()
+	defer ad.mu.Unlock()
+
+	if ad.asymmetricPath[ip] {
+		return
+	}
+	ad.asymmetricPath[ip] = true
+	ad.addAlert(Alert{
+		Type:   AnomalyAsymmetricPath,
+		Source: ip,
+		Message: fmt.Sprintf("Target %s: download active (%d bytes in) but no upload (%d bytes out) — ARP poison may be one-way; check target ARP cache and send_redirects",
+			ip, dstBytes, srcBytes),
+		Timestamp: time.Now(),
+	})
+}
+
+// ReportAsymmetricResolved clears the asymmetric-path flag so a future
+// episode alerts again and marks the open warning recovered. No-op if no
+// episode is open for ip.
+func (ad *AnomalyDetector) ReportAsymmetricResolved(ip string) {
+	ad.mu.Lock()
+	defer ad.mu.Unlock()
+
+	if !ad.asymmetricPath[ip] {
+		return
+	}
+	delete(ad.asymmetricPath, ip)
+	ad.recover("asymmetric:"+ip, time.Now())
+}
+
 func normalizeSeverity(s string) string {
 	switch strings.ToLower(strings.TrimSpace(s)) {
 	case "critical":
@@ -379,6 +419,9 @@ func (ad *AnomalyDetector) addAlert(alert Alert) {
 	case AnomalyTargetOffline:
 		alert.Severity = "Warning"
 		ad.open["target:"+alert.Source] = alert
+	case AnomalyAsymmetricPath:
+		alert.Severity = "Warning"
+		ad.open["asymmetric:"+alert.Source] = alert
 	case AnomalyUnsecure, AnomalyDeviceStackChanged:
 		alert.Severity = "Warning"
 	case AnomalyDeviceIdentityConflict:

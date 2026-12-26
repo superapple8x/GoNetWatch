@@ -60,6 +60,7 @@ type TrafficStats struct {
 	analysisDrops     atomic.Uint64
 	workerDone        chan struct{}
 	ipBytes           map[string]int
+	dstBytes          map[string]int // per-IP destination bytes; download direction for the MITM target
 	tcpCount          int64
 	udpCount          int64
 	otherCount        int64
@@ -105,6 +106,7 @@ func NewWithConfig(cfg Config) *TrafficStats {
 	s := &TrafficStats{
 		startTime:       now,
 		ipBytes:         make(map[string]int, 128),
+		dstBytes:        make(map[string]int, 128),
 		lastSeen:        make(map[string]time.Time, 128),
 		workerDone:      make(chan struct{}),
 		analysisChan:    make(chan analysisItem, 2048), // Buffer for analysis
@@ -192,6 +194,13 @@ func (s *TrafficStats) ProcessPacket(pkt models.PacketData) {
 	// Update Top Talkers (Source IP)
 	if pkt.SrcIP != "" && (len(s.ipBytes) < maxKeys || s.ipBytes[pkt.SrcIP] != 0) {
 		s.ipBytes[pkt.SrcIP] += pkt.Length
+	}
+
+	// Per-IP destination bytes: the download direction for the MITM target.
+	// Same bound as ipBytes; DstIP==SrcIP is skipped so a packet never
+	// counts toward both directions of the same IP.
+	if pkt.DstIP != "" && pkt.DstIP != pkt.SrcIP && (len(s.dstBytes) < maxKeys || s.dstBytes[pkt.DstIP] != 0) {
+		s.dstBytes[pkt.DstIP] += pkt.Length
 	}
 
 	// Update Protocol Distribution without map hashing on standard protocols.
@@ -658,6 +667,16 @@ func (s *TrafficStats) ReportTargetBack(ip string) {
 	s.anomalyDetector.ReportTargetBack(ip)
 }
 
+// ReportAsymmetricPath records a one-way MITM path warning (deduped per episode).
+func (s *TrafficStats) ReportAsymmetricPath(ip string, srcBytes, dstBytes int64) {
+	s.anomalyDetector.ReportAsymmetricPath(ip, srcBytes, dstBytes)
+}
+
+// ReportAsymmetricResolved re-arms the asymmetric-path warning for ip.
+func (s *TrafficStats) ReportAsymmetricResolved(ip string) {
+	s.anomalyDetector.ReportAsymmetricResolved(ip)
+}
+
 // GetAllDomains returns all unique domains visited during the session.
 func (s *TrafficStats) GetAllDomains() []DomainEntry {
 	s.domainMu.Lock()
@@ -708,6 +727,15 @@ func (s *TrafficStats) GetIdleDuration(ip string) time.Duration {
 		return time.Since(t)
 	}
 	return time.Since(s.startTime)
+}
+
+// DirectionBytes returns the total bytes sourced by ip (src) and the total
+// bytes addressed to ip (dst). Under MITM, dst is the target's download
+// and src its upload; a one-way poison shows dst growing while src stalls.
+func (s *TrafficStats) DirectionBytes(ip string) (src, dst int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return int64(s.ipBytes[ip]), int64(s.dstBytes[ip])
 }
 
 // GetAllAlerts returns all alerts generated during the session.
