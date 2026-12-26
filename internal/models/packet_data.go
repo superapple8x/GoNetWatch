@@ -47,6 +47,17 @@ func (p PacketData) IsInitialSYN() bool {
 	return p.Protocol == "TCP" && (p.TCPFlags&0x0012) == 0x0002
 }
 
+// IsSYN reports whether the packet is TCP with the SYN flag set (initial SYN,
+// SYN-ACK, or any other SYN-flagged combination).
+func (p PacketData) IsSYN() bool {
+	return p.Protocol == "TCP" && (p.TCPFlags&0x0002) != 0
+}
+
+// IsSYNACK reports whether the packet is a TCP SYN-ACK reply (SYN=1, ACK=1).
+func (p PacketData) IsSYNACK() bool {
+	return p.Protocol == "TCP" && (p.TCPFlags&0x0012) == 0x0012
+}
+
 // DNSMessage represents one decoded standard DNS question or reply.
 type DNSMessage struct {
 	Name                string
