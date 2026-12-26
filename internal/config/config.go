@@ -42,6 +42,9 @@ type Options struct {
 		Format    string `json:"format"`
 		Directory string `json:"directory"`
 	} `json:"reporting"`
+	// DisableActiveProbes suppresses the one-time active probe burst
+	// (TCP/NBNS/ICMP) fired at the target when a MITM session starts.
+	DisableActiveProbes bool `json:"disable_active_probes,omitempty"`
 }
 
 func Default() Options {

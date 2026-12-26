@@ -67,6 +67,7 @@ func run() error {
 	targetTimeout := flag.Duration("target-timeout", supervisor.DefaultTargetTimeout, "Silence duration before the MITM target is probed for liveness")
 	probeInterval := flag.Duration("probe-interval", supervisor.DefaultProbeInterval, "Minimum gap between target liveness ARP probes")
 	probeTimeout := flag.Duration("probe-timeout", supervisor.DefaultProbeTimeout, "Timeout for each target liveness ARP probe")
+	noActiveProbes := flag.Bool("no-active-probes", false, "Disable the one-time active probe burst (TCP/NBNS/ICMP) at MITM session start")
 	if err := flag.CommandLine.Parse(args); err != nil {
 		return err
 	}
@@ -121,6 +122,9 @@ func run() error {
 		}
 		if *noHistory {
 			settings.Storage.Enabled = false
+		}
+		if *noActiveProbes {
+			settings.Options.DisableActiveProbes = true
 		}
 		if settings.Storage.Enabled && *db == "" {
 			path, err := settings.Database()

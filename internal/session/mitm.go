@@ -92,6 +92,10 @@ func (s *MITM) Apply(m *Monitor) {
 			}
 		}
 		go supervisor.Run(ctx, m.Interface, s.Target, s.Engine, stats, cfg)
+		// One-time active probe burst: host-sourced probes are excluded by
+		// the capture filter, but the target's replies are captured and feed
+		// OS fingerprinting. Opt-out rides on the Monitor's config.Options.
+		go runActiveProbeBurst(ctx, s.Target, s.Engine, probeConfig{Disable: m.Options.DisableActiveProbes})
 	}
 }
 
