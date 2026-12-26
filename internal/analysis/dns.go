@@ -27,10 +27,16 @@ type DNSCounts struct {
 type DomainStats struct {
 	DNSCounts
 	SNI, HTTP, Discovery int64
-	LastSeen             time.Time
+	// OrphanReplies counts DNS replies whose matching query was never captured
+	// (asymmetric MITM capture). It keeps reply-only domains visible without
+	// inflating Queries, so the 0-queries/N-replies split stays diagnostic.
+	OrphanReplies int64
+	LastSeen      time.Time
 }
 
-func (r DomainStats) Seen() int64 { return r.Queries + r.SNI + r.HTTP + r.Discovery }
+func (r DomainStats) Seen() int64 {
+	return r.Queries + r.SNI + r.HTTP + r.Discovery + r.OrphanReplies
+}
 
 // DNSSecond is one point in a window's chronological activity trend.
 type DNSSecond struct {
@@ -293,7 +299,17 @@ func (d *dnsAnalyzer) observeLocked(p models.PacketData, domains []DomainEntry) 
 		}
 		key.client, key.server = key.server, key.client
 		key.clientPort, key.serverPort = key.serverPort, key.clientPort
-		if req := d.pending[key]; req != nil && !p.Timestamp.Before(req.sent) {
+		req := d.pending[key]
+		if req == nil {
+			// Orphan reply: no matching query was captured (asymmetric capture,
+			// e.g. one-way ARP poison where the target's upload bypasses the
+			// MITM host). Record the domain so reply-only hostnames reach the
+			// report; Queries is deliberately not incremented. Matched replies
+			// never log again — the query already recorded the domain.
+			if or := log(name, "DNS"); or != nil {
+				or.OrphanReplies++
+			}
+		} else if !p.Timestamp.Before(req.sent) {
 			d.remove(req)
 			if !req.retry {
 				delta.RTT = p.Timestamp.Sub(req.sent)
@@ -374,6 +390,7 @@ func (s *TrafficStats) DNSWindow(now time.Time, seconds int) DNSSnapshot {
 			v.HTTP += r.HTTP
 			v.SNI += r.SNI
 			v.Discovery += r.Discovery
+			v.OrphanReplies += r.OrphanReplies
 			if r.LastSeen.After(v.LastSeen) {
 				v.LastSeen = r.LastSeen
 			}
