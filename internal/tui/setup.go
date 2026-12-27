@@ -63,6 +63,7 @@ var (
 	scanNetwork    = discovery.Scan
 	findGateway    = discovery.DefaultGateway
 	watchHostNames = discovery.WatchNames
+	watchHostOS    = discovery.WatchOSHints
 )
 
 type scanDoneMsg struct {

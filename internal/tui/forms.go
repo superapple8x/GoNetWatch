@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -811,7 +812,7 @@ func (a *launcher) startNameResolve(iface string, hosts []discovery.Host) tea.Cm
 		if h.Name == "" {
 			hasUnnamed = true
 		}
-		if h.Hint == "" && len(h.MAC) > 0 {
+		if h.Hint == "" {
 			hasUnhinted = true
 		}
 	}
@@ -824,12 +825,13 @@ func (a *launcher) startNameResolve(iface string, hosts []discovery.Host) tea.Cm
 	ch := make(chan nameUpdateMsg, 64)
 	a.mitm.nameCancel = cancel
 	a.mitm.nameCh = ch
-	a.mitm.resolvingNames = hasUnnamed
+	a.mitm.resolvingNames = true
 
 	snapshot := slices.Clone(hosts)
 	gw := a.live.settings.Gateway
 	dbPath, _ := a.database()
 	watchFn := watchHostNames
+	watchOSFn := watchHostOS
 
 	go func() {
 		defer close(ch)
@@ -855,11 +857,15 @@ func (a *launcher) startNameResolve(iface string, hosts []discovery.Host) tea.Cm
 							continue
 						}
 						msg := nameUpdateMsg{id: id, iface: iface, ip: snapshot[i].IP.String()}
-						if snapshot[i].Name == "" {
+						if snapshot[i].Name == "" && prev.Hostname != "" {
 							msg.name = prev.Hostname
+							if cleaned := discovery.CleanHostName(prev.Hostname, snapshot[i].IP); cleaned != "" {
+								snapshot[i].Name = cleaned
+							}
 						}
-						if snapshot[i].Hint == "" {
+						if snapshot[i].Hint == "" && prev.OSFamily != "" {
 							msg.hint = prev.OSFamily
+							snapshot[i].Hint = prev.OSFamily
 						}
 						if msg.name != "" || msg.hint != "" {
 							send(msg)
@@ -870,13 +876,21 @@ func (a *launcher) startNameResolve(iface string, hosts []discovery.Host) tea.Cm
 			}
 		}
 
-		// 2. Continuous live resolution (mDNS + gateway PTR + rDNS + LLMNR + NBNS)
-		// for all remaining unnamed hosts until picker closes or all are named.
-		if hasUnnamed {
+		// 2. Continuous live hostname (mDNS + SSDP + gateway PTR + rDNS + LLMNR + NBNS)
+		// and live OS hint (SSDP SERVER + mDNS services + TCP ports + ICMP TTL)
+		// resolution until picker closes or all hosts are resolved.
+		var wg sync.WaitGroup
+		wg.Go(func() {
 			watchFn(ctx, iface, gw, snapshot, func(ip, name string) {
 				send(nameUpdateMsg{id: id, iface: iface, ip: ip, name: name})
 			})
-		}
+		})
+		wg.Go(func() {
+			watchOSFn(ctx, iface, snapshot, func(ip, hint string) {
+				send(nameUpdateMsg{id: id, iface: iface, ip: ip, hint: hint})
+			})
+		})
+		wg.Wait()
 	}()
 
 	return waitForNameUpdate(id, iface, ch)

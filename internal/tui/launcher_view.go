@@ -331,8 +331,11 @@ func (a *launcher) pickerFrame(w int) string {
 		subText = withGW
 	}
 	if a.mitm.resolvingNames {
-		withResolving := subText + " · resolving names…"
-		if lipgloss.Width(withResolving) <= w {
+		resolvingTag := " · resolving names…"
+		if named == len(all) {
+			resolvingTag = " · resolving OS…"
+		}
+		if withResolving := subText + resolvingTag; lipgloss.Width(withResolving) <= w {
 			subText = withResolving
 		}
 	}

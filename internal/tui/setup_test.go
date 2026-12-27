@@ -21,7 +21,7 @@ import (
 
 func withFakeScan(t *testing.T, hosts []discovery.Host, gateway string, scanErr error) {
 	t.Helper()
-	oldScan, oldGateway, oldWatch := scanNetwork, findGateway, watchHostNames
+	oldScan, oldGateway, oldWatch, oldWatchOS := scanNetwork, findGateway, watchHostNames, watchHostOS
 	scanNetwork = func(context.Context, string, *discovery.ScanConfig) ([]discovery.Host, error) {
 		return hosts, scanErr
 	}
@@ -32,7 +32,10 @@ func withFakeScan(t *testing.T, hosts []discovery.Host, gateway string, scanErr 
 		return netip.MustParseAddr(gateway), nil
 	}
 	watchHostNames = func(context.Context, string, string, []discovery.Host, func(string, string)) {}
-	t.Cleanup(func() { scanNetwork, findGateway, watchHostNames = oldScan, oldGateway, oldWatch })
+	watchHostOS = func(context.Context, string, []discovery.Host, func(string, string)) {}
+	t.Cleanup(func() {
+		scanNetwork, findGateway, watchHostNames, watchHostOS = oldScan, oldGateway, oldWatch, oldWatchOS
+	})
 }
 
 func TestLiveConfigMissingInterface(t *testing.T) {
@@ -67,10 +70,13 @@ func TestSettingsMITMValidation(t *testing.T) {
 }
 
 func TestLauncherRescanMergesHostsAndSeedsKnown(t *testing.T) {
-	oldScan, oldGateway, oldWatch := scanNetwork, findGateway, watchHostNames
-	t.Cleanup(func() { scanNetwork, findGateway, watchHostNames = oldScan, oldGateway, oldWatch })
+	oldScan, oldGateway, oldWatch, oldWatchOS := scanNetwork, findGateway, watchHostNames, watchHostOS
+	t.Cleanup(func() {
+		scanNetwork, findGateway, watchHostNames, watchHostOS = oldScan, oldGateway, oldWatch, oldWatchOS
+	})
 	findGateway = func(string) (netip.Addr, error) { return netip.MustParseAddr("192.168.1.1"), nil }
 	watchHostNames = func(context.Context, string, string, []discovery.Host, func(string, string)) {}
+	watchHostOS = func(context.Context, string, []discovery.Host, func(string, string)) {}
 
 	var seenKnown []int
 	call := 0
@@ -286,6 +292,9 @@ func TestPickerOrderingSortDetailAndBothNameAndOS(t *testing.T) {
 	watchHostNames = func(_ context.Context, _, _ string, _ []discovery.Host, onUpdate func(string, string)) {
 		onUpdate("192.168.1.13", "zebra-phone")
 	}
+	watchHostOS = func(_ context.Context, _ string, _ []discovery.Host, onUpdate func(string, string)) {
+		onUpdate("192.168.1.3", "iOS")
+	}
 
 	dbPath := filepath.Join(t.TempDir(), "history.db")
 	db, err := storage.Open(dbPath, true)
@@ -321,13 +330,17 @@ func TestPickerOrderingSortDetailAndBothNameAndOS(t *testing.T) {
 		_, nameCmd = a.Update(nameCmd())
 	}
 
-	// Default Known sort: target (.15) -> named (.13) -> OS-hinted (.71) -> bare (.3) -> gateway (.1).
+	// Default Known sort: target (.15) -> named (.13) -> OS-hinted (.3 from live OS, .71 from SQLite) -> gateway (.1).
 	ordered := a.mitm.orderedHosts(settings.Target, "192.168.1.1")
-	wantKnown := []string{"192.168.1.15", "192.168.1.13", "192.168.1.71", "192.168.1.3", "192.168.1.1"}
+	wantKnown := []string{"192.168.1.15", "192.168.1.13", "192.168.1.3", "192.168.1.71", "192.168.1.1"}
 	for i, want := range wantKnown {
 		if ordered[i].IP.String() != want {
 			t.Fatalf("Known sort[%d] = %s, want %s (full: %+v)", i, ordered[i].IP, want, ordered)
 		}
+	}
+	// Live OS stream should have classified .3 as iOS.
+	if ordered[2].Hint != "iOS" {
+		t.Fatalf(".3 Hint = %q, want iOS (from live watchHostOS)", ordered[2].Hint)
 	}
 	// Both hostname and OS must be preserved on .15 (SQLite) and .13 (SQLite OS + live name).
 	if ordered[0].Name != "alpha-laptop" || ordered[0].Hint != "Windows" {
