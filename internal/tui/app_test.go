@@ -289,22 +289,22 @@ func TestMITMSharedCacheAndAutoGateway(t *testing.T) {
 	if !a.mitm.picker || len(a.mitm.hosts("eth1")) != 3 {
 		t.Fatalf("scan did not open picker: picker=%v hosts=%d notice=%q", a.mitm.picker, len(a.mitm.hosts("eth1")), a.notice)
 	}
-	// Default picker selection must skip .1 (gateway) and pre-select .50 (index 1).
-	if a.mitm.pickerIndex != 1 {
-		t.Fatalf("picker pre-selected index %d (expected 1, skipping gateway)", a.mitm.pickerIndex)
+	// Default picker pins .1 (gateway) at the bottom and pre-selects .50 (index 0).
+	if got := a.mitm.selectedIP(a.live.settings.Target, a.live.settings.Gateway); got != "192.168.1.50" || a.mitm.pickerIndex != 0 {
+		t.Fatalf("picker pre-selected index %d (%s), expected index 0 (192.168.1.50)", a.mitm.pickerIndex, got)
 	}
 	pv := a.View()
-	if !strings.Contains(pv, "Select MITM Target") || !strings.Contains(pv, "gateway (excluded)") {
-		t.Fatalf("native picker missing header or gateway exclusion:\n%s", pv)
+	if !strings.Contains(pv, "Select MITM Target") || !strings.Contains(pv, "gateway") {
+		t.Fatalf("native picker missing header or gateway badge:\n%s", pv)
 	}
-	// Moving down/up skips gateway (.1 -> wraps .50 <-> .73).
+	// Moving down/up skips gateway (.1 at bottom -> wraps .50 <-> .73).
 	press(a, tea.KeyDown)
-	if a.mitm.pickerIndex != 2 {
-		t.Fatalf("expected index 2 (.73), got %d", a.mitm.pickerIndex)
+	if got := a.mitm.selectedIP(a.live.settings.Target, a.live.settings.Gateway); got != "192.168.1.73" || a.mitm.pickerIndex != 1 {
+		t.Fatalf("expected index 1 (192.168.1.73), got %d (%s)", a.mitm.pickerIndex, got)
 	}
 	press(a, tea.KeyDown)
-	if a.mitm.pickerIndex != 1 {
-		t.Fatalf("expected wrap skipping gateway back to index 1 (.50), got %d", a.mitm.pickerIndex)
+	if got := a.mitm.selectedIP(a.live.settings.Target, a.live.settings.Gateway); got != "192.168.1.50" || a.mitm.pickerIndex != 0 {
+		t.Fatalf("expected wrap skipping gateway back to index 0 (192.168.1.50), got %d (%s)", a.mitm.pickerIndex, got)
 	}
 	// Filter in picker with "/" matches .73, Esc clears filter.
 	press(a, "/", "73", tea.KeyEnter)

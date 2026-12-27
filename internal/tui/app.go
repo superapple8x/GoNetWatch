@@ -210,7 +210,7 @@ func (a *launcher) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		a.width, a.height = m.Width, m.Height
 		if a.mitm.picker {
-			a.mitm.clampPicker(m.Height)
+			a.mitm.clampPicker(a.live.settings.Target, a.live.settings.Gateway, m.Height)
 		}
 	case result:
 		return a, a.finish(m)

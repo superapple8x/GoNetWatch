@@ -273,3 +273,117 @@ func TestPickerAsyncNameResolutionFilterAndFallback(t *testing.T) {
 		t.Fatalf("OS hint filter failed: %+v", filtered)
 	}
 }
+
+func TestPickerOrderingSortDetailAndBothNameAndOS(t *testing.T) {
+	hosts := []discovery.Host{
+		{IP: net.ParseIP("192.168.1.1").To4(), MAC: net.HardwareAddr{0x78, 0xeb, 0x46, 0x1f, 0x5a, 0x74}},
+		{IP: net.ParseIP("192.168.1.3").To4(), MAC: net.HardwareAddr{0xcc, 0xb0, 0x71, 0x4b, 0x75, 0xa0}},
+		{IP: net.ParseIP("192.168.1.13").To4(), MAC: net.HardwareAddr{0x32, 0x64, 0xf1, 0x17, 0xd2, 0xc9}},
+		{IP: net.ParseIP("192.168.1.15").To4(), MAC: net.HardwareAddr{0x84, 0x7b, 0x57, 0xaf, 0x7f, 0x7b}},
+		{IP: net.ParseIP("192.168.1.71").To4(), MAC: net.HardwareAddr{0x02, 0x8a, 0x5a, 0x21, 0xb4, 0x3f}, Conflict: true},
+	}
+	withFakeScan(t, hosts, "192.168.1.1", nil)
+	watchHostNames = func(_ context.Context, _, _ string, _ []discovery.Host, onUpdate func(string, string)) {
+		onUpdate("192.168.1.13", "zebra-phone")
+	}
+
+	dbPath := filepath.Join(t.TempDir(), "history.db")
+	db, err := storage.Open(dbPath, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Nanosecond)
+	s := storage.Summary{Interface: "eth0", Start: now}
+	if err := db.Start(&s); err != nil {
+		t.Fatal(err)
+	}
+	s.End = now.Add(time.Second)
+	s.Status = "complete"
+	if err := db.Save(s, analysis.Batch{Devices: []analysis.Device{
+		{MAC: "84:7b:57:af:7f:7b", IP: "192.168.1.15", Hostname: "alpha-laptop", OSFamily: "Windows", FirstSeen: now, LastSeen: s.End},
+		{MAC: "32:64:f1:17:d2:c9", IP: "192.168.1.13", OSFamily: "Android", FirstSeen: now, LastSeen: s.End},
+		{MAC: "02:8a:5a:21:b4:3f", IP: "192.168.1.71", OSFamily: "Linux", FirstSeen: now, LastSeen: s.End},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+
+	settings := DefaultSettings()
+	settings.MITM = true
+	settings.Target = "192.168.1.15"
+	settings.Storage.Path = dbPath
+	a := newLauncher([]device{{name: "eth0"}}, settings)
+	a.width, a.height = 100, 24
+
+	scanCmd := a.startScan("eth0", false)
+	_, nameCmd := a.Update(scanCmd())
+	for steps := 0; nameCmd != nil && steps < 20; steps++ {
+		_, nameCmd = a.Update(nameCmd())
+	}
+
+	// Default Known sort: target (.15) -> named (.13) -> OS-hinted (.71) -> bare (.3) -> gateway (.1).
+	ordered := a.mitm.orderedHosts(settings.Target, "192.168.1.1")
+	wantKnown := []string{"192.168.1.15", "192.168.1.13", "192.168.1.71", "192.168.1.3", "192.168.1.1"}
+	for i, want := range wantKnown {
+		if ordered[i].IP.String() != want {
+			t.Fatalf("Known sort[%d] = %s, want %s (full: %+v)", i, ordered[i].IP, want, ordered)
+		}
+	}
+	// Both hostname and OS must be preserved on .15 (SQLite) and .13 (SQLite OS + live name).
+	if ordered[0].Name != "alpha-laptop" || ordered[0].Hint != "Windows" {
+		t.Fatalf(".15 got Name=%q Hint=%q, want alpha-laptop / Windows", ordered[0].Name, ordered[0].Hint)
+	}
+	if ordered[1].Name != "zebra-phone" || ordered[1].Hint != "Android" {
+		t.Fatalf(".13 got Name=%q Hint=%q, want zebra-phone / Android", ordered[1].Name, ordered[1].Hint)
+	}
+
+	// View includes column headers, status badges, and Selected detail bar.
+	view := a.View()
+	for _, want := range []string{"Device", "IP", "OS", "MAC", "Status", "● target", "⚠ conflict", "gateway", "Selected", "alpha-laptop", "Windows"} {
+		if !strings.Contains(view, want) {
+			t.Errorf("expected %q in picker view:\n%s", want, view)
+		}
+	}
+
+	// Move cursor to .13, then press 's' to switch to IP sort: cursor stays anchored on .13.
+	a.Update(tea.KeyMsg{Type: tea.KeyDown})
+	if got := a.mitm.selectedIP(settings.Target, "192.168.1.1"); got != "192.168.1.13" {
+		t.Fatalf("selected after down = %s, want 192.168.1.13", got)
+	}
+	a.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("s")})
+	if a.mitm.pickerSort != pickerSortIP {
+		t.Fatalf("pickerSort = %d, want pickerSortIP", a.mitm.pickerSort)
+	}
+	if got := a.mitm.selectedIP(settings.Target, "192.168.1.1"); got != "192.168.1.13" {
+		t.Fatalf("cursor drifted after sort toggle: got %s, want 192.168.1.13", got)
+	}
+	orderedIP := a.mitm.orderedHosts(settings.Target, "192.168.1.1")
+	wantIP := []string{"192.168.1.3", "192.168.1.13", "192.168.1.15", "192.168.1.71", "192.168.1.1"}
+	for i, want := range wantIP {
+		if orderedIP[i].IP.String() != want {
+			t.Fatalf("IP sort[%d] = %s, want %s", i, orderedIP[i].IP, want)
+		}
+	}
+
+	// Press 's' again -> Name sort: alpha-laptop (.15) -> zebra-phone (.13) -> unnamed (.3, .71) -> gateway (.1).
+	a.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("s")})
+	if a.mitm.pickerSort != pickerSortName {
+		t.Fatalf("pickerSort = %d, want pickerSortName", a.mitm.pickerSort)
+	}
+	orderedName := a.mitm.orderedHosts(settings.Target, "192.168.1.1")
+	wantName := []string{"192.168.1.15", "192.168.1.13", "192.168.1.3", "192.168.1.71", "192.168.1.1"}
+	for i, want := range wantName {
+		if orderedName[i].IP.String() != want {
+			t.Fatalf("Name sort[%d] = %s, want %s", i, orderedName[i].IP, want)
+		}
+	}
+
+	// Verify responsive layouts never overflow across all breakpoints.
+	for _, size := range [][2]int{{40, 14}, {52, 16}, {70, 20}, {96, 24}, {110, 28}} {
+		a.width, a.height = size[0], size[1]
+		v := a.View()
+		if lipgloss.Width(v) > size[0] || lipgloss.Height(v) > size[1] {
+			t.Fatalf("picker overflowed %dx%d: got %dx%d", size[0], size[1], lipgloss.Width(v), lipgloss.Height(v))
+		}
+	}
+}

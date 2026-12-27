@@ -1,6 +1,8 @@
 package tui
 
 import (
+	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -22,6 +24,23 @@ var formats = []string{"html", "json", "csv"}
 var durations = []string{"1m", "5m", "15m", "30m", "1h", "6h", "24h", "Custom", "Until stopped"}
 var categories = []string{"Monitoring", "Dashboard", "Storage", "Alerts", "Reporting", "About"}
 
+const (
+	pickerSortKnown = iota // target -> named -> OS-hinted -> bare IP -> gateway
+	pickerSortIP           // IPv4 ascending -> gateway
+	pickerSortName         // hostname ascending, unnamed last -> gateway
+)
+
+func pickerSortLabel(mode int) string {
+	switch mode {
+	case pickerSortIP:
+		return "IP ↑"
+	case pickerSortName:
+		return "Name ↑"
+	default:
+		return "Known"
+	}
+}
+
 // mitmState holds discovery cache and picker state shared across Live Monitor
 // and Record Session so scanning once carries across both workflows.
 type mitmState struct {
@@ -39,6 +58,7 @@ type mitmState struct {
 	pickerIface     string
 	pickerFilter    string
 	pickerFiltering bool
+	pickerSort      int
 	pickerIndex     int
 	pickerOff       int
 	pickerNotice    string
@@ -89,32 +109,107 @@ func (m *mitmState) filteredHosts() []discovery.Host {
 	return out
 }
 
-func (m *mitmState) pickerRows(height int) int {
-	n := len(m.filteredHosts())
-	rows := height - 8
-	if m.pickerFiltering || m.pickerFilter != "" {
-		rows--
+func (m *mitmState) orderedHosts(target, gateway string) []discovery.Host {
+	filtered := m.filteredHosts()
+	if len(filtered) <= 1 {
+		return filtered
 	}
-	if m.pickerNotice != "" {
-		rows--
+	out := slices.Clone(filtered)
+	tier := func(h discovery.Host) int {
+		ip := h.IP.String()
+		if gateway != "" && ip == gateway {
+			return 4
+		}
+		if target != "" && ip == target {
+			return 0
+		}
+		if clean(h.Name) != "" {
+			return 1
+		}
+		if clean(h.Hint) != "" {
+			return 2
+		}
+		return 3
 	}
-	if rows < 1 {
-		rows = 1
-	}
-	if rows > n {
-		rows = n
-	}
-	return rows
+	slices.SortStableFunc(out, func(a, b discovery.Host) int {
+		aGW := gateway != "" && a.IP.String() == gateway
+		bGW := gateway != "" && b.IP.String() == gateway
+		if aGW != bGW {
+			if aGW {
+				return 1
+			}
+			return -1
+		}
+		switch m.pickerSort {
+		case pickerSortIP:
+			return bytes.Compare(a.IP.To4(), b.IP.To4())
+		case pickerSortName:
+			an, bn := strings.ToLower(clean(a.Name)), strings.ToLower(clean(b.Name))
+			switch {
+			case an == "" && bn == "":
+				return bytes.Compare(a.IP.To4(), b.IP.To4())
+			case an == "":
+				return 1
+			case bn == "":
+				return -1
+			default:
+				return cmp.Or(strings.Compare(an, bn), bytes.Compare(a.IP.To4(), b.IP.To4()))
+			}
+		default: // pickerSortKnown
+			return cmp.Or(cmp.Compare(tier(a), tier(b)), bytes.Compare(a.IP.To4(), b.IP.To4()))
+		}
+	})
+	return out
 }
 
-func (m *mitmState) clampPicker(height int) {
-	n := len(m.filteredHosts())
+// pickerViewport computes the body height, visible host row count, and whether
+// the bottom detail strip fits. Shared between pickerFrame and cursor clamping.
+func (m *mitmState) pickerViewport(height, count int) (h, avail int, showDetail bool) {
+	topLines := 3
+	if height >= 21 {
+		topLines++
+	}
+	h = min(height, 28) - topLines - 2
+	if m.pickerNotice != "" {
+		h--
+	}
+	if h < 1 {
+		h = 1
+	}
+	used := 0
+	if m.pickerFiltering || m.pickerFilter != "" {
+		used++
+	}
+	if count > 0 {
+		used++ // column header
+		if h-used >= 5 {
+			showDetail = true
+			used += 2 // rule + detail line
+		}
+	}
+	avail = max(1, h-used)
+	if count > avail && avail > 1 {
+		avail-- // reserve 1 line for scroll counter
+	}
+	return h, avail, showDetail
+}
+
+func (m *mitmState) selectedIP(target, gateway string) string {
+	list := m.orderedHosts(target, gateway)
+	if m.pickerIndex >= 0 && m.pickerIndex < len(list) {
+		return list[m.pickerIndex].IP.String()
+	}
+	return ""
+}
+
+func (m *mitmState) clampPicker(target, gateway string, height int) {
+	n := len(m.orderedHosts(target, gateway))
 	if n == 0 {
 		m.pickerIndex, m.pickerOff = 0, 0
 		return
 	}
 	m.pickerIndex = min(max(m.pickerIndex, 0), n-1)
-	rows := m.pickerRows(height)
+	_, rows, _ := m.pickerViewport(height, n)
 	if m.pickerIndex < m.pickerOff {
 		m.pickerOff = m.pickerIndex
 	}
@@ -125,8 +220,8 @@ func (m *mitmState) clampPicker(height int) {
 	m.pickerOff = min(max(m.pickerOff, 0), maxOff)
 }
 
-func (m *mitmState) selectDefaultHost(preferred, gateway string, height int) {
-	list := m.filteredHosts()
+func (m *mitmState) selectDefaultHost(preferred, target, gateway string, height int) {
+	list := m.orderedHosts(target, gateway)
 	m.pickerIndex, m.pickerOff = 0, 0
 	if len(list) == 0 {
 		return
@@ -135,7 +230,7 @@ func (m *mitmState) selectDefaultHost(preferred, gateway string, height int) {
 		for i, h := range list {
 			if h.IP.String() == preferred {
 				m.pickerIndex = i
-				m.clampPicker(height)
+				m.clampPicker(target, gateway, height)
 				return
 			}
 		}
@@ -144,15 +239,15 @@ func (m *mitmState) selectDefaultHost(preferred, gateway string, height int) {
 	for i, h := range list {
 		if h.IP.String() != gateway {
 			m.pickerIndex = i
-			m.clampPicker(height)
+			m.clampPicker(target, gateway, height)
 			return
 		}
 	}
-	m.clampPicker(height)
+	m.clampPicker(target, gateway, height)
 }
 
-func (m *mitmState) movePicker(step int, gateway string, height int) {
-	list := m.filteredHosts()
+func (m *mitmState) movePicker(step int, target, gateway string, height int) {
+	list := m.orderedHosts(target, gateway)
 	n := len(list)
 	if n == 0 {
 		return
@@ -162,12 +257,12 @@ func (m *mitmState) movePicker(step int, gateway string, height int) {
 		next = (next + step + n) % n
 		if list[next].IP.String() != gateway {
 			m.pickerIndex = next
-			m.clampPicker(height)
+			m.clampPicker(target, gateway, height)
 			return
 		}
 	}
 	m.pickerIndex = (m.pickerIndex + step + n) % n
-	m.clampPicker(height)
+	m.clampPicker(target, gateway, height)
 }
 
 type recordForm struct {
@@ -603,7 +698,7 @@ func (a *launcher) openOrScan(iface string) tea.Cmd {
 		a.mitm.pickerFilter = ""
 		a.mitm.pickerFiltering = false
 		a.mitm.pickerNotice = ""
-		a.mitm.selectDefaultHost(a.live.settings.Target, a.live.settings.Gateway, a.height)
+		a.mitm.selectDefaultHost(a.live.settings.Target, a.live.settings.Target, a.live.settings.Gateway, a.height)
 		return a.startNameResolve(iface, hosts)
 	}
 	return a.startScan(iface, false)
@@ -684,10 +779,7 @@ func (a *launcher) finishScan(msg scanDoneMsg) tea.Cmd {
 		reportErr("Scan failed: " + msg.err.Error())
 		return nil
 	}
-	prevSelected := ""
-	if list := a.mitm.filteredHosts(); a.mitm.pickerIndex >= 0 && a.mitm.pickerIndex < len(list) {
-		prevSelected = list[a.mitm.pickerIndex].IP.String()
-	}
+	prevSelected := a.mitm.selectedIP(a.live.settings.Target, a.live.settings.Gateway)
 	merged := mergeHosts(a.mitm.hosts(iface), msg.hosts)
 	if len(merged) == 0 {
 		reportErr("No devices answered. Try again, or enter the target IP manually.")
@@ -704,7 +796,7 @@ func (a *launcher) finishScan(msg scanDoneMsg) tea.Cmd {
 	if preferred == "" {
 		preferred = prevSelected
 	}
-	a.mitm.selectDefaultHost(preferred, a.live.settings.Gateway, a.height)
+	a.mitm.selectDefaultHost(preferred, a.live.settings.Target, a.live.settings.Gateway, a.height)
 	return a.startNameResolve(iface, merged)
 }
 
@@ -714,13 +806,16 @@ func (a *launcher) startNameResolve(iface string, hosts []discovery.Host) tea.Cm
 		return nil
 	}
 	hasUnnamed := false
+	hasUnhinted := false
 	for _, h := range hosts {
 		if h.Name == "" {
 			hasUnnamed = true
-			break
+		}
+		if h.Hint == "" && len(h.MAC) > 0 {
+			hasUnhinted = true
 		}
 	}
-	if !hasUnnamed {
+	if !hasUnnamed && !hasUnhinted {
 		return nil
 	}
 
@@ -729,7 +824,7 @@ func (a *launcher) startNameResolve(iface string, hosts []discovery.Host) tea.Cm
 	ch := make(chan nameUpdateMsg, 64)
 	a.mitm.nameCancel = cancel
 	a.mitm.nameCh = ch
-	a.mitm.resolvingNames = true
+	a.mitm.resolvingNames = hasUnnamed
 
 	snapshot := slices.Clone(hosts)
 	gw := a.live.settings.Gateway
@@ -747,23 +842,27 @@ func (a *launcher) startNameResolve(iface string, hosts []discovery.Host) tea.Cm
 			}
 		}
 
-		// 1. Fast SQLite MAC fallback so known names and OS hints appear immediately.
+		// 1. Fast SQLite MAC lookup so known hostnames and OS hints appear immediately.
 		if dbPath != "" && ctx.Err() == nil {
 			if db, err := storage.Open(dbPath, false); err == nil {
 				if byMAC, err := db.KnownDeviceHintsByMAC(); err == nil && len(byMAC) > 0 {
 					for i := range snapshot {
-						if snapshot[i].Name != "" || len(snapshot[i].MAC) == 0 {
+						if len(snapshot[i].MAC) == 0 {
 							continue
 						}
 						prev, ok := byMAC[strings.ToLower(snapshot[i].MAC.String())]
 						if !ok {
 							continue
 						}
-						ipStr := snapshot[i].IP.String()
-						if prev.Hostname != "" {
-							send(nameUpdateMsg{id: id, iface: iface, ip: ipStr, name: prev.Hostname})
-						} else if prev.OSFamily != "" {
-							send(nameUpdateMsg{id: id, iface: iface, ip: ipStr, hint: prev.OSFamily})
+						msg := nameUpdateMsg{id: id, iface: iface, ip: snapshot[i].IP.String()}
+						if snapshot[i].Name == "" {
+							msg.name = prev.Hostname
+						}
+						if snapshot[i].Hint == "" {
+							msg.hint = prev.OSFamily
+						}
+						if msg.name != "" || msg.hint != "" {
+							send(msg)
 						}
 					}
 				}
@@ -773,9 +872,11 @@ func (a *launcher) startNameResolve(iface string, hosts []discovery.Host) tea.Cm
 
 		// 2. Continuous live resolution (mDNS + gateway PTR + rDNS + LLMNR + NBNS)
 		// for all remaining unnamed hosts until picker closes or all are named.
-		watchFn(ctx, iface, gw, snapshot, func(ip, name string) {
-			send(nameUpdateMsg{id: id, iface: iface, ip: ip, name: name})
-		})
+		if hasUnnamed {
+			watchFn(ctx, iface, gw, snapshot, func(ip, name string) {
+				send(nameUpdateMsg{id: id, iface: iface, ip: ip, name: name})
+			})
+		}
 	}()
 
 	return waitForNameUpdate(id, iface, ch)
@@ -798,6 +899,11 @@ func (a *launcher) applyNameUpdate(msg nameUpdateMsg) tea.Cmd {
 	if msg.id != a.mitm.nameID {
 		return nil
 	}
+	target, gw := a.live.settings.Target, a.live.settings.Gateway
+	selectedIP := ""
+	if a.mitm.picker && a.mitm.pickerIface == msg.iface {
+		selectedIP = a.mitm.selectedIP(target, gw)
+	}
 	hosts := a.mitm.hosts(msg.iface)
 	for i := range hosts {
 		if hosts[i].IP.String() != msg.ip {
@@ -805,8 +911,8 @@ func (a *launcher) applyNameUpdate(msg nameUpdateMsg) tea.Cmd {
 		}
 		if name := discovery.CleanHostName(msg.name, hosts[i].IP); name != "" {
 			hosts[i].Name = name
-			hosts[i].Hint = ""
-		} else if hosts[i].Name == "" {
+		}
+		if hosts[i].Hint == "" {
 			if hint := strings.TrimSpace(clean(msg.hint)); hint != "" {
 				hosts[i].Hint = hint
 			}
@@ -814,7 +920,11 @@ func (a *launcher) applyNameUpdate(msg nameUpdateMsg) tea.Cmd {
 		break
 	}
 	if a.mitm.picker && a.mitm.pickerIface == msg.iface {
-		a.mitm.clampPicker(a.height)
+		if selectedIP != "" {
+			a.mitm.selectDefaultHost(selectedIP, target, gw, a.height)
+		} else {
+			a.mitm.clampPicker(target, gw, a.height)
+		}
 	}
 	return waitForNameUpdate(a.mitm.nameID, msg.iface, a.mitm.nameCh)
 }
@@ -831,6 +941,7 @@ func (a *launcher) finishNames(msg namesDoneMsg) tea.Cmd {
 
 func (a *launcher) pickerKey(msg tea.KeyMsg) tea.Cmd {
 	k := msg.String()
+	target, gw := a.live.settings.Target, a.live.settings.Gateway
 	if a.mitm.scanning && !a.mitm.picker {
 		switch k {
 		case "esc":
@@ -849,19 +960,19 @@ func (a *launcher) pickerKey(msg tea.KeyMsg) tea.Cmd {
 		case "esc":
 			a.mitm.pickerFiltering = false
 			a.mitm.pickerFilter = ""
-			a.mitm.selectDefaultHost(a.live.settings.Target, a.live.settings.Gateway, a.height)
+			a.mitm.selectDefaultHost(target, target, gw, a.height)
 		case "ctrl+u":
 			a.mitm.pickerFilter = ""
-			a.mitm.selectDefaultHost(a.live.settings.Target, a.live.settings.Gateway, a.height)
+			a.mitm.selectDefaultHost(target, target, gw, a.height)
 		case "backspace":
 			if v := []rune(a.mitm.pickerFilter); len(v) > 0 {
 				a.mitm.pickerFilter = string(v[:len(v)-1])
-				a.mitm.selectDefaultHost(a.live.settings.Target, a.live.settings.Gateway, a.height)
+				a.mitm.selectDefaultHost(target, target, gw, a.height)
 			}
 		default:
 			if (msg.Type == tea.KeyRunes || msg.Type == tea.KeySpace) && len(a.mitm.pickerFilter) < 64 {
 				a.mitm.pickerFilter += clean(string(msg.Runes))
-				a.mitm.selectDefaultHost(a.live.settings.Target, a.live.settings.Gateway, a.height)
+				a.mitm.selectDefaultHost(target, target, gw, a.height)
 			}
 		}
 		return nil
@@ -876,7 +987,7 @@ func (a *launcher) pickerKey(msg tea.KeyMsg) tea.Cmd {
 		}
 		if a.mitm.pickerFilter != "" {
 			a.mitm.pickerFilter = ""
-			a.mitm.selectDefaultHost(a.live.settings.Target, a.live.settings.Gateway, a.height)
+			a.mitm.selectDefaultHost(target, target, gw, a.height)
 			return nil
 		}
 		a.mitm.cancelNames()
@@ -885,22 +996,26 @@ func (a *launcher) pickerKey(msg tea.KeyMsg) tea.Cmd {
 		a.mitm.cancelScan()
 		return tea.Quit
 	case "up", "k":
-		a.mitm.movePicker(-1, a.live.settings.Gateway, a.height)
+		a.mitm.movePicker(-1, target, gw, a.height)
 	case "down", "j":
-		a.mitm.movePicker(1, a.live.settings.Gateway, a.height)
+		a.mitm.movePicker(1, target, gw, a.height)
 	case "/":
 		a.mitm.pickerFiltering = true
+	case "s":
+		selectedIP := a.mitm.selectedIP(target, gw)
+		a.mitm.pickerSort = (a.mitm.pickerSort + 1) % 3
+		a.mitm.selectDefaultHost(selectedIP, target, gw, a.height)
 	case "r":
 		if !a.mitm.scanning {
 			return a.startScan(a.mitm.pickerIface, true)
 		}
 	case "enter":
-		list := a.mitm.filteredHosts()
+		list := a.mitm.orderedHosts(target, gw)
 		if len(list) == 0 || a.mitm.pickerIndex >= len(list) {
 			return nil
 		}
 		ip := list[a.mitm.pickerIndex].IP.String()
-		if ip == a.live.settings.Gateway {
+		if ip == gw {
 			a.mitm.pickerNotice = "Gateway cannot be selected as target."
 			return nil
 		}
@@ -912,7 +1027,7 @@ func (a *launcher) pickerKey(msg tea.KeyMsg) tea.Cmd {
 		a.mitm.pickerNotice = ""
 		a.message("", nil)
 		// Focus Target IP so the chosen address is highlighted, or Gateway IP if still empty.
-		if a.live.settings.Gateway == "" {
+		if gw == "" {
 			a.fields[a.tab] = 4 // Gateway IP
 		} else {
 			a.fields[a.tab] = 3 // Target IP

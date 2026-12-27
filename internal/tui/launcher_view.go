@@ -6,6 +6,8 @@ import (
 	"strings"
 	"time"
 
+	"gonetwatch/internal/discovery"
+
 	"github.com/charmbracelet/lipgloss"
 )
 
@@ -118,23 +120,225 @@ func (a *launcher) View() string {
 	return frame(lines, footer, w, a.width, a.height)
 }
 
+type pickerCols struct {
+	nameW, ipW, osW, macW, statusW int
+	showOS, showMAC, showStatus    bool
+	ipFirst                        bool
+}
+
+func pickerLayout(w int) pickerCols {
+	rowW := max(1, w-2)
+	switch {
+	case w >= 86:
+		return pickerCols{
+			nameW:      max(12, rowW-62),
+			ipW:        15,
+			osW:        12,
+			macW:       17,
+			statusW:    10,
+			showOS:     true,
+			showMAC:    true,
+			showStatus: true,
+		}
+	case w >= 64:
+		return pickerCols{
+			nameW:      max(12, rowW-43),
+			ipW:        15,
+			osW:        12,
+			statusW:    10,
+			showOS:     true,
+			showStatus: true,
+		}
+	case w >= 46:
+		return pickerCols{
+			nameW:      max(10, rowW-27),
+			ipW:        15,
+			statusW:    8,
+			showStatus: true,
+		}
+	default:
+		return pickerCols{
+			ipW:     15,
+			nameW:   max(4, rowW-17),
+			ipFirst: true,
+		}
+	}
+}
+
+func pickerHeading(lay pickerCols) string {
+	if lay.ipFirst {
+		return pad("IP", lay.ipW) + "  " + pad("Device", lay.nameW)
+	}
+	parts := []string{pad("Device", lay.nameW), pad("IP", lay.ipW)}
+	if lay.showOS {
+		parts = append(parts, pad("OS", lay.osW))
+	}
+	if lay.showMAC {
+		parts = append(parts, pad("MAC", lay.macW))
+	}
+	if lay.showStatus {
+		parts = append(parts, pad("Status", lay.statusW))
+	}
+	return strings.Join(parts, "  ")
+}
+
+func formatPickerRow(host discovery.Host, lay pickerCols, selected, isGW, isTarget bool) string {
+	ip := host.IP.String()
+	name := clean(host.Name)
+	osLabel := clean(host.Hint)
+	mac := host.MAC.String()
+	if mac == "" {
+		mac = "—"
+	}
+	nameDisp := name
+	if nameDisp == "" {
+		nameDisp = "—"
+	}
+	osDisp := osLabel
+	if osDisp == "" {
+		osDisp = "—"
+	}
+
+	status := ""
+	statusStyle := dim
+	switch {
+	case isGW:
+		status = "gateway"
+		statusStyle = dim
+	case isTarget:
+		status = "● target"
+		statusStyle = good
+	case host.Conflict:
+		status = "⚠ conflict"
+		if lay.statusW < 10 {
+			status = "⚠ dup"
+		}
+		statusStyle = warning
+	}
+
+	prefix := "  "
+	if selected {
+		prefix = "▸ "
+	}
+
+	if lay.ipFirst {
+		plain := pad(ip, lay.ipW) + "  " + pad(nameDisp, lay.nameW)
+		if isGW {
+			return dim.Render(prefix + plain)
+		}
+		if selected {
+			return accent.Bold(true).Render(prefix + plain)
+		}
+		nameCell := pad(nameDisp, lay.nameW)
+		if name == "" {
+			nameCell = dim.Render(nameCell)
+		}
+		return prefix + pad(ip, lay.ipW) + "  " + nameCell
+	}
+
+	if isGW || selected {
+		parts := []string{pad(nameDisp, lay.nameW), pad(ip, lay.ipW)}
+		if lay.showOS {
+			parts = append(parts, pad(osDisp, lay.osW))
+		}
+		if lay.showMAC {
+			parts = append(parts, pad(mac, lay.macW))
+		}
+		main := strings.Join(parts, "  ")
+		if isGW {
+			if lay.showStatus {
+				main += "  " + pad(status, lay.statusW)
+			}
+			return dim.Render(prefix + main)
+		}
+		line := accent.Bold(true).Render(prefix + main)
+		if lay.showStatus && status != "" {
+			line += "  " + statusStyle.Render(pad(status, lay.statusW))
+		}
+		return line
+	}
+
+	nameCell := pad(nameDisp, lay.nameW)
+	if name == "" {
+		nameCell = dim.Render(nameCell)
+	}
+	parts := []string{nameCell, pad(ip, lay.ipW)}
+	if lay.showOS {
+		osCell := pad(osDisp, lay.osW)
+		if osLabel == "" {
+			osCell = dim.Render(osCell)
+		}
+		parts = append(parts, osCell)
+	}
+	if lay.showMAC {
+		parts = append(parts, dim.Render(pad(mac, lay.macW)))
+	}
+	if lay.showStatus && status != "" {
+		parts = append(parts, statusStyle.Render(pad(status, lay.statusW)))
+	}
+	return prefix + strings.Join(parts, "  ")
+}
+
+func pickerDetailLine(host discovery.Host, isGW, isTarget bool, w int) string {
+	name := clean(host.Name)
+	if name == "" {
+		name = "Unnamed"
+	}
+	parts := []string{name, host.IP.String()}
+	if mac := host.MAC.String(); mac != "" {
+		parts = append(parts, mac)
+	}
+	if osLabel := clean(host.Hint); osLabel != "" {
+		parts = append(parts, osLabel)
+	}
+	switch {
+	case isGW:
+		parts = append(parts, "gateway (excluded)")
+	case isTarget:
+		parts = append(parts, "current target")
+	case host.Conflict:
+		parts = append(parts, "MAC conflict")
+	}
+	label := "Selected  "
+	if w < 46 {
+		label = "Host  "
+	}
+	return dim.Render(label) + clip(strings.Join(parts, " · "), max(1, w-len(label)))
+}
+
 func (a *launcher) pickerFrame(w int) string {
 	all := a.mitm.hosts(a.mitm.pickerIface)
 	gw := a.live.settings.Gateway
+	target := a.live.settings.Target
 	gwText := "Gateway not detected"
 	if gw != "" {
 		gwText = "Gateway " + clean(gw)
 	}
-	subText := fmt.Sprintf("%s · %d devices found · %s", clean(a.mitm.pickerIface), len(all), gwText)
+	named := 0
+	for _, h := range all {
+		if clean(h.Name) != "" {
+			named++
+		}
+	}
+	subText := fmt.Sprintf("%s · %d devices", clean(a.mitm.pickerIface), len(all))
+	if named > 0 {
+		withNamed := fmt.Sprintf("%s · %d named", subText, named)
+		if lipgloss.Width(withNamed) <= w {
+			subText = withNamed
+		}
+	}
+	if withGW := subText + " · " + gwText; lipgloss.Width(withGW) <= w {
+		subText = withGW
+	}
 	if a.mitm.resolvingNames {
 		withResolving := subText + " · resolving names…"
 		if lipgloss.Width(withResolving) <= w {
 			subText = withResolving
 		}
 	}
-	sub := dim.Render(subText)
+	sub := dim.Render(clip(subText, w))
 	if a.mitm.scanning {
-		sub = warning.Render(fmt.Sprintf("Rescanning %s… Esc cancels", clean(a.mitm.pickerIface)))
+		sub = warning.Render(clip(fmt.Sprintf("Rescanning %s… Esc cancels", clean(a.mitm.pickerIface)), w))
 	}
 	lines := []string{
 		split(text.Bold(true).Render("GoNetWatch"), dim.Render("Select MITM Target"), w),
@@ -149,112 +353,66 @@ func (a *launcher) pickerFrame(w int) string {
 	if notice == "Rescan cancelled." {
 		style = warning
 	}
-	h := min(a.height, 28) - len(lines) - 2
-	if notice != "" {
-		h--
-	}
+	ordered := a.mitm.orderedHosts(target, gw)
+	h, avail, showDetail := a.mitm.pickerViewport(a.height, len(ordered))
+
 	var body []string
 	if a.mitm.pickerFiltering {
-		body = append(body, accent.Render("/ "+clean(a.mitm.pickerFilter)+"▏"))
+		body = append(body, accent.Render("/ "+clip(clean(a.mitm.pickerFilter), max(1, w-3))+"▏"))
 	} else if a.mitm.pickerFilter != "" {
-		body = append(body, dim.Render("Filter: "+clean(a.mitm.pickerFilter)+"   (Esc clears)"))
+		body = append(body, dim.Render(clip("Filter: "+clean(a.mitm.pickerFilter)+"   (Esc clears)", w)))
 	}
-	filtered := a.mitm.filteredHosts()
-	avail := max(1, h-len(body))
-	if len(filtered) > avail && avail > 1 {
-		avail-- // reserve 1 line for scroll counter
-	}
-	if len(filtered) == 0 {
+	var detailLines []string
+	if len(ordered) == 0 {
 		body = append(body, dim.Render("No matching devices. Esc clears filter."))
 	} else {
-		off := min(a.mitm.pickerIndex, max(a.mitm.pickerOff, 0), max(0, len(filtered)-avail))
-		if a.mitm.pickerIndex >= off+avail {
-			off = a.mitm.pickerIndex - avail + 1
+		lay := pickerLayout(w)
+		body = append(body, dim.Render("  "+pickerHeading(lay)))
+		idx := min(max(a.mitm.pickerIndex, 0), len(ordered)-1)
+		off := min(idx, max(a.mitm.pickerOff, 0), max(0, len(ordered)-avail))
+		if idx >= off+avail {
+			off = idx - avail + 1
 		}
-		end := min(off+avail, len(filtered))
-		target := a.live.settings.Target
-		maxNameLen := 0
+		end := min(off+avail, len(ordered))
 		for i := off; i < end; i++ {
-			lbl := clean(filtered[i].Name)
-			if lbl == "" {
-				lbl = clean(filtered[i].Hint)
-			}
-			if n := lipgloss.Width(lbl); n > maxNameLen {
-				maxNameLen = n
-			}
-		}
-		nameCol := 0
-		if maxNameLen > 0 && w >= 64 {
-			nameCol = min(maxNameLen, min(26, w-38-21))
-		}
-		for i := off; i < end; i++ {
-			host := filtered[i]
+			host := ordered[i]
 			ip := host.IP.String()
-			name := clean(host.Name)
-			hint := ""
-			if name == "" {
-				hint = clean(host.Hint)
-			}
-			base := ip
-			if w >= 46 {
-				base = fmt.Sprintf("%-15s  %s", ip, host.MAC)
-			}
 			isGW := gw != "" && ip == gw
 			isTarget := target != "" && ip == target
-			suffixPlain := ""
-			suffix := ""
-			if isGW {
-				suffixPlain = "   gateway (excluded)"
-				suffix = dim.Render(suffixPlain)
-			} else if isTarget {
-				suffixPlain = "   current target"
-				suffix = good.Render(suffixPlain)
-			}
-			dimTail := ""
-			if nameCol > 0 {
-				if name != "" {
-					base += "  " + pad(clip(name, nameCol), nameCol)
-				} else if hint != "" {
-					dimTail = "  " + pad(clip(hint, nameCol), nameCol)
-				} else if suffix != "" {
-					base += strings.Repeat(" ", 2+nameCol)
-				}
-			} else if name != "" {
-				availName := w - 2 - lipgloss.Width(base) - len(suffixPlain) - 2
-				if availName >= 6 {
-					base += "  " + clip(name, availName)
-				}
-			} else if hint != "" {
-				availName := w - 2 - lipgloss.Width(base) - len(suffixPlain) - 2
-				if availName >= 6 {
-					dimTail = "  " + clip(hint, availName)
-				}
-			}
-			if i == a.mitm.pickerIndex {
-				if isGW {
-					body = append(body, dim.Render("▸ "+base+dimTail)+suffix)
-				} else {
-					body = append(body, accent.Bold(true).Render("▸ "+base)+dim.Render(dimTail)+suffix)
-				}
-			} else if isGW {
-				body = append(body, dim.Render("  "+base+dimTail)+suffix)
-			} else {
-				body = append(body, "  "+base+dim.Render(dimTail)+suffix)
-			}
+			body = append(body, formatPickerRow(host, lay, i == idx, isGW, isTarget))
 		}
-		if len(filtered) > avail {
-			body = append(body, dim.Render(fmt.Sprintf("%d/%d · ↑↓ scroll", a.mitm.pickerIndex+1, len(filtered))))
+		if len(ordered) > avail {
+			body = append(body, dim.Render(fmt.Sprintf("  %d/%d · ↑↓ scroll", idx+1, len(ordered))))
+		}
+		if showDetail {
+			sel := ordered[idx]
+			selIP := sel.IP.String()
+			detailLines = []string{
+				rule(w),
+				pickerDetailLine(sel, gw != "" && selIP == gw, target != "" && selIP == target, w),
+			}
 		}
 	}
-	body = body[:min(len(body), h)]
+	if len(detailLines) > 0 {
+		maxRows := max(0, h-len(detailLines))
+		body = body[:min(len(body), maxRows)]
+		body = append(body, make([]string, maxRows-len(body))...)
+		body = append(body, detailLines...)
+	} else {
+		body = body[:min(len(body), h)]
+		body = append(body, make([]string, h-len(body))...)
+	}
 	lines = append(lines, body...)
-	lines = append(lines, make([]string, h-len(body))...)
 	if notice != "" {
-		lines = append(lines, style.Render(clean(notice)))
+		lines = append(lines, style.Render(clip(clean(notice), w)))
 	}
-	footer := "↑↓ Select   Enter Use target   / Filter   r Rescan   Esc Back"
-	if w < 64 {
-		footer = "↑↓  Enter Use  / Filter  r  Esc"
+	sortLbl := pickerSortLabel(a.mitm.pickerSort)
+	footer := fmt.Sprintf("↑↓ Select   Enter Use target   / Filter   s Sort: %s   r Rescan   Esc Back", sortLbl)
+	if w < 78 {
+		footer = fmt.Sprintf("↑↓  Enter Use  / Filter  s %s  r Rescan  Esc", sortLbl)
+	}
+	if w < 56 {
+		footer = fmt.Sprintf("↑↓  Enter  /  s %s  r  Esc", sortLbl)
 	}
 	if a.mitm.scanning {
 		footer = "Esc Cancel rescan   q Quit"
@@ -262,7 +420,7 @@ func (a *launcher) pickerFrame(w int) string {
 	if a.mitm.pickerFiltering {
 		footer = "Enter Apply   Esc Clear   Ctrl+U Clear"
 	}
-	return frame(lines, footer, w, a.width, a.height)
+	return frame(lines, clip(footer, w), w, a.width, a.height)
 }
 
 func (a *launcher) content(w, h int) ([]string, string) {
